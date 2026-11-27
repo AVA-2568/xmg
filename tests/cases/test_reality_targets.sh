@@ -146,3 +146,32 @@ t_equals "显式传 --reality-sni 未传 dest 时自动同步 target" "$(xmg_sta
 # 9. 边界回归：--reality-sni auto 同时显式传 --reality-dest 时，尊重显式 dest 不被误覆盖
 XMG_MOCK_VPS_COUNTRY=JP xmg_proxy_apply --reality on --reality-sni auto --reality-dest "ftp.riken.jp:443" >/dev/null 2>&1
 t_equals "auto 模式下显式 --reality-dest 不被覆盖" "$(xmg_state_get PROXY_REALITY_DEST)" "ftp.riken.jp:443"
+
+# 10. 防被墙 / GFW SNI 阻断门禁校验
+t_assert "拦截被墙根域名 google.com" _xmg_proxy_reality_is_gfw_blocked_domain "google.com"
+t_assert "拦截被墙子域名 dl.google.com" _xmg_proxy_reality_is_gfw_blocked_domain "dl.google.com"
+t_assert "拦截被墙域名 api.openai.com" _xmg_proxy_reality_is_gfw_blocked_domain "api.openai.com"
+t_assert "拦截被墙域名 zh.wikipedia.org" _xmg_proxy_reality_is_gfw_blocked_domain "zh.wikipedia.org"
+t_assert "拦截被墙域名 nhk.or.jp" _xmg_proxy_reality_is_gfw_blocked_domain "www.nhk.or.jp"
+t_assert "拦截被墙短域名 x.com" _xmg_proxy_reality_is_gfw_blocked_domain "x.com"
+t_assert "拦截被墙域名 t.me" _xmg_proxy_reality_is_gfw_blocked_domain "t.me"
+
+_rc_suffix_safe=0
+_xmg_proxy_reality_is_gfw_blocked_domain "notgoogle.com" || _rc_suffix_safe=$?
+t_equals "不误杀相似后缀 notgoogle.com" "$_rc_suffix_safe" "1"
+
+_rc_short_safe=0
+_xmg_proxy_reality_is_gfw_blocked_domain "myx.com" || _rc_short_safe=$?
+t_equals "不误杀相似后缀 myx.com" "$_rc_short_safe" "1"
+
+# 全量校验 JP/SG/HK/US 四区候选池零命中被墙黑名单
+_gfw_hit_cnt=0
+for _reg in JP SG HK US; do
+    while IFS= read -r _cand; do
+        [ -n "$_cand" ] || continue
+        if _xmg_proxy_reality_is_gfw_blocked_domain "$_cand"; then
+            _gfw_hit_cnt=$((_gfw_hit_cnt + 1))
+        fi
+    done < <(_xmg_proxy_reality_pool_for_region "$_reg")
+done
+t_equals "四区独立候选池 100% 零命中被墙域名" "$_gfw_hit_cnt" "0"

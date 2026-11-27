@@ -1412,6 +1412,39 @@ _xmg_proxy_sec_to_ms() {
     return 1
 }
 
+# ===== 检测域名是否属于中国大陆常见被墙 / GFW SNI 阻断高风险域名 =====
+# REALITY 握手阶段 ClientHello SNI 为明文，若目标域名本身被墙，客户端握手会被直接 RST 断连。
+# 返回 0 = 命中常见被墙/高危 SNI（禁止自动优选，手动指定时强告警），1 = 未命中
+_xmg_proxy_reality_is_gfw_blocked_domain() {
+    local d="${1:-}"
+    d="${d%%,*}"
+    d="${d%%:*}"
+    d="${d//[[:space:]]/}"
+    d="${d,,}"
+    d="${d%.}"
+    [ -n "$d" ] || return 1
+
+    local _blk=""
+    for _blk in \
+        google.com googleapis.com googlevideo.com gstatic.com youtube.com youtu.be \
+        facebook.com fbcdn.net instagram.com threads.net whatsapp.com \
+        twitter.com x.com t.co telegram.org t.me \
+        wikipedia.org wikimedia.org reddit.com discord.com discordapp.com twitch.tv \
+        netflix.com spotify.com soundcloud.com vimeo.com tiktok.com pinterest.com \
+        openai.com chatgpt.com claude.ai anthropic.com huggingface.co \
+        dropbox.com onedrive.live.com archive.org medium.com quora.com \
+        bbc.com bbc.co.uk nytimes.com wsj.com reuters.com bloomberg.com \
+        voanews.com rfa.org dw.com nhk.or.jp yahoo.co.jp line.me pixiv.net nicovideo.jp \
+        v2ex.com pincong.rocks lihkg.com blogspot.com tumblr.com flickr.com \
+        duckduckgo.com proton.me protonmail.com torproject.org signal.org \
+        docker.io ghcr.io gcr.io quay.io; do
+        if [ "$d" = "$_blk" ] || [[ "$d" == *".${_blk}" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # ===== 检测域名是否套了 Cloudflare / Akamai / Fastly / CloudFront 等共享 CDN（防偷流量与特征暴露） =====
 # 返回 0 = 命中共享 CDN（不符合无 CDN 要求），1 = 未检测到共享 CDN 响应头
 _xmg_proxy_reality_is_cdn_headers() {
@@ -1503,6 +1536,9 @@ _xmg_proxy_ip_country() {
 _xmg_proxy_reality_probe_domain() {
     local d="${1:-}"
     [ -n "$d" ] || return 1
+    if _xmg_proxy_reality_is_gfw_blocked_domain "$d"; then
+        return 1
+    fi
     command -v curl >/dev/null 2>&1 || return 1
 
     local -a fam_args=()
@@ -1591,6 +1627,10 @@ _xmg_proxy_reality_warn_if_cdn() {
 
     local d_one="${domain%%,*}"
     d_one="${d_one%%:*}"
+    if _xmg_proxy_reality_is_gfw_blocked_domain "$d_one"; then
+        xmg_warn "检测到 REALITY 伪装域名 $d_one 属于中国大陆常见被墙/GFW SNI 阻断域名！"
+        xmg_warn "风险提示: ClientHello SNI 为明文，使用被墙域名会导致客户端握手直接被重置断连，建议改用 --reality-sni auto"
+    fi
     local -a fam_args=()
     if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
         fam_args=(-6)
