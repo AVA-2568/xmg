@@ -46,6 +46,7 @@ XMG_LOG_DIR="${XMG_LOG_DIR:-$XMG_HOME/log}"
 XMG_BACKUP_DIR="${XMG_BACKUP_DIR:-$XMG_HOME/backups}"
 XMG_BIN="${XMG_BIN:-$XMG_HOME/bin/xmg}"
 XMG_LINK="${XMG_LINK:-/usr/local/bin/xmg}"
+XMG_XRAY_CONFIG="${XMG_XRAY_CONFIG:-$XMG_HOME/xray/config.json}"
 
 # ===== 版本检测 =====
 
@@ -537,7 +538,7 @@ xmg_update_run() {
     # 用新进程执行：当前 shell 里 source 的还是旧函数，不能就地渲染。
     local _state_f="${XMG_STATE_FILE:-${XMG_ETC_DIR:-$XMG_HOME/etc}/xray/state.env}"
     local _warp_env="${XMG_WARP_ENV_FILE:-$XMG_HOME/warp/warp.env}"
-    local _warp_on="" _warp_mode="" _warp_geo="" _k="" _v=""
+    local _warp_on="" _warp_mode="" _warp_geo="" _has_managed_inbound=0 _k="" _v=""
     if [ -f "$_state_f" ]; then
         while IFS='=' read -r _k _v || [ -n "$_k" ]; do
             _v="${_v%$'\r'}"
@@ -547,6 +548,9 @@ xmg_update_run() {
                 WARP_ENABLED)  _warp_on="$_v" ;;
                 WARP_MODE)     _warp_mode="$_v" ;;
                 WARP_GEO_MODE) _warp_geo="$_v" ;;
+                PROXY_SOCKS_ENABLED|PROXY_VLESS_ENABLED|PROXY_REALITY_ENABLED)
+                    [ "$_v" = "1" ] && _has_managed_inbound=1
+                    ;;
             esac
         done < "$_state_f"
     fi
@@ -582,13 +586,18 @@ xmg_update_run() {
         fi
     fi
 
-    # 2. 若存在托管状态文件，按新版本全量重渲染 Proxy + WARP 配置并刷新 systemd drop-in（不重启）
+    # 2. 仅当托管状态文件至少启用 1 个入站时，才按新版本全量重渲染 Proxy + WARP 配置；
+    #    若 3 个入站开关全为 0（如仅启用 WARP 或手工维护 config.json），严禁执行 proxy apply 将现网入站清空！
     if [ -x "${XMG_BIN:-}" ] && [ -f "$_state_f" ]; then
-        xmg_info "检测到已有托管状态，用新版本全量重渲染配置..."
-        if XMG_PROXY_NO_RELOAD=1 "$XMG_BIN" proxy apply; then
-            xmg_info "Proxy 配置已按新版本全量重渲染"
+        if [ "$_has_managed_inbound" = "1" ]; then
+            xmg_info "检测到已有托管入站状态，用新版本全量重渲染配置..."
+            if XMG_PROXY_NO_RELOAD=1 "$XMG_BIN" proxy apply; then
+                xmg_info "Proxy 配置已按新版本全量重渲染"
+            else
+                xmg_warn "自动重渲染配置失败，请手动执行: xmg proxy apply"
+            fi
         else
-            xmg_warn "自动重渲染配置失败，请手动执行: xmg proxy apply"
+            xmg_info "state.env 中未启用托管入站，保留现有 Xray 配置文件不做覆写"
         fi
     fi
 

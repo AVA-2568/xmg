@@ -389,7 +389,9 @@ xmg_proxy_apply() {
         fi
 
         r_sid="$(xmg_state_get PROXY_REALITY_SHORT_ID "")"
-        if [ -z "$r_sid" ] && command -v openssl >/dev/null 2>&1; then
+        # 仅在首次启用 REALITY 时自动生成随机 shortId；
+        # 若现网原本就是启用态且 shortId 为空（合法配置），升级重渲染绝不擅自随机生成新 shortId 踢断现有客户端
+        if [ -z "$r_sid" ] && [ "${_was_reality_on:-0}" != "1" ] && command -v openssl >/dev/null 2>&1; then
             r_sid="$(openssl rand -hex 8 2>/dev/null || true)"
             [ -n "$r_sid" ] && _xmg_stage PROXY_REALITY_SHORT_ID "$r_sid"
         fi

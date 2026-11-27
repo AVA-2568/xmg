@@ -371,12 +371,13 @@ xmg_xray_patch_systemd_unit() {
         return 1
     fi
 
-    _xmg_xray_patch_systemd_unit_impl
+    _xmg_xray_patch_systemd_unit_impl "${1:-}"
 }
 
 # ===== 自动修改 systemd unit 的 ExecStart =====
 # 确保 Xray 服务启动时读取的是 XMG 统一配置路径，并注入 Go 内存压制与并发限制
 _xmg_xray_patch_systemd_unit_impl() {
+    local req_cfg="${1:-}"
     local xray_unit=""
     local unit_found=0
     local sys_dir="${XMG_SYSTEMD_DIR:-/etc/systemd/system}"
@@ -450,7 +451,7 @@ EOF_UNIT
 
     mkdir -p "$dropin_dir"
 
-    local target_cfg="${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}"
+    local target_cfg="${req_cfg:-${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}}"
     local expected=""
     expected="$(xmg_xray_generate_dropin_content "$target_cfg")"
     # 与当前机型期望内容比对：机型（内存/CPU 配额）变化后自动刷新，不再「存在即跳过」

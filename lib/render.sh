@@ -238,6 +238,27 @@ _xmg_render_dns_servers_json() {
 # 输出：<allowedIPs 元素>|<remoteDNS 元素>|<targetStrategy>，元素不含外层方括号，
 #       由调用方包 [] —— 这里再包一层会生成 [[...]]，内核直接拒绝启动。
 #       隧道无任何地址时返回 1
+# 当 state.env 中 WARP_ENABLED=1 但 WARP_PRIVATE_KEY 缺失时，尝试从 account.json 回补私钥
+_xmg_render_recover_warp_privkey() {
+    local acc_f="${XMG_WARP_ACCOUNT_FILE:-${XMG_HOME:-/opt/xmg}/warp/account.json}"
+    [ -r "$acc_f" ] || return 1
+    local pk=""
+    if command -v jq >/dev/null 2>&1; then
+        pk="$(jq -r '.private_key // .privateKey // empty' "$acc_f" 2>/dev/null || true)"
+    else
+        local _al=""
+        while IFS= read -r _al; do
+            if [[ "$_al" =~ \"private_?[Kk]ey\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+                pk="${BASH_REMATCH[1]}"
+                break
+            fi
+        done < "$acc_f"
+    fi
+    [ -n "$pk" ] || return 1
+    printf '%s\n' "$pk"
+    return 0
+}
+
 _xmg_warp_tunnel_profile() {
     local tun_v4="${1:-}" tun_v6="${2:-}" host_v6_only="${3:-0}"
     local allowed="" dns="" strat=""
@@ -742,6 +763,12 @@ _xmg_render_config_bash() {
     fi
 
     # WARP 参数清洗与兜底
+    if [ "$warp_on" = "1" ] && [ -z "$warp_privkey" ]; then
+        warp_privkey="$(_xmg_render_recover_warp_privkey 2>/dev/null || true)"
+        if [ -z "$warp_privkey" ]; then
+            warp_on="0"
+        fi
+    fi
     [ -n "$warp_mode" ] || warp_mode="global"
     if [ "$is_ipv6_only" = "true" ]; then
         if [ -z "$warp_endpoint" ] || [[ "$warp_endpoint" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?$ ]] || [[ "$warp_endpoint" == engage.cloudflareclient.com:* ]]; then
@@ -1210,6 +1237,12 @@ xmg_render_config() {
     warp_v6="$(_xmg_render_get_val WARP_IPV6 "")"
     warp_reserved="$(_xmg_render_get_val WARP_RESERVED "[0,0,0]")"
 
+    if [ "$warp_on" = "1" ] && [ -z "$warp_privkey" ]; then
+        warp_privkey="$(_xmg_render_recover_warp_privkey 2>/dev/null || true)"
+        if [ -z "$warp_privkey" ]; then
+            warp_on="0"
+        fi
+    fi
     local warp_bool=false
     [ "$warp_on" = "1" ] && warp_bool=true
     [ -n "$warp_mode" ] || warp_mode="global"

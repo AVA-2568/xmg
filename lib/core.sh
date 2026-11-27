@@ -193,8 +193,10 @@ xmg_core_install() {
         fi
     fi
 
-    # 关键收尾：无论装的是新内核还是同版本跳过，立即确保服务注册存在并生效
+    # 关键收尾：官方脚本 install -f 会覆写 xray.service（恢复 User=nobody 与默认路径），
+    # 必须立即重刷 20-xmg.conf drop-in 并 daemon-reload，确保 User=root 与正确配置路径生效
     xmg_core_patch_systemd_unit "${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}" >/dev/null 2>&1 || true
+    xmg_svc_reload_manager
 
     # 二进制刚被替换：旧进程仍持有旧 inode，必须换进程新版本才生效
     local cfg_path="${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}"

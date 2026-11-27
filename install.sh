@@ -474,7 +474,7 @@ auto_refresh_on_upgrade() {
     [ -x "$XMG_BIN" ] || return 0
     [ -f "$state_f" ] || [ -f "$warp_env" ] || return 0
 
-    local w_on="" w_mode="" w_geo="" _k="" _v=""
+    local w_on="" w_mode="" w_geo="" has_managed_inbound=0 _k="" _v=""
     if [ -f "$state_f" ]; then
         while IFS='=' read -r _k _v || [ -n "$_k" ]; do
             _v="${_v%$'\r'}"
@@ -484,6 +484,9 @@ auto_refresh_on_upgrade() {
                 WARP_ENABLED)  w_on="$_v" ;;
                 WARP_MODE)     w_mode="$_v" ;;
                 WARP_GEO_MODE) w_geo="$_v" ;;
+                PROXY_SOCKS_ENABLED|PROXY_VLESS_ENABLED|PROXY_REALITY_ENABLED)
+                    [ "$_v" = "1" ] && has_managed_inbound=1
+                    ;;
             esac
         done < "$state_f"
     fi
@@ -514,7 +517,7 @@ auto_refresh_on_upgrade() {
             XMG_PROXY_NO_RELOAD=1 "$XMG_BIN" warp enable "$w_mode" || yellow "WARP 状态同步失败，请手动执行: xmg warp enable $w_mode"
         fi
     fi
-    if [ -f "$state_f" ]; then
+    if [ -f "$state_f" ] && [ "$has_managed_inbound" = "1" ]; then
         XMG_PROXY_NO_RELOAD=1 "$XMG_BIN" proxy apply || yellow "Proxy 配置重渲染失败，请手动执行: xmg proxy apply"
     fi
     "$XMG_BIN" xray restart || yellow "Xray 自动重启失败，请手动执行: xmg xray restart"
