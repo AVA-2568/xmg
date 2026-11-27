@@ -137,7 +137,7 @@ grep '"connIdle"' /opt/xmg/xray/config.json
 ## D2. REALITY 入站与分享链接结构
 
 ```bash
-xmg proxy apply --reality on --reality-port 8443 --reality-sni www.microsoft.com
+xmg proxy apply --reality on --reality-port 8443 --reality-sni auto
 xmg xray validate
 xmg proxy link reality
 xmg proxy link vless

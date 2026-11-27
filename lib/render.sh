@@ -722,8 +722,8 @@ _xmg_render_config_bash() {
     reality_uuid="$(_xmg_render_get_val PROXY_REALITY_UUID "")"
     reality_path="$(_xmg_render_get_val PROXY_REALITY_PATH "/xhttp")"
     reality_mode="$(_xmg_render_get_val PROXY_REALITY_MODE "auto")"
-    reality_dest="$(_xmg_render_get_val PROXY_REALITY_DEST "www.microsoft.com:443")"
-    reality_sni="$(_xmg_render_get_val PROXY_REALITY_SNI "www.microsoft.com")"
+    reality_dest="$(_xmg_render_get_val PROXY_REALITY_DEST "mirrors.ocf.berkeley.edu:443")"
+    reality_sni="$(_xmg_render_get_val PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
     reality_pk="$(_xmg_render_get_val PROXY_REALITY_PRIVATE_KEY "")"
     reality_sid="$(_xmg_render_get_val PROXY_REALITY_SHORT_ID "")"
 
@@ -734,8 +734,8 @@ _xmg_render_config_bash() {
     reality_port="$(_xmg_render_norm_int "$reality_port" 8443 1 65535)"
     [ -n "$reality_path" ] || reality_path="/xhttp"
     [ -n "$reality_mode" ] || reality_mode="auto"
-    [ -n "$reality_dest" ] || reality_dest="www.microsoft.com:443"
-    [ -n "$reality_sni" ] || reality_sni="www.microsoft.com"
+    [ -n "$reality_dest" ] || reality_dest="mirrors.ocf.berkeley.edu:443"
+    [ -n "$reality_sni" ] || reality_sni="mirrors.ocf.berkeley.edu"
     # 缺私钥或 UUID 的 REALITY 入站会被 Xray 拒绝，直接不渲染，避免整份配置起不来
     if [ -z "$reality_pk" ] || [ -z "$reality_uuid" ]; then
         reality_on=0
@@ -1157,8 +1157,8 @@ xmg_render_config() {
     reality_uuid="$(_xmg_render_get_val PROXY_REALITY_UUID "")"
     reality_path="$(_xmg_render_get_val PROXY_REALITY_PATH "/xhttp")"
     reality_mode="$(_xmg_render_get_val PROXY_REALITY_MODE "auto")"
-    reality_dest="$(_xmg_render_get_val PROXY_REALITY_DEST "www.microsoft.com:443")"
-    reality_sni="$(_xmg_render_get_val PROXY_REALITY_SNI "www.microsoft.com")"
+    reality_dest="$(_xmg_render_get_val PROXY_REALITY_DEST "mirrors.ocf.berkeley.edu:443")"
+    reality_sni="$(_xmg_render_get_val PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
     reality_pk="$(_xmg_render_get_val PROXY_REALITY_PRIVATE_KEY "")"
     reality_sid="$(_xmg_render_get_val PROXY_REALITY_SHORT_ID "")"
 
@@ -1169,8 +1169,8 @@ xmg_render_config() {
     reality_port="$(_xmg_render_norm_int "$reality_port" 8443 1 65535)"
     [ -n "$reality_path" ] || reality_path="/xhttp"
     [ -n "$reality_mode" ] || reality_mode="auto"
-    [ -n "$reality_dest" ] || reality_dest="www.microsoft.com:443"
-    [ -n "$reality_sni" ] || reality_sni="www.microsoft.com"
+    [ -n "$reality_dest" ] || reality_dest="mirrors.ocf.berkeley.edu:443"
+    [ -n "$reality_sni" ] || reality_sni="mirrors.ocf.berkeley.edu"
     if [ -z "$reality_pk" ] || [ -z "$reality_uuid" ]; then
         reality_on=0
     fi

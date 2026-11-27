@@ -103,8 +103,8 @@ xmg_state_defaults() {
         'PROXY_REALITY_UUID=' \
         'PROXY_REALITY_PATH=/xhttp' \
         'PROXY_REALITY_MODE=auto' \
-        'PROXY_REALITY_DEST=www.microsoft.com:443' \
-        'PROXY_REALITY_SNI=www.microsoft.com' \
+        'PROXY_REALITY_DEST=mirrors.ocf.berkeley.edu:443' \
+        'PROXY_REALITY_SNI=mirrors.ocf.berkeley.edu' \
         'PROXY_REALITY_PRIVATE_KEY=' \
         'PROXY_REALITY_PUBLIC_KEY=' \
         'PROXY_REALITY_SHORT_ID=' \
@@ -747,7 +747,7 @@ xmg_state_validate() {
         # dest 是 REALITY 的回落目标（伪装站），形如 host:port / [v6]:port
         _state_val rdest PROXY_REALITY_DEST
         if [[ ! "$rdest" =~ ^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?):([0-9]{1,5})$ ]]; then
-            xmg_error "REALITY dest 格式非法: '$rdest'（需为 host:port，如 www.microsoft.com:443）"
+            xmg_error "REALITY dest 格式非法: '$rdest'（需为 host:port，如 mirrors.ocf.berkeley.edu:443）"
             return 2
         fi
 

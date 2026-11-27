@@ -282,6 +282,8 @@ xmg_proxy_apply() {
             xmg_state_stage_clear; return 2
         }
     fi
+    local _was_reality_on=""
+    _was_reality_on="$(xmg_state_get PROXY_REALITY_ENABLED 0)"
     if [ -n "${PARAMS[reality]:-}" ]; then
         _xmg_stage_onoff PROXY_REALITY_ENABLED "${PARAMS[reality]}" || {
             xmg_state_stage_clear; return 2
@@ -313,17 +315,40 @@ xmg_proxy_apply() {
         fi
         [ -n "$r_uuid" ] && _xmg_stage PROXY_REALITY_UUID "$r_uuid"
 
-        local _cur_sni="" _cur_dest="" _auto_sni=""
+        local _cur_sni="" _cur_dest="" _auto_sni="" _need_auto=0
         _cur_sni="$(xmg_state_get PROXY_REALITY_SNI "")"
         _cur_dest="$(xmg_state_get PROXY_REALITY_DEST "")"
-        if [ "$_cur_sni" = "auto" ] || [ "$_cur_dest" = "auto" ] || { [ -z "$_cur_sni" ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; }; then
-            _auto_sni="$(xmg_proxy_reality_auto_target 2>/dev/null || echo "www.microsoft.com")"
-            _xmg_stage PROXY_REALITY_SNI "$_auto_sni"
-            if [ -z "$_cur_dest" ] || [ "$_cur_dest" = "auto" ] || [ "$_cur_sni" = "auto" ]; then
-                _xmg_stage PROXY_REALITY_DEST "${_auto_sni}:443"
+        if [ "$_cur_sni" = "auto" ] || [ "$_cur_dest" = "auto" ]; then
+            _need_auto=1
+        elif [ "${XMG_TEST_MODE:-0}" != "1" ]; then
+            if [ -z "$_cur_sni" ]; then
+                _need_auto=1
+            elif [ "${_was_reality_on:-0}" != "1" ] && [ -z "${PARAMS[reality_sni]:-}" ]; then
+                case "$_cur_sni" in
+                    mirrors.ocf.berkeley.edu|www.microsoft.com) _need_auto=1 ;;
+                esac
             fi
-            xmg_info "已自动优选 REALITY 伪装目标(无共享 CDN): $_auto_sni (${_auto_sni}:443)"
+        fi
+        if [ "$_need_auto" = "1" ]; then
+            _auto_sni="$(xmg_proxy_reality_auto_target 2>/dev/null || printf 'mirrors.ocf.berkeley.edu\n')"
+            _xmg_stage PROXY_REALITY_SNI "$_auto_sni"
+            if [ -z "${PARAMS[reality_dest]:-}" ] || [ "${PARAMS[reality_dest]:-}" = "auto" ]; then
+                if [ -z "$_cur_dest" ] || [ "$_cur_dest" = "auto" ] || [ "$_cur_sni" = "auto" ] || [ "${_was_reality_on:-0}" != "1" ]; then
+                    _xmg_stage PROXY_REALITY_DEST "${_auto_sni}:443"
+                fi
+            fi
+            xmg_info "已按本机地区自动优选 REALITY 伪装目标(无 CDN / 大流量独立源站): $_auto_sni (${_auto_sni}:443)"
         elif [ -n "$_cur_sni" ]; then
+            if [ -n "${PARAMS[reality_sni]:-}" ] && [ -z "${PARAMS[reality_dest]:-}" ]; then
+                case "$_cur_dest" in
+                    ""|mirrors.ocf.berkeley.edu:443|www.microsoft.com:443)
+                        local _first_sni="${_cur_sni%%,*}"
+                        _first_sni="${_first_sni#"${_first_sni%%[![:space:]]*}"}"
+                        _first_sni="${_first_sni%"${_first_sni##*[![:space:]]}"}"
+                        [ -n "$_first_sni" ] && _xmg_stage PROXY_REALITY_DEST "${_first_sni}:443"
+                        ;;
+                esac
+            fi
             _xmg_proxy_reality_warn_if_cdn "$_cur_sni"
         fi
         if [ "$_uuid_generated" = "1" ]; then
@@ -768,7 +793,7 @@ xmg_proxy_reality_link() {
     port="$(_xmg_proxy_client_port "$(xmg_state_get PROXY_REALITY_PORT 8443)" PROXY_REALITY_EXTERNAL_PORT)"
     path="$(xmg_state_get PROXY_REALITY_PATH "/xhttp")"
     mode="$(xmg_state_get PROXY_REALITY_MODE "auto")"
-    sni="$(xmg_state_get PROXY_REALITY_SNI "www.microsoft.com")"
+    sni="$(xmg_state_get PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
     # serverNames 允许逗号分隔多值（服务端口径），客户端只能选一个 SNI
     sni="${sni%%,*}"
     sni="${sni#"${sni%%[![:space:]]*}"}"
@@ -976,7 +1001,7 @@ xmg_proxy_status() {
         local vless_ext_json="null" reality_ext_json="null" tmp_ext=""
         reality_on="$(xmg_state_get PROXY_REALITY_ENABLED 0)"
         reality_port="$(xmg_state_get PROXY_REALITY_PORT 8443)"
-        reality_sni="$(xmg_state_get PROXY_REALITY_SNI "www.microsoft.com")"
+        reality_sni="$(xmg_state_get PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
         # state.env 可能被手工改坏：非 0/1 或非数字一律归一，避免输出非法 JSON
         [ "$reality_on" = "1" ] || reality_on=0
         case "$reality_port" in
@@ -1051,14 +1076,14 @@ xmg_proxy_status() {
     local reality_on="0"
     reality_on="$(xmg_state_get PROXY_REALITY_ENABLED 0)"
     if [ "$reality_on" = "1" ]; then
-        echo "  状态: 启用（无证书，伪装目标 $(xmg_state_get PROXY_REALITY_DEST "www.microsoft.com:443")）"
+        echo "  状态: 启用（无证书，伪装目标 $(xmg_state_get PROXY_REALITY_DEST "mirrors.ocf.berkeley.edu:443")）"
         echo "  监听: $(xmg_state_get PROXY_REALITY_LISTEN):$(xmg_state_get PROXY_REALITY_PORT 8443)"
         local reality_ext=""
         reality_ext="$(xmg_state_get PROXY_REALITY_EXTERNAL_PORT "")"
         if [ -n "$reality_ext" ]; then
             echo "  外部: $reality_ext (NAT 映射)"
         fi
-        echo "  SNI : $(xmg_state_get PROXY_REALITY_SNI "www.microsoft.com")"
+        echo "  SNI : $(xmg_state_get PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
         echo "  path: $(xmg_state_get PROXY_REALITY_PATH "/xhttp")"
         echo "  mode: $(xmg_state_get PROXY_REALITY_MODE "auto")"
         echo
@@ -1315,8 +1340,80 @@ _xmg_read() {
     printf '%s' "$ans"
 }
 
-# ===== 检测域名是否套了 Cloudflare / 共享 CDN（防偷流量与特征暴露） =====
-# 返回 0 = 命中 CDN（不建议用作 REALITY 目标），1 = 未检测到常见共享 CDN 头
+# ===== REALITY 目标域名模块（符合 XTLS/REALITY 官方建议，JP/SG/HK/US 四区独立无 CDN 大流量源站） =====
+
+# 将国家/地区码映射为 REALITY 地区键：
+# 仅 JP / SG / HK 各自使用独立地区服务器池；US 及其他所有地区（含探测失败）统一使用 US 通用池。
+_xmg_proxy_reality_region_key() {
+    local cc="${1:-}"
+    cc="${cc//[[:space:]]/}"
+    cc="${cc^^}"
+    case "$cc" in
+        JP|SG|HK) printf '%s\n' "$cc" ;;
+        *)        printf 'US\n' ;;
+    esac
+}
+
+# 返回指定地区键对应的无 CDN、大流量特征独立源站候选池（每行一个域名，首项为该区离线兜底默认）：
+# 均精选自当地高校 / 科研机构 / 独立裸金属机房的官方开源软件与 Linux ISO 镜像站，
+# 具备单连接大文件长连接吞吐特征、不套商业共享 CDN、原生支持 HTTPS。
+_xmg_proxy_reality_pool_for_region() {
+    local region=""
+    region="$(_xmg_proxy_reality_region_key "${1:-}")"
+    case "$region" in
+        JP)
+            printf '%s\n' \
+                "ftp.jaist.ac.jp" \
+                "ftp.riken.jp" \
+                "ftp.tsukuba.wide.ad.jp" \
+                "mirrors.xtom.jp" \
+                "mirrors.cat.net"
+            ;;
+        SG)
+            printf '%s\n' \
+                "mirror.freedif.org" \
+                "singapore.mirror.pkgbuild.com" \
+                "download.nus.edu.sg" \
+                "mirror.sg.gs" \
+                "mirror.jingk.ai"
+            ;;
+        HK)
+            printf '%s\n' \
+                "mirror.xtom.com.hk" \
+                "mirror-hk.koddos.net" \
+                "ftp.cuhk.edu.hk" \
+                "mirrors.xtom.hk"
+            ;;
+        *)
+            printf '%s\n' \
+                "mirrors.ocf.berkeley.edu" \
+                "mirrors.xtom.com" \
+                "ftp.osuosl.org" \
+                "mirrors.mit.edu" \
+                "mirrors.rit.edu" \
+                "mirror.math.princeton.edu"
+            ;;
+    esac
+}
+
+# 纯 Bash 将秒级浮点时间（如 0.085321）转为毫秒整数（零 fork，不调用 awk/bc）
+_xmg_proxy_sec_to_ms() {
+    local raw="${1:-}" sec="" frac="" ms=0
+    raw="${raw//[[:space:]]/}"
+    if [[ "$raw" =~ ^([0-9]+)(\.([0-9]+))?$ ]]; then
+        sec="${BASH_REMATCH[1]}"
+        frac="${BASH_REMATCH[3]}000"
+        frac="${frac:0:3}"
+        ms=$(( 10#$sec * 1000 + 10#$frac ))
+        [ "$ms" -le 0 ] && ms=1
+        printf '%d\n' "$ms"
+        return 0
+    fi
+    return 1
+}
+
+# ===== 检测域名是否套了 Cloudflare / Akamai / Fastly / CloudFront 等共享 CDN（防偷流量与特征暴露） =====
+# 返回 0 = 命中共享 CDN（不符合无 CDN 要求），1 = 未检测到共享 CDN 响应头
 _xmg_proxy_reality_is_cdn_headers() {
     local hdrs="${1:-}" _hl="" _hlow=""
     [ -n "$hdrs" ] || return 1
@@ -1324,7 +1421,7 @@ _xmg_proxy_reality_is_cdn_headers() {
         _hlow="${_hl,,}"
         _hlow="${_hlow%$'\r'}"
         case "$_hlow" in
-            cf-ray:*|cf-cache-status:*|x-amz-cf-id:*)
+            cf-ray:*|cf-cache-status:*|cf-edge-cache:*|x-amz-cf-id:*|x-amz-cf-pop:*|x-fastly-request-id:*|fastly-restarts:*|x-akamai-*|akamai-*|x-cdn:*|x-sucuri-id:*|x-sucuri-cache:*|x-iinfo:*|x-vercel-id:*|x-nf-request-id:*|x-azure-ref:*|x-msedge-ref:*|cdn-pullzone:*|x-edge-location:*)
                 return 0
                 ;;
             x-served-by:*)
@@ -1334,11 +1431,21 @@ _xmg_proxy_reality_is_cdn_headers() {
                     cache-*) return 0 ;;
                 esac
                 ;;
+            via:*)
+                local _via="${_hlow#via:}"
+                case "$_via" in
+                    *cloudfront*|*akamai*|*fastly*|*cloudflare*|*bunnycdn*|*keycdn*|*cdn77*|*imperva*|*incapsula*)
+                        return 0
+                        ;;
+                esac
+                ;;
             server:*)
                 local _sv="${_hlow#server:}"
                 _sv="${_sv#"${_sv%%[![:space:]]*}"}"
                 case "$_sv" in
-                    cloudflare*|cloudfront*|akamaighost*) return 0 ;;
+                    cloudflare*|cloudfront*|akamaighost*|akamainetstorage*|bunnycdn*|cdn77*|keycdn*|sucuri*|gcore*|imperva*|incapsula*|netlify*|vercel*|ecacc*|ecd*)
+                        return 0
+                        ;;
                 esac
                 ;;
         esac
@@ -1346,9 +1453,15 @@ _xmg_proxy_reality_is_cdn_headers() {
     return 1
 }
 
-# 查询本机或目标 IP 的国家代码（2位大写，如 JP / US / DE）
+# 查询本机或目标 IP 的国家代码（2 位大写，如 JP / SG / HK / US）
 _xmg_proxy_ip_country() {
     local ip="${1:-}"
+    if [ -z "$ip" ] && [ -n "${XMG_MOCK_VPS_COUNTRY:-}" ]; then
+        local _mcc="${XMG_MOCK_VPS_COUNTRY//[[:space:]]/}"
+        _mcc="${_mcc^^}"
+        [[ "$_mcc" =~ ^[A-Z]{2}$ ]] && printf '%s\n' "$_mcc"
+        return 0
+    fi
     [ "${XMG_TEST_MODE:-0}" = "1" ] && return 0
     command -v curl >/dev/null 2>&1 || return 0
 
@@ -1363,15 +1476,110 @@ _xmg_proxy_ip_country() {
     if [ -n "$ip" ]; then
         cc="$(curl "${fam_args[@]}" -sSL --connect-timeout 2 --max-time 3 "https://ipinfo.io/${ip}/country" 2>/dev/null || true)"
         cc="${cc//[[:space:]]/}"
+        cc="${cc^^}"
     else
         _t_out="$(curl "${fam_args[@]}" -sSL --connect-timeout 2 --max-time 3 "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null || true)"
         while IFS= read -r _t_line; do
             case "$_t_line" in
-                loc=*) cc="${_t_line#loc=}"; cc="${cc//[[:space:]]/}"; break ;;
+                loc=*) cc="${_t_line#loc=}"; cc="${cc//[[:space:]]/}"; cc="${cc^^}"; break ;;
             esac
         done <<< "$_t_out"
+        if ! [[ "$cc" =~ ^[A-Z]{2}$ ]]; then
+            cc="$(curl "${fam_args[@]}" -sSL --connect-timeout 2 --max-time 3 "https://ipinfo.io/country" 2>/dev/null || true)"
+            cc="${cc//[[:space:]]/}"
+            cc="${cc^^}"
+        fi
     fi
     [[ "$cc" =~ ^[A-Z]{2}$ ]] && printf '%s\n' "$cc"
+    return 0
+}
+
+# 校验单个候选域名是否满足 XTLS/REALITY 官方标准：
+# 1) TLSv1.3 + HTTP/2 (h2)
+# 2) HTTP 2xx 非跳转（拒绝 301/302/307/308 跳转站与 4xx/5xx 异常站）
+# 3) 无共享 CDN 响应头
+# 4) 若本机有 openssl，额外校验 X25519 密钥交换与有效短证书链（<= 3 层）
+# 合规时输出 "<appconnect_ms>|<remote_ip>" 并返回 0；否则返回 1
+_xmg_proxy_reality_probe_domain() {
+    local d="${1:-}"
+    [ -n "$d" ] || return 1
+    command -v curl >/dev/null 2>&1 || return 1
+
+    local -a fam_args=()
+    if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
+        fam_args=(-6)
+    elif [ "${XMG_NET_IPV4:-}" = "1" ] && [ "${XMG_NET_IPV6:-}" = "0" ]; then
+        fam_args=(-4)
+    fi
+
+    local resp="" meta="" hdrs="" _ml=""
+    resp="$(curl "${fam_args[@]}" --tlsv1.3 --http2 -sI -o /dev/null -D - \
+        -w "\n__XMG_META__:%{http_version}|%{http_code}|%{time_appconnect}|%{remote_ip}" \
+        --connect-timeout 2 --max-time 3 "https://${d}" 2>/dev/null || true)"
+    resp="${resp//$'\r'/}"
+    while IFS= read -r _ml; do
+        if [[ "$_ml" == __XMG_META__:* ]]; then
+            meta="$_ml"
+        else
+            hdrs+="${_ml}"$'\n'
+        fi
+    done <<< "$resp"
+    [ -n "$meta" ] || return 1
+    meta="${meta#__XMG_META__:}"
+
+    local ver="" code="" rtt="" rip=""
+    IFS='|' read -r ver code rtt rip <<< "$meta"
+    [ "$ver" = "2" ] || [ "$ver" = "2.0" ] || return 1
+    # 官方 REALITY 最低标准：非跳转用（拒绝 3xx 重定向与 4xx/5xx 错误）
+    [[ "$code" =~ ^2[0-9]{2}$ ]] || return 1
+    if _xmg_proxy_reality_is_cdn_headers "$hdrs"; then
+        return 1
+    fi
+
+    local ms=""
+    ms="$(_xmg_proxy_sec_to_ms "$rtt")" || return 1
+
+    # 若系统存在 openssl，补齐官方要求的 X25519 曲线 + 证书有效性 + 短证书链（<= 3 层）实测
+    # 直连 curl 已解析的 remote_ip（IPv6 自动加方括号），保证与本机单栈策略 100% 一致
+    if command -v openssl >/dev/null 2>&1; then
+        local ssl_target="${d}:443"
+        if [ -n "$rip" ]; then
+            if [[ "$rip" == *:* ]]; then
+                ssl_target="[${rip}]:443"
+            else
+                ssl_target="${rip}:443"
+            fi
+        fi
+        local ssl_out="" has_conn=0 has_tls13=0 has_x25519=0 cert_ok=0 chain_len=0 _sl=""
+        local -a ssl_cmd=(openssl s_client -tls1_3 -groups X25519 -alpn h2 -servername "$d" -connect "$ssl_target")
+        if command -v timeout >/dev/null 2>&1; then
+            ssl_out="$(timeout 3 "${ssl_cmd[@]}" </dev/null 2>/dev/null || true)"
+        else
+            ssl_out="$("${ssl_cmd[@]}" </dev/null 2>/dev/null || true)"
+        fi
+        if [ -n "$ssl_out" ]; then
+            while IFS= read -r _sl; do
+                case "$_sl" in
+                    CONNECTED\(*) has_conn=1 ;;
+                    *"Protocol"*"TLSv1.3"*|*"New, TLSv1.3,"*) has_tls13=1 ;;
+                    *"Temp Key:"*"X25519"*|*"X25519MLKEM768"*) has_x25519=1 ;;
+                    *"Verify return code: 0 (ok)"*) cert_ok=1 ;;
+                    [[:space:]][0-9]*[[:space:]]s:*)
+                        chain_len=$((chain_len + 1))
+                        ;;
+                esac
+            done <<< "$ssl_out"
+            # 仅在确实建立 TLS 连接后严格判定（避免老版本 openssl 不认 -groups 参数时误杀全部合法站）
+            if [ "$has_conn" = "1" ]; then
+                [ "$has_tls13" = "1" ] && [ "$has_x25519" = "1" ] && [ "$cert_ok" = "1" ] || return 1
+                if [ "$chain_len" -gt 3 ]; then
+                    return 1
+                fi
+            fi
+        fi
+    fi
+
+    printf '%s|%s\n' "$ms" "$rip"
     return 0
 }
 
@@ -1390,129 +1598,136 @@ _xmg_proxy_reality_warn_if_cdn() {
         fam_args=(-4)
     fi
 
-    local resp="" meta="" remote_ip="" hdrs="" _rl=""
-    resp="$(curl "${fam_args[@]}" -sI -o /dev/null -D - -w "\n__XMG_IP__:%{remote_ip}" --connect-timeout 2 --max-time 3 "https://${d_one}" 2>/dev/null || true)"
+    local resp="" meta="" remote_ip="" hdrs="" ver="" code="" _rl=""
+    resp="$(curl "${fam_args[@]}" --tlsv1.3 --http2 -sI -o /dev/null -D - \
+        -w "\n__XMG_META__:%{http_version}|%{http_code}|%{remote_ip}" \
+        --connect-timeout 2 --max-time 3 "https://${d_one}" 2>/dev/null || true)"
     resp="${resp//$'\r'/}"
     while IFS= read -r _rl; do
-        if [[ "$_rl" == __XMG_IP__:* ]]; then
+        if [[ "$_rl" == __XMG_META__:* ]]; then
             meta="$_rl"
         else
             hdrs+="${_rl}"$'\n'
         fi
     done <<< "$resp"
-    remote_ip="${meta#__XMG_IP__:}"
+    if [ -n "$meta" ]; then
+        meta="${meta#__XMG_META__:}"
+        IFS='|' read -r ver code remote_ip <<< "$meta"
+    else
+        xmg_warn "检测到伪装域名 $d_one 无法完成 TLSv1.3 + HTTP/2 握手或连接超时，不符合 REALITY 官方最低标准，建议改用 --reality-sni auto"
+        return 0
+    fi
 
     if _xmg_proxy_reality_is_cdn_headers "$hdrs"; then
-        xmg_warn "检测到 REALITY 伪装域名 $d_one 存在 Cloudflare/共享 CDN 响应头！"
-        xmg_warn "风险提示: 套了 CF 等共享 CDN 的域名可能存在被他人偷流量或指纹异常风险，建议更换为无 CDN 的独立源站域名"
+        xmg_warn "检测到 REALITY 伪装域名 $d_one 套用了共享 CDN（Cloudflare/Akamai/Fastly/CloudFront 等）！"
+        xmg_warn "风险提示: 共享 CDN 域名存在被他人蹭流量或指纹异常风险，建议改用 --reality-sni auto 自动优选无 CDN 独立源站"
+    fi
+
+    if [ -n "$code" ] && [[ "$code" =~ ^3[0-9]{2}$ ]]; then
+        xmg_warn "检测到伪装域名 $d_one 返回 HTTP $code 跳转，不符合 REALITY 官方「域名非跳转用」建议，建议更换为直出 200 源站或 --reality-sni auto"
+    fi
+
+    if [ -n "$ver" ] && [ "$ver" != "2" ] && [ "$ver" != "2.0" ]; then
+        xmg_warn "检测到伪装域名 $d_one 未协商 HTTP/2 (当前: $ver)，不符合 REALITY 官方 TLSv1.3 + H2 建议"
     fi
 
     if [ -n "$remote_ip" ]; then
-        local vps_cc="" dst_cc=""
+        local vps_cc="" dst_cc="" vps_reg=""
         vps_cc="$(_xmg_proxy_ip_country "")"
         dst_cc="$(_xmg_proxy_ip_country "$remote_ip")"
-        if [ -n "$vps_cc" ] && [ -n "$dst_cc" ] && [ "$vps_cc" != "$dst_cc" ]; then
-            xmg_warn "检测到伪装目标 $d_one ($dst_cc) 与本机所在地区 ($vps_cc) 不一致，建议优先选用同地区无 CDN 源站以降低握手延迟与特征差异"
+        vps_reg="$(_xmg_proxy_reality_region_key "$vps_cc")"
+        if [ -n "$vps_cc" ] && [ -n "$dst_cc" ] && [ "$dst_cc" != "$vps_reg" ]; then
+            xmg_warn "检测到伪装目标 $d_one ($dst_cc) 与本机推荐地区池 ($vps_reg, VPS=$vps_cc) 不一致，建议改用 --reality-sni auto 匹配同区无 CDN 大流量源站"
         fi
     fi
 }
 
-# ===== REALITY 伪装目标自动优选（同地区优先、非大厂、无共享 CDN、TLS 1.3 + HTTP/2） =====
+# ===== REALITY 伪装目标按地区自动优选（JP/SG/HK 独立池，其他统一 US 通用池；无 CDN / 大流量 / 官方合规） =====
 xmg_proxy_reality_auto_target() {
+    local region_override="${1:-}"
     if [ -n "${XMG_MOCK_REALITY_AUTO_TARGET:-}" ]; then
         printf '%s\n' "$XMG_MOCK_REALITY_AUTO_TARGET"
         return 0
     fi
+
+    local vps_cc="" region_key=""
+    if [ -n "$region_override" ]; then
+        region_key="$(_xmg_proxy_reality_region_key "$region_override")"
+    else
+        if [ -z "${XMG_NET_IPV4:-}" ] || [ -z "${XMG_NET_IPV6:-}" ]; then
+            if declare -F xmg_detect_network >/dev/null 2>&1; then
+                xmg_detect_network >/dev/null 2>&1 || true
+            fi
+        fi
+        vps_cc="$(_xmg_proxy_ip_country "")"
+        region_key="$(_xmg_proxy_reality_region_key "$vps_cc")"
+    fi
+
+    # 读取当前地区池（首项作为该区静态兜底）
+    local -a primary_pool=()
+    local _p_line=""
+    while IFS= read -r _p_line; do
+        [ -n "$_p_line" ] && primary_pool+=("$_p_line")
+    done < <(_xmg_proxy_reality_pool_for_region "$region_key")
+    local fallback_default="${primary_pool[0]:-mirrors.ocf.berkeley.edu}"
+
+    # 测试模式下不发起外网探测，直接返回对应地区池首选独立域名
     if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
-        printf 'www.microsoft.com\n'
+        printf '%s\n' "$fallback_default"
         return 0
     fi
 
-    if [ -z "${XMG_NET_IPV4:-}" ] || [ -z "${XMG_NET_IPV6:-}" ]; then
-        if declare -F xmg_detect_network >/dev/null 2>&1; then
-            xmg_detect_network >/dev/null 2>&1 || true
-        fi
-    fi
+    local best_exact="" best_exact_ms=999999
+    local best_pool="" best_pool_ms=999999
+    local d="" probe="" ms=0 rip="" dst_cc=""
 
-    local -a fam_args=()
-    if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
-        fam_args=(-6)
-    elif [ "${XMG_NET_IPV4:-}" = "1" ] && [ "${XMG_NET_IPV6:-}" = "0" ]; then
-        fam_args=(-4)
-    fi
-
-    local vps_cc=""
-    vps_cc="$(_xmg_proxy_ip_country "")"
-
-    # 覆盖多地区独立机房/高校/开源镜像源（非大厂、无共享 CDN、TLS 1.3 + HTTP/2）
-    local candidates=(
-        "ftp.jaist.ac.jp"
-        "ftp.riken.jp"
-        "ftp.cuhk.edu.hk"
-        "download.nus.edu.sg"
-        "mirrors.xtom.com"
-        "mirrors.mit.edu"
-        "ftp.fau.de"
-        "ftp.halifax.rwth-aachen.de"
-        "ftp.nluug.nl"
-        "mirror.accum.se"
-        "www.mirrorservice.org"
-        "www.kernel.org"
-        "www.freebsd.org"
-    )
-
-    local best_same="" best_same_ms=999999
-    local best_any="" best_any_ms=999999
-    local d="" resp="" meta="" ver="" rtt="" rip="" hdrs="" ms=0 dst_cc=""
+    # 第一阶段：严格在当前地区独立池（JP / SG / HK / US）内按官方合规 + 握手耗时优选
     if command -v curl >/dev/null 2>&1; then
-        for d in "${candidates[@]}"; do
-            resp="$(curl "${fam_args[@]}" --tlsv1.3 --http2 -sI -o /dev/null -D - \
-                -w "\n__XMG_META__:%{http_version}|%{time_connect}|%{remote_ip}" \
-                --connect-timeout 2 --max-time 3 "https://${d}" 2>/dev/null || true)"
-            resp="${resp//$'\r'/}"
-            meta=""
-            hdrs=""
-            local _ml=""
-            while IFS= read -r _ml; do
-                if [[ "$_ml" == __XMG_META__:* ]]; then
-                    meta="$_ml"
-                else
-                    hdrs+="${_ml}"$'\n'
-                fi
-            done <<< "$resp"
-            [ -n "$meta" ] || continue
-            meta="${meta#__XMG_META__:}"
-            IFS='|' read -r ver rtt rip <<< "$meta"
-            [ "$ver" = "2" ] || [ "$ver" = "2.0" ] || continue
-            if _xmg_proxy_reality_is_cdn_headers "$hdrs"; then
-                continue
-            fi
-
-            ms="$(awk -v t="$rtt" 'BEGIN { printf "%.0f", t * 1000 }' 2>/dev/null || echo 999999)"
-            [ "$ms" = "0" ] && ms=1
+        for d in "${primary_pool[@]}"; do
+            probe="$(_xmg_proxy_reality_probe_domain "$d" 2>/dev/null || true)"
+            [ -n "$probe" ] || continue
+            IFS='|' read -r ms rip <<< "$probe"
             [[ "$ms" =~ ^[0-9]+$ ]] || continue
 
-            if [ "$ms" -lt "$best_any_ms" ]; then
-                best_any_ms="$ms"
-                best_any="$d"
+            if [ "$ms" -lt "$best_pool_ms" ]; then
+                best_pool_ms="$ms"
+                best_pool="$d"
             fi
 
-            if [ -n "$vps_cc" ] && [ -n "$rip" ]; then
+            if [ -n "$rip" ]; then
                 dst_cc="$(_xmg_proxy_ip_country "$rip")"
-                if [ "$dst_cc" = "$vps_cc" ] && [ "$ms" -lt "$best_same_ms" ]; then
-                    best_same_ms="$ms"
-                    best_same="$d"
+                if [ "$dst_cc" = "$region_key" ] && [ "$ms" -lt "$best_exact_ms" ]; then
+                    best_exact_ms="$ms"
+                    best_exact="$d"
                 fi
             fi
         done
+
+        # 第二阶段：若非 US 独立池在极端网络下全军覆没，安全降级探测 US 通用池
+        if [ -z "$best_exact" ] && [ -z "$best_pool" ] && [ "$region_key" != "US" ]; then
+            local -a us_pool=()
+            while IFS= read -r _p_line; do
+                [ -n "$_p_line" ] && us_pool+=("$_p_line")
+            done < <(_xmg_proxy_reality_pool_for_region "US")
+            for d in "${us_pool[@]}"; do
+                probe="$(_xmg_proxy_reality_probe_domain "$d" 2>/dev/null || true)"
+                [ -n "$probe" ] || continue
+                IFS='|' read -r ms rip <<< "$probe"
+                [[ "$ms" =~ ^[0-9]+$ ]] || continue
+                if [ "$ms" -lt "$best_pool_ms" ]; then
+                    best_pool_ms="$ms"
+                    best_pool="$d"
+                fi
+            done
+        fi
     fi
 
-    if [ -n "$best_same" ]; then
-        printf '%s\n' "$best_same"
-    elif [ -n "$best_any" ]; then
-        printf '%s\n' "$best_any"
+    if [ -n "$best_exact" ]; then
+        printf '%s\n' "$best_exact"
+    elif [ -n "$best_pool" ]; then
+        printf '%s\n' "$best_pool"
     else
-        printf 'mirrors.xtom.com\n'
+        printf '%s\n' "$fallback_default"
     fi
     return 0
 }
@@ -1522,13 +1737,17 @@ xmg_proxy_reality_auto_target() {
 xmg_proxy_reality_wizard() {
     local r_port r_listen r_uuid r_sni r_dest r_path r_mode r_ext r_public cur_listen def_sni def_dest
 
+    local _wiz_auto=0
     def_sni="$(xmg_state_get PROXY_REALITY_SNI "")"
-    if [ -z "$def_sni" ] || { [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" != "1" ] && [ "$def_sni" = "www.microsoft.com" ]; }; then
-        xmg_info "正在为当前 VPS 自动测速优选 TLS 1.3 + HTTP/2 伪装目标..."
-        def_sni="$(xmg_proxy_reality_auto_target 2>/dev/null || echo "www.microsoft.com")"
+    if [ -z "$def_sni" ] || { [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" != "1" ] && { [ "$def_sni" = "www.microsoft.com" ] || [ "$def_sni" = "mirrors.ocf.berkeley.edu" ]; }; }; then
+        xmg_info "正在按本机地区自动测速优选无 CDN / 大流量 REALITY 伪装目标..."
+        def_sni="$(xmg_proxy_reality_auto_target 2>/dev/null || printf 'mirrors.ocf.berkeley.edu\n')"
+        _wiz_auto=1
     fi
     def_dest="$(xmg_state_get PROXY_REALITY_DEST "")"
-    [ -n "$def_dest" ] || def_dest="${def_sni}:443"
+    if [ "$_wiz_auto" = "1" ] || [ -z "$def_dest" ]; then
+        def_dest="${def_sni}:443"
+    fi
 
     cur_listen="$(xmg_state_get PROXY_REALITY_LISTEN)"
     if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
@@ -1545,6 +1764,9 @@ xmg_proxy_reality_wizard() {
     r_listen="$(_xmg_read "监听地址" "$cur_listen")"
     r_uuid="$(_xmg_read "UUID(客户端必须一致，留空自动生成)" "$(xmg_state_get PROXY_REALITY_UUID "$(xmg_state_get PROXY_VLESS_UUID "")")")"
     r_sni="$(_xmg_read "serverName(伪装域名)" "$def_sni")"
+    if [ -n "$r_sni" ] && [ "$r_sni" != "$def_sni" ] && [ "$def_dest" = "${def_sni}:443" ]; then
+        def_dest="${r_sni%%,*}:443"
+    fi
     r_dest="$(_xmg_read "target(回落目标 host:port，旧名 dest)" "$def_dest")"
     r_path="$(_xmg_read "path" "$(xmg_state_get PROXY_REALITY_PATH "/xhttp")")"
     r_mode="$(_xmg_read "mode(auto/packet-up/stream-up/stream-one)" "$(xmg_state_get PROXY_REALITY_MODE "auto")")"

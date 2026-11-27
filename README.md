@@ -61,7 +61,7 @@ xmg doctor --dry-run
 # 代理配置（幂等 CLI，支持分别或同时启用）
 xmg proxy apply --socks on --socks-port 1080 --socks-user u --socks-pass 'p'
 xmg proxy apply --vless on --vless-port 443 --vless-domain example.com --vless-uuid <uuid>
-xmg proxy apply --reality on --reality-port 8443 --reality-sni www.microsoft.com   # 免证书，自动生成密钥对
+xmg proxy apply --reality on --reality-port 8443 --reality-sni auto   # 免证书，按本机地区(JP/SG/HK/US)自动优选无 CDN 大流量源站并生成密钥对
 xmg proxy apply --reality on --public-host 203.0.113.9   # NAT/容器机型：显式声明客户端可达的公网地址
 xmg proxy apply --external-port 20000   # NAT 机型声明映射后的公网端口（单入站）
 xmg proxy apply --vless-external-port 20001 --reality-external-port 20002         # 多入站分别声明
