@@ -507,6 +507,83 @@ xmg_xray_restore_systemd_unit() {
     xmg_info "Xray 已恢复官方 systemd unit 配置（重启服务后生效）"
 }
 
+# ===== 运行时参数全量重同步（三系统 init 服务 + 自适应 bufferSize）=====
+xmg_xray_sync_runtime() {
+    local unit_only=0
+    if [ "${1:-}" = "--unit-only" ]; then
+        unit_only=1
+    fi
+
+    if [ "${_XMG_IN_SYNC_RUNTIME:-0}" = "1" ]; then
+        return 0
+    fi
+    local _XMG_IN_SYNC_RUNTIME=1
+
+    if declare -F xmg_os_detect >/dev/null 2>&1; then
+        if [ -n "${MOCK_OS_ID:-}" ] || [ -n "${MOCK_INIT:-}" ]; then
+            xmg_os_detect force >/dev/null 2>&1 || true
+        else
+            xmg_os_detect >/dev/null 2>&1 || true
+        fi
+    fi
+
+    local cfg="${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}"
+    local rc=0 _lib_dir="" _sf="" _pf=""
+    xmg_xray_patch_systemd_unit "$cfg" || rc=$?
+
+    if [ "$unit_only" -eq 1 ]; then
+        return "$rc"
+    fi
+
+    if ! declare -F xmg_state_get >/dev/null 2>&1; then
+        _lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+        for _sf in "$_lib_dir/state.sh" "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/state.sh"; do
+            if [ -r "$_sf" ]; then
+                # shellcheck source=/dev/null
+                source "$_sf" >/dev/null 2>&1 || true
+                break
+            fi
+        done
+    fi
+
+    if declare -F xmg_state_get >/dev/null 2>&1; then
+        declare -F xmg_state_load >/dev/null 2>&1 && xmg_state_load >/dev/null 2>&1 || true
+        if [ "$(xmg_state_get XMG_BUFFER_AUTO 0)" = "1" ]; then
+            local has_inbound=0
+            if [ "$(xmg_state_get PROXY_SOCKS_ENABLED 0)" = "1" ] \
+                || [ "$(xmg_state_get PROXY_VLESS_ENABLED 0)" = "1" ] \
+                || [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" = "1" ]; then
+                has_inbound=1
+            fi
+
+            if [ "$has_inbound" = "1" ]; then
+                if ! declare -F xmg_proxy_apply >/dev/null 2>&1; then
+                    _lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+                    for _pf in "$_lib_dir/proxy.sh" "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/proxy.sh"; do
+                        if [ -r "$_pf" ]; then
+                            # shellcheck source=/dev/null
+                            source "$_pf" >/dev/null 2>&1 || true
+                            break
+                        fi
+                    done
+                fi
+                if declare -F xmg_proxy_apply >/dev/null 2>&1; then
+                    xmg_proxy_apply --buffer-size auto || rc=$?
+                fi
+            elif [ -f "${XMG_STATE_FILE:-}" ] && declare -F xmg_state_adaptive_buffer_size >/dev/null 2>&1; then
+                local _target_buf="" _cur_buf=""
+                _target_buf="$(xmg_state_adaptive_buffer_size 2>/dev/null || true)"
+                _cur_buf="$(xmg_state_get XMG_BUFFER_SIZE "")"
+                if [ -n "$_target_buf" ] && [ "$_target_buf" != "$_cur_buf" ]; then
+                    xmg_state_set XMG_BUFFER_SIZE "$_target_buf" >/dev/null 2>&1 || true
+                fi
+            fi
+        fi
+    fi
+
+    return "$rc"
+}
+
 # ===== 安装 / 更新 =====
 # 内核安装/更新委托给 core.sh（按 state 记录的通道装 stable/preview/pinned），
 # 本函数只负责 drop-in 覆盖与开机自启等 systemd 侧收尾。

@@ -81,6 +81,20 @@ if ! declare -F xmg_core_version >/dev/null 2>&1; then
 fi
 unset _XMG_PROXY_LIBDIR
 
+# 按需加载 xray.sh：不在加载期引入，避免覆盖 xmg_xray_binary（selftest 测试桩）
+_xmg_proxy_load_xray_lib() {
+    declare -F xmg_xray_sync_runtime >/dev/null 2>&1 && return 0
+    local _f=""
+    for _f in "${XMG_LIB_DIR:-$XMG_HOME/lib}/xray.sh" "$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/xray.sh"; do
+        if [ -r "$_f" ]; then
+            # shellcheck source=/dev/null
+            source "$_f"
+            declare -F xmg_xray_sync_runtime >/dev/null 2>&1 && return 0
+        fi
+    done
+    return 1
+}
+
 # acme.sh 证书申请路径。
 # 安装目录自包含约束：acme.sh 与证书产物都必须落在 XMG_HOME 单一目录树内，
 # 不得散落到 $HOME（默认 ~/.acme.sh）或 /etc/letsencrypt。
@@ -130,6 +144,7 @@ xmg_proxy_parse_args() {
             --reality-private-key) PARAMS["reality_private_key"]="${2:-}"; shift 2 || return 2 ;;
             --reality-public-key|--reality-pbk) PARAMS["reality_public_key"]="${2:-}"; shift 2 || return 2 ;;
             --reality-sid)       PARAMS["reality_sid"]="${2:-}";       shift 2 || return 2 ;;
+            --buffer-size)       PARAMS["buffer_size"]="${2:-}";       shift 2 || return 2 ;;
             *)
                 xmg_error "未知参数: $1"
                 return 2
@@ -266,6 +281,29 @@ xmg_proxy_apply() {
     _xmg_stage_param PROXY_REALITY_PRIVATE_KEY "${PARAMS[reality_private_key]:-}"
     _xmg_stage_param PROXY_REALITY_PUBLIC_KEY  "${PARAMS[reality_public_key]:-}"
     _xmg_stage_param PROXY_REALITY_SHORT_ID  "${PARAMS[reality_sid]:-}"
+
+    if [ -n "${PARAMS[buffer_size]+set}" ]; then
+        local _buf_arg="${PARAMS[buffer_size]}"
+        if [ "$_buf_arg" = "auto" ]; then
+            local _buf_auto_val=""
+            _buf_auto_val="$(xmg_state_adaptive_buffer_size)"
+            _xmg_stage XMG_BUFFER_AUTO "1"
+            _xmg_stage XMG_BUFFER_SIZE "$_buf_auto_val"
+        elif [[ "$_buf_arg" =~ ^[0-9]+$ ]] && [ "${#_buf_arg}" -le 9 ] && [ "$((10#$_buf_arg))" -ge 1 ]; then
+            _xmg_stage XMG_BUFFER_AUTO "0"
+            _xmg_stage XMG_BUFFER_SIZE "$((10#$_buf_arg))"
+        else
+            xmg_error "buffer-size 必须为 auto 或正整数: '$_buf_arg'"
+            xmg_state_stage_clear
+            return 2
+        fi
+    elif [ "$(xmg_state_get XMG_BUFFER_AUTO 0)" = "1" ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; then
+        local _buf_sync_val=""
+        _buf_sync_val="$(xmg_state_adaptive_buffer_size)"
+        if [ -n "$_buf_sync_val" ] && [ "$_buf_sync_val" != "$(xmg_state_get XMG_BUFFER_SIZE "")" ]; then
+            _xmg_stage XMG_BUFFER_SIZE "$_buf_sync_val"
+        fi
+    fi
 
     if [ -n "${PARAMS[socks]:-}" ]; then
         _xmg_stage_onoff PROXY_SOCKS_ENABLED "${PARAMS[socks]}" || {
@@ -449,10 +487,21 @@ xmg_proxy_apply() {
         return 4
     fi
 
+    if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ]; then
+        _xmg_proxy_load_xray_lib >/dev/null 2>&1 || true
+    fi
+
     # 双文件联合两阶段原子提交：由 xmg_state_commit 执行（Phase 1 预检失败绝不污染 state.env）
     xmg_state_commit "$tmp"
     rc=$?
     rm -rf "$tmpdir"
+    if [ "$rc" -eq 0 ] && [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] && [ "${_XMG_IN_SYNC_RUNTIME:-0}" != "1" ]; then
+        if declare -F xmg_xray_sync_runtime >/dev/null 2>&1; then
+            xmg_xray_sync_runtime --unit-only >/dev/null 2>&1 || true
+        elif declare -F xmg_xray_patch_systemd_unit >/dev/null 2>&1; then
+            xmg_xray_patch_systemd_unit "${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}" >/dev/null 2>&1 || true
+        fi
+    fi
     return "$rc"
 }
 

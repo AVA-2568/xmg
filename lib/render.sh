@@ -89,8 +89,10 @@ _XMG_DEFAULT_CONFIG_TEMPLATE='{
   "policy": {
     "levels": {
       "0": {
-        "bufferSize": 4,
-        "connIdle": 60
+        "connIdle": 60,
+        "uplinkOnly": 0,
+        "downlinkOnly": 0,
+        "bufferSize": 4
       }
     }
   },
@@ -864,8 +866,10 @@ _xmg_render_config_bash() {
     printf '  "policy": {\n'
     printf '    "levels": {\n'
     printf '      "0": {\n'
-    printf '        "bufferSize": %s,\n' "$bufsz"
-    printf '        "connIdle": 60\n'
+    printf '        "connIdle": 60,\n'
+    printf '        "uplinkOnly": 0,\n'
+    printf '        "downlinkOnly": 0,\n'
+    printf '        "bufferSize": %s\n' "$bufsz"
     printf '      }\n'
     printf '    }\n'
     printf '  },\n'
@@ -1322,8 +1326,10 @@ xmg_render_config() {
 .log.error = $error_log |
 .log.access = "none" |
 .log.loglevel = "warning" |
-.policy.levels["0"].bufferSize = ($buffer_size | tonumber) |
 .policy.levels["0"].connIdle = 60 |
+.policy.levels["0"].uplinkOnly = 0 |
+.policy.levels["0"].downlinkOnly = 0 |
+.policy.levels["0"].bufferSize = ($buffer_size | tonumber) |
 .dns.servers = $dns_servers |
 .dns.queryStrategy = $stack_strategy |
 (

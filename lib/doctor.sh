@@ -511,6 +511,35 @@ _xmg_doctor_external_port_hint() {
     return 0
 }
 
+# bufferSize 与当前机型推荐分档不一致时的非致命建议提示（绝不影响退出码）
+_xmg_doctor_buffer_drift_hint() {
+    local sf="${XMG_STATE_FILE:-${XMG_ETC_DIR:-${XMG_HOME:-/opt/xmg}/etc}/xray/state.env}"
+    [ -f "$sf" ] || return 0
+
+    if ! declare -F xmg_state_adaptive_buffer_size >/dev/null 2>&1 || ! declare -F xmg_state_get >/dev/null 2>&1; then
+        local _lib_dir="" _sf_lib=""
+        _lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+        for _sf_lib in "$_lib_dir/state.sh" "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/state.sh"; do
+            if [ -r "$_sf_lib" ]; then
+                # shellcheck source=/dev/null
+                source "$_sf_lib" >/dev/null 2>&1 || true
+                break
+            fi
+        done
+    fi
+    declare -F xmg_state_get >/dev/null 2>&1 || return 0
+    declare -F xmg_state_adaptive_buffer_size >/dev/null 2>&1 || return 0
+    declare -F xmg_state_load >/dev/null 2>&1 && xmg_state_load >/dev/null 2>&1 || true
+
+    local cur_buf="" rec_buf=""
+    cur_buf="$(xmg_state_get XMG_BUFFER_SIZE "" 2>/dev/null || true)"
+    rec_buf="$(xmg_state_adaptive_buffer_size 2>/dev/null || true)"
+    if [ -n "$cur_buf" ] && [ -n "$rec_buf" ] && [ "$cur_buf" != "$rec_buf" ]; then
+        printf 'bufferSize=%s，当前机型推荐 %s (可执行 xmg proxy apply --buffer-size auto 同步)' "$cur_buf" "$rec_buf"
+    fi
+    return 0
+}
+
 _xmg_doctor_get_listening_ports() {
     if [ -n "${MOCK_LISTENING_PORTS:-}" ]; then
         printf '%s' "$MOCK_LISTENING_PORTS"
@@ -1138,6 +1167,12 @@ xmg_doctor_run() {
     if [ -n "$go_drift" ]; then
         printf '%s[提示]%s Go 参数已过期（%s），请重跑 xmg xray restart 刷新\n' \
             "$c_yellow" "$c_reset" "$go_drift"
+    fi
+
+    local buf_hint=""
+    buf_hint="$(_xmg_doctor_buffer_drift_hint)"
+    if [ -n "$buf_hint" ]; then
+        printf '%s[提示]%s %s\n' "$c_yellow" "$c_reset" "$buf_hint"
     fi
 
     # [DNS]

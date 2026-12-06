@@ -120,7 +120,8 @@ xmg_state_defaults() {
         'WARP_IPV4=' \
         'WARP_IPV6=' \
         'WARP_RESERVED=' \
-        'WARP_GEO_MODE=auto'
+        'WARP_GEO_MODE=auto' \
+        'XMG_BUFFER_AUTO=1'
 }
 
 declare -gA XMG_STATE_DEFAULTS=()
@@ -128,6 +129,37 @@ while IFS= read -r _xmg_def_line; do
     XMG_STATE_DEFAULTS["${_xmg_def_line%%=*}"]="${_xmg_def_line#*=}"
 done < <(xmg_state_defaults)
 unset _xmg_def_line
+
+# 按内存分档（cgroup 感知）计算推荐 Xray policy.levels.0.bufferSize (KB)
+xmg_state_adaptive_buffer_size() {
+    local prof="${1:-}"
+    if [ -z "$prof" ]; then
+        if ! declare -F xmg_detect_mem_profile >/dev/null 2>&1; then
+            local _det_f=""
+            for _det_f in \
+                "$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/detect.sh" \
+                "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/detect.sh"; do
+                if [ -r "$_det_f" ]; then
+                    # shellcheck source=/dev/null
+                    source "$_det_f" >/dev/null 2>&1 || true
+                    break
+                fi
+            done
+        fi
+        if declare -F xmg_detect_mem_profile >/dev/null 2>&1; then
+            prof="$(xmg_detect_mem_profile 2>/dev/null || printf 'low')"
+        else
+            prof="low"
+        fi
+    fi
+    case "$prof" in
+        extreme_low) printf '4\n' ;;
+        low)         printf '32\n' ;;
+        mid)         printf '128\n' ;;
+        high)        printf '512\n' ;;
+        *)           printf '32\n' ;;
+    esac
+}
 
 # ===== 内部工具 =====
 # 合法键名：字母或下划线开头，其余为字母数字下划线。
@@ -268,6 +300,10 @@ xmg_state_load() {
             # 去除 CRLF 残留（Windows 编辑过的 state.env 会带\r）
             XMG_STATE["$key"]="${val%$'\r'}"
         done < "$XMG_STATE_FILE"
+        # 遗留老 state.env 不含 XMG_BUFFER_AUTO= 时视为静态锁定（0），保留升级兼容性
+        if [ -z "${XMG_STATE[XMG_BUFFER_AUTO]+set}" ]; then
+            XMG_STATE["XMG_BUFFER_AUTO"]=0
+        fi
     else
         # 文件不存在：读接口仍需给出可用值，否则调用方会拿到空串并误判
         while IFS= read -r line; do
@@ -561,7 +597,7 @@ _xmg_state_validate_positive_int() {
 }
 
 xmg_state_validate() {
-    local socks_on vless_on reality_on _bufsz _keep
+    local socks_on vless_on reality_on _bufsz _bufauto _keep
 
     _state_val socks_on PROXY_SOCKS_ENABLED
     _state_val vless_on PROXY_VLESS_ENABLED
@@ -571,9 +607,11 @@ xmg_state_validate() {
     _xmg_state_validate_onoff PROXY_VLESS_ENABLED "$vless_on" || return 2
     _xmg_state_validate_onoff PROXY_REALITY_ENABLED "$reality_on" || return 2
 
-    # bufferSize 恒为小值，仅校验为正整数
+    # bufferSize 恒为小值，仅校验为正整数；XMG_BUFFER_AUTO 只能为 0 或 1
     _state_val _bufsz XMG_BUFFER_SIZE
     _xmg_state_validate_positive_int XMG_BUFFER_SIZE "$_bufsz" || return 2
+    _state_val _bufauto XMG_BUFFER_AUTO
+    _xmg_state_validate_onoff XMG_BUFFER_AUTO "$_bufauto" || return 2
     # 备份保留份数
     _state_val _keep XMG_BACKUP_KEEP
     _xmg_state_validate_positive_int XMG_BACKUP_KEEP "$_keep" || return 2

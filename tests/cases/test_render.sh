@@ -258,8 +258,10 @@ t_contains "共存产物 tlsSettings 包含 rejectUnknownSni: true" "$C3" '"reje
 # 6.2 Freedom 出站闭环 domainStrategy
 t_contains "默认/双栈下 freedom 出站包含 domainStrategy: UseIP" "$C3" '"domainStrategy": "UseIP"'
 
-# 6.3 Policy 连接空闲超时收缩至 60 秒
+# 6.3 Policy 连接空闲超时收缩至 60 秒与官方上行/下行建议值
 t_contains "Policy 配置包含 connIdle: 60" "$C3" '"connIdle": 60'
+t_contains "Policy 配置包含官方建议 uplinkOnly: 0" "$C3" '"uplinkOnly": 0'
+t_contains "Policy 配置包含官方建议 downlinkOnly: 0" "$C3" '"downlinkOnly": 0'
 
 # 6.4 默认/双栈下 DNS DoH 与 queryStrategy
 t_contains "默认/双栈下 DNS servers 包含 1.1.1.1" "$C3" '"https+local://1.1.1.1/dns-query"'
@@ -326,6 +328,9 @@ C_BASH_DUAL="$(xmg_render_config 1 1)"
 t_json_valid "纯 Bash 模式双方案共存配置是合法 JSON" "$C_BASH_DUAL"
 t_contains "纯 Bash 模式双方案包含 inbound-socks" "$C_BASH_DUAL" '"inbound-socks"'
 t_contains "纯 Bash 模式双方案包含 inbound-vless" "$C_BASH_DUAL" '"inbound-vless"'
+t_contains "纯 Bash 模式 Policy 包含 connIdle: 60" "$C_BASH_DUAL" '"connIdle": 60'
+t_contains "纯 Bash 模式 Policy 包含 uplinkOnly: 0" "$C_BASH_DUAL" '"uplinkOnly": 0'
+t_contains "纯 Bash 模式 Policy 包含 downlinkOnly: 0" "$C_BASH_DUAL" '"downlinkOnly": 0'
 
 XMG_NET_IPV4=0
 XMG_NET_IPV6=1
