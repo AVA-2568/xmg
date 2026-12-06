@@ -196,6 +196,151 @@ xmg_confirm() {
     esac
 }
 
+# ===== 交互 UI 原语（纯 Bash，零外部依赖） =====
+
+# 判定当前是否处于可交互终端（支持测试通过 XMG_UI_FORCE_TTY=1 覆写）
+xmg_ui_has_interactive_tty() {
+    [ "${XMG_UI_FORCE_TTY:-0}" = "1" ] || { [ -t 0 ] && xmg_has_tty; }
+}
+
+# 绘制标准分隔头（仅 2~3 行；非 XMG_NO_CLEAR=1 且 stdout 为 TTY 时清屏）
+xmg_ui_banner() {
+    local title="${1:-}"
+    local subtitle="${2:-}"
+
+    if [ "${XMG_NO_CLEAR:-0}" != "1" ] && xmg_has_tty; then
+        clear 2>/dev/null || true
+    fi
+
+    printf '%s========== %s ==========%s\n' "$XMG_C_BOLD" "$title" "$XMG_C_RESET"
+    if [ -n "$subtitle" ]; then
+        printf '%s%s%s\n' "$XMG_C_CYAN" "$subtitle" "$XMG_C_RESET"
+    fi
+    printf '\n'
+}
+
+# 内部辅助：读取单行用户输入（支持 XMG_UI_USE_TTY=1 与静默模式 silent=1）
+_xmg_ui_read_line() {
+    local _xmg_out="$1"
+    local _xmg_silent="${2:-0}"
+    local _xmg_line=""
+    local _xmg_rc=0
+
+    if [ "$_xmg_silent" = "1" ]; then
+        if [ "${XMG_UI_USE_TTY:-0}" = "1" ] && [ -r /dev/tty ]; then
+            IFS= read -rs _xmg_line < /dev/tty || _xmg_rc=$?
+            printf '\n' >&2
+        elif [ -t 0 ]; then
+            IFS= read -rs _xmg_line || _xmg_rc=$?
+            printf '\n' >&2
+        else
+            IFS= read -r _xmg_line || _xmg_rc=$?
+        fi
+    else
+        if [ "${XMG_UI_USE_TTY:-0}" = "1" ] && [ -r /dev/tty ]; then
+            IFS= read -r _xmg_line < /dev/tty || _xmg_rc=$?
+        else
+            IFS= read -r _xmg_line || _xmg_rc=$?
+        fi
+    fi
+
+    [ "$_xmg_rc" -eq 0 ] || return "$_xmg_rc"
+    printf -v "$_xmg_out" '%s' "$_xmg_line"
+    return 0
+}
+
+# 读取文本输入：支持默认值、allow_empty=1 时输入 - 清空、q/Q/EOF 返回 1 且不污染目标变量
+xmg_ui_prompt_input() {
+    local _xmg_ui_var="$1"
+    local _xmg_ui_prompt="${2:-请输入}"
+    local _xmg_ui_def="${3:-}"
+    local _xmg_ui_allow_empty="${4:-0}"
+    local _xmg_ui_ans=""
+
+    [[ "$_xmg_ui_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 1
+
+    if [ -n "$_xmg_ui_def" ] && [ "$_xmg_ui_allow_empty" = "1" ]; then
+        printf '%s [默认: %s, 输入 - 清空, q 取消]: ' "$_xmg_ui_prompt" "$_xmg_ui_def" >&2
+    elif [ -n "$_xmg_ui_def" ]; then
+        printf '%s [默认: %s, q 取消]: ' "$_xmg_ui_prompt" "$_xmg_ui_def" >&2
+    elif [ "$_xmg_ui_allow_empty" = "1" ]; then
+        printf '%s [输入 - 清空, q 取消]: ' "$_xmg_ui_prompt" >&2
+    else
+        printf '%s [q 取消]: ' "$_xmg_ui_prompt" >&2
+    fi
+
+    _xmg_ui_read_line _xmg_ui_ans 0 || return 1
+
+    case "$_xmg_ui_ans" in
+        q|Q)
+            return 1
+            ;;
+    esac
+
+    if [ "$_xmg_ui_ans" = "-" ] && [ "$_xmg_ui_allow_empty" = "1" ]; then
+        printf -v "$_xmg_ui_var" '%s' ''
+        return 0
+    fi
+
+    if [ -z "$_xmg_ui_ans" ]; then
+        _xmg_ui_ans="$_xmg_ui_def"
+    fi
+
+    printf -v "$_xmg_ui_var" '%s' "$_xmg_ui_ans"
+    return 0
+}
+
+# 读取敏感输入（密码/密钥）：has_existing=1 时空回车设 "" 返回 0，q/Q/EOF 返回 1 且不改原值
+xmg_ui_prompt_secret() {
+    local _xmg_ui_var="$1"
+    local _xmg_ui_prompt="${2:-密码}"
+    local _xmg_ui_has_existing="${3:-0}"
+    local _xmg_ui_ans=""
+
+    [[ "$_xmg_ui_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 1
+
+    if [ "$_xmg_ui_has_existing" = "1" ]; then
+        printf '%s [留空保留原值, q 取消]: ' "$_xmg_ui_prompt" >&2
+    else
+        printf '%s [q 取消]: ' "$_xmg_ui_prompt" >&2
+    fi
+
+    _xmg_ui_read_line _xmg_ui_ans 1 || return 1
+
+    case "$_xmg_ui_ans" in
+        q|Q)
+            return 1
+            ;;
+    esac
+
+    printf -v "$_xmg_ui_var" '%s' "$_xmg_ui_ans"
+    return 0
+}
+
+# 交互确认：default=N 时 [y/N]，default=Y 时 [Y/n]（空回车返回 0；EOF 返回 1）
+xmg_ui_confirm() {
+    local prompt="${1:-确认?}"
+    local def="${2:-N}"
+    local ans=""
+
+    case "$def" in
+        y|Y)
+            printf '%s [Y/n]: ' "$prompt" >&2
+            _xmg_ui_read_line ans 0 || return 1
+            [ -z "$ans" ] && return 0
+            ;;
+        *)
+            printf '%s [y/N]: ' "$prompt" >&2
+            _xmg_ui_read_line ans 0 || return 1
+            ;;
+    esac
+
+    case "$ans" in
+        y|Y|yes|YES|Yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 xmg_timestamp() {
     date '+%Y%m%d-%H%M%S'
 }

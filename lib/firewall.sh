@@ -496,6 +496,115 @@ _xmg_fw_enabled_proxy_ports() {
     return 0
 }
 
+# 只读探测当前防火墙是否处于激活状态（ufw active 或 iptables 挂载 XMG-IN）
+xmg_firewall_is_active() {
+    if xmg_firewall_is_ufw; then
+        xmg_cmd_exists ufw || return 1
+        local ufw_out=""
+        ufw_out="$(LC_ALL=C ufw status 2>/dev/null || true)"
+        case "$ufw_out" in
+            *"Status: active"*) return 0 ;;
+        esac
+        return 1
+    fi
+
+    [ -f "$XMG_FW_ENABLED_FILE" ] && return 0
+
+    local ipt_out="" bin=""
+    for bin in iptables ip6tables; do
+        xmg_cmd_exists "$bin" || continue
+        ipt_out="$("$bin" -S INPUT 2>/dev/null || true)"
+        case "$ipt_out" in
+            *"-j ${XMG_FW_CHAIN}"$'\n'*|*"-j ${XMG_FW_CHAIN}"|*"-j ${XMG_FW_CHAIN} "*)
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# 只读检查当前已启用的代理入站端口中哪些尚未被防火墙放行，逐行输出 <port>/<proto>
+xmg_firewall_missing_proxy_ports() {
+    xmg_firewall_is_active || return 0
+
+    _xmg_fw_load_state || return 0
+    if declare -F xmg_state_load >/dev/null 2>&1; then
+        xmg_state_load >/dev/null 2>&1 || true
+    fi
+
+    local -a req_ports=()
+    local p=""
+    while IFS= read -r p; do
+        [ -n "$p" ] && req_ports+=("${p}/tcp")
+    done < <(_xmg_fw_enabled_proxy_ports 2>/dev/null)
+
+    if [ "$(xmg_state_get PROXY_SOCKS_ENABLED 0 2>/dev/null || printf 0)" = "1" ] && \
+       [ "$(xmg_state_get PROXY_SOCKS_UDP 0 2>/dev/null || printf 0)" = "1" ]; then
+        local sp=""
+        sp="$(xmg_state_get PROXY_SOCKS_PORT "" 2>/dev/null || true)"
+        case "$sp" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$sp" -ge 1 ] && [ "$sp" -le 65535 ]; then
+                    req_ports+=("${sp}/udp")
+                fi
+                ;;
+        esac
+    fi
+
+    [ "${#req_ports[@]}" -eq 0 ] && return 0
+
+    local -A allowed=()
+    local line="" rule_p="" rule_pr=""
+
+    if xmg_firewall_is_ufw; then
+        local ufw_out=""
+        ufw_out="$(LC_ALL=C ufw status 2>/dev/null || true)"
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^([0-9]+)(/(tcp|udp))?([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]|$) ]]; then
+                rule_p="${BASH_REMATCH[1]}"
+                rule_pr="${BASH_REMATCH[3]}"
+                if [ -n "$rule_pr" ]; then
+                    allowed["${rule_p}/${rule_pr}"]=1
+                else
+                    allowed["${rule_p}/tcp"]=1
+                    allowed["${rule_p}/udp"]=1
+                fi
+            fi
+        done <<< "$ufw_out"
+    else
+        if [ -r "$XMG_FW_ALLOW_FILE" ]; then
+            while IFS= read -r line; do
+                [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+                line="${line//[[:space:]]/}"
+                rule_p="${line%%/*}"
+                rule_pr="${line#*/}"
+                [ "$rule_p" = "$line" ] && rule_pr="tcp"
+                [ -n "$rule_p" ] && allowed["${rule_p}/${rule_pr}"]=1
+            done < "$XMG_FW_ALLOW_FILE"
+        fi
+
+        local bin="" ipt_chain_out=""
+        for bin in iptables ip6tables; do
+            xmg_cmd_exists "$bin" || continue
+            ipt_chain_out="$("$bin" -S "$XMG_FW_CHAIN" 2>/dev/null || true)"
+            while IFS= read -r line; do
+                if [[ "$line" =~ -p[[:space:]]+(tcp|udp)[[:space:]].*--dport[[:space:]]+([0-9]+)[[:space:]].*-j[[:space:]]+(RETURN|ACCEPT)([[:space:]]|$) ]]; then
+                    allowed["${BASH_REMATCH[2]}/${BASH_REMATCH[1]}"]=1
+                fi
+            done <<< "$ipt_chain_out"
+        done
+    fi
+
+    local entry=""
+    for entry in "${req_ports[@]}"; do
+        if [ -z "${allowed[$entry]:-}" ]; then
+            printf '%s\n' "$entry"
+        fi
+    done
+    return 0
+}
+
 xmg_firewall_allow_basic() {
     xmg_require_root
 
