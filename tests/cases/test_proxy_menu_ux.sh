@@ -390,6 +390,80 @@ _pmu_iso_out="$(
 t_equals "孤立目录缺少 system/firewall 时安全降级返回 0" "$?" "0"
 t_contains "孤立环境缺少 system.sh 时监听状态降级为 [未知]" "$_pmu_iso_out" "[未知]"
 
+# ==================================================================
+# 8. Fix Round 1 回归验证：VLESS 证书延后提交与 q 取消隔离、_xmg_proxy_pause 触达与边界修整
+# ==================================================================
+# 8.1 edit_vless 选项 7 选择 acme / user 证书操作后按 q 取消，不得提前修改 state.env 或触发签发/自签
+_pmu_cert_snap="$(cat "$XMG_STATE_FILE")"
+_pmu_cert_log="$_PMU_TMP/cert_calls.log"
+: > "$_pmu_cert_log"
+(
+    xmg_proxy_acme_issue() { printf 'ACME:%s\n' "$*" >> "$_pmu_cert_log"; return 0; }
+    xmg_proxy_self_sign_cert() { printf 'SELF:%s\n' "$*" >> "$_pmu_cert_log"; return 0; }
+    xmg_proxy_edit_vless <<< $'7\nacme\ny\nq\n' >/dev/null 2>&1
+    xmg_proxy_edit_vless <<< $'7\nuser\nq\nq\n' >/dev/null 2>&1
+    xmg_proxy_edit_vless <<< $'7\nuser\n'"$_PMU_TMP/miss_a.crt"$'\nq\nq\n' >/dev/null 2>&1
+    xmg_proxy_edit_vless <<< $'7\nuser\n'"$_PMU_TMP/miss_b.crt"$'\n'"$_PMU_TMP/miss_b.key"$'\ny\nq\n' >/dev/null 2>&1
+    XMG_NET_NAT=1 xmg_proxy_vless_wizard <<< $'2087\nwiz-cancel.example.com\n1\nq\n' >/dev/null 2>&1
+)
+t_equals "edit_vless 选项 7 及 wizard 中途 q 取消不提前触发 acme/self_sign" "$(cat "$_pmu_cert_log")" ""
+t_equals "edit_vless 选项 7 及 wizard 中途 q 取消不修改 state.env" "$(cat "$XMG_STATE_FILE")" "$_pmu_cert_snap"
+t_assert "q 取消后未在磁盘创建 miss_b.crt" test ! -e "$_PMU_TMP/miss_b.crt"
+
+# 8.2 edit_vless 选项 7 在真正按 s 保存时才触发延后的自签证书并随单一事务落盘
+_pmu_def_crt="$_PMU_TMP/deferred.crt"
+_pmu_def_key="$_PMU_TMP/deferred.key"
+(
+    xmg_proxy_self_sign_cert() {
+        printf 'SELF_SAVED:%s\n' "$2" >> "$_pmu_cert_log"
+        printf 'stub_cert\n' > "$2"
+        printf 'stub_key\n' > "$3"
+        xmg_state_stage PROXY_VLESS_CERT_SOURCE "user"
+        xmg_state_stage PROXY_VLESS_CERT_FILE "$2"
+        xmg_state_stage PROXY_VLESS_KEY_FILE "$3"
+        return 0
+    }
+    xmg_proxy_edit_vless <<< $'7\nuser\n'"$_pmu_def_crt"$'\n'"$_pmu_def_key"$'\ny\ns\n' >/dev/null 2>&1
+)
+xmg_state_load >/dev/null 2>&1 || true
+t_contains "edit_vless 按 s 保存时触发延后 self_sign_cert" "$(cat "$_pmu_cert_log")" "SELF_SAVED:$_pmu_def_crt"
+t_equals "edit_vless 保存后写入新证书路径" "$(xmg_state_get PROXY_VLESS_CERT_FILE)" "$_pmu_def_crt"
+
+# 8.3 _xmg_proxy_pause 在保存/停用/换域名/未启用引导进入向导后均被调用（非 TTY 无阻塞）
+_pmu_pause_log="$_PMU_TMP/pause.log"
+: > "$_pmu_pause_log"
+(
+    _xmg_proxy_pause() { printf 'PAUSE\n' >> "$_pmu_pause_log"; }
+    XMG_MOCK_VPS_COUNTRY=JP _xmg_proxy_reality_apply_sni "ftp.riken.jp" >/dev/null 2>&1
+    xmg_proxy_edit_reality <<< $'1\n9444\ns\n' >/dev/null 2>&1
+    xmg_proxy_edit_vless <<< $'1\n2087\ns\n' >/dev/null 2>&1
+    xmg_proxy_edit_socks <<< $'1\n3081\ns\n' >/dev/null 2>&1
+    xmg_proxy_edit_socks <<< $'d\ny\n' >/dev/null 2>&1
+    xmg_proxy_apply --reality off >/dev/null 2>&1
+    XMG_MOCK_VPS_COUNTRY=JP xmg_proxy_reality_domain_menu <<< $'y\n8443\n\ny\n' >/dev/null 2>&1
+)
+_pmu_pause_cnt=0
+while IFS= read -r _pmu_pl; do
+    [ "$_pmu_pl" = "PAUSE" ] && _pmu_pause_cnt=$((_pmu_pause_cnt + 1))
+done < "$_pmu_pause_log"
+t_equals "6 条交互路径全部触达 _xmg_proxy_pause" "$_pmu_pause_cnt" "6"
+xmg_state_load >/dev/null 2>&1 || true
+
+# 8.4 次要修整与导出校验：空行自定义域名不报错、逗号前后空格裁剪、state.export.env 写入
+xmg_proxy_apply --reality on --reality-sni "ftp.jaist.ac.jp" --reality-dest "ftp.jaist.ac.jp:443" >/dev/null 2>&1
+_pmu_empty_c_out="$(XMG_MOCK_VPS_COUNTRY=JP xmg_proxy_reality_domain_menu <<< $'c\n\nftp.tsukuba.wide.ad.jp\ny\n0\n' 2>&1)"
+t_not_contains "domain_menu c 空回车不触发空域名报错" "$_pmu_empty_c_out" "未提供待检测域名"
+xmg_state_load >/dev/null 2>&1 || true
+t_equals "domain_menu c 空回车后仍可正常输入新域名切换" "$(xmg_state_get PROXY_REALITY_SNI)" "ftp.tsukuba.wide.ad.jp"
+
+xmg_proxy_apply --reality off >/dev/null 2>&1
+XMG_MOCK_VPS_COUNTRY=JP xmg_proxy_reality_wizard <<< $'8443\n ftp.riken.jp , ftp.jaist.ac.jp \ny\n' >/dev/null 2>&1
+t_equals "reality_wizard 多 SNI 逗号前后空格裁剪后同步 dest" "$(xmg_state_get PROXY_REALITY_DEST)" "ftp.riken.jp:443"
+
+xmg_proxy_advanced_menu <<< $'5\n0\n' >/dev/null 2>&1
+t_assert "高级菜单选项 5 生成 state.export.env" test -f "$XMG_ETC_DIR/xray/state.export.env"
+t_contains "state.export.env 包含代理配置键" "$(cat "$XMG_ETC_DIR/xray/state.export.env")" "PROXY_REALITY_SNI= ftp.riken.jp , ftp.jaist.ac.jp "
+
 # 恢复环境
 if [ -n "$_PMU_HAS_HOME" ]; then export XMG_HOME="$_PMU_SAVED_HOME"; else unset XMG_HOME; fi
 if [ -n "$_PMU_HAS_LIB" ]; then export XMG_LIB_DIR="$_PMU_SAVED_LIB"; else unset XMG_LIB_DIR; fi
@@ -423,4 +497,5 @@ unset _pmu_off_snap _pmu_dom_off_rc _pmu_dom_off_out _pmu_dom_auto_rc _pmu_dom_a
 unset _pmu_dom_tbl_rc _pmu_dom_tbl_out _pmu_dom_g_rc _pmu_dom_g_out _pmu_dom_c_rc _pmu_dom_c_out
 unset _pmu_wiz_s_rc _pmu_wiz_s_out _pmu_wiz_v_rc _pmu_wiz_v_out _pmu_wiz_r_cancel_snap _pmu_wiz_r_rc _pmu_wiz_r_out
 unset _pmu_menu0_out _pmu_menu1_out _pmu_adv_out _pmu_fw_log _pmu_fw_out _pmu_iso_lib _pmu_iso_home _pmu_iso_out
+unset _pmu_cert_snap _pmu_cert_log _pmu_def_crt _pmu_def_key _pmu_pause_log _pmu_pause_cnt _pmu_pl _pmu_empty_c_out
 XMG_STATE=()

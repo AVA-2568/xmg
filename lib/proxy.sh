@@ -2878,6 +2878,7 @@ _xmg_proxy_reality_apply_sni() {
         xmg_info "请使用以下最新链接更新客户端节点配置:"
         xmg_proxy_reality_link || true
         _xmg_proxy_check_firewall_gap
+        _xmg_proxy_pause
         return 0
     fi
     xmg_error "切换 REALITY 伪装域名失败"
@@ -2891,8 +2892,10 @@ xmg_proxy_reality_domain_menu() {
     if [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" != "1" ]; then
         xmg_warn "当前 REALITY 尚未启用。"
         if xmg_ui_confirm "是否立即进入配置并启用 REALITY?" Y; then
-            xmg_proxy_reality_wizard
-            return $?
+            local _wiz_rc=0
+            xmg_proxy_reality_wizard || _wiz_rc=$?
+            _xmg_proxy_pause
+            return "$_wiz_rc"
         fi
         return 0
     fi
@@ -2986,6 +2989,7 @@ xmg_proxy_reality_domain_menu() {
                 while true; do
                     custom_d=""
                     xmg_ui_prompt_input custom_d "请输入自定义伪装域名 (如 ftp.riken.jp)" "" 0 || break
+                    [ -n "$custom_d" ] || continue
                     if xmg_proxy_reality_check_domain "$custom_d"; then
                         if xmg_ui_confirm "域名 $custom_d 验真通过，是否立即切换应用?" Y; then
                             _xmg_proxy_reality_apply_sni "$custom_d" || true
@@ -3079,7 +3083,10 @@ xmg_proxy_reality_wizard() {
         def_sni="$(xmg_proxy_reality_auto_target 2>/dev/null || printf 'mirrors.ocf.berkeley.edu\n')"
     fi
     xmg_ui_prompt_input r_sni "2/3 伪装域名 serverName (直接回车使用优选域名)" "$def_sni" 0 || return 0
-    r_dest="${r_sni%%,*}:443"
+    local r_first="${r_sni%%,*}"
+    r_first="${r_first#"${r_first%%[![:space:]]*}"}"
+    r_first="${r_first%"${r_first##*[![:space:]]}"}"
+    r_dest="${r_first}:443"
 
     r_uuid="$(xmg_state_get PROXY_REALITY_UUID "")"
     [ -n "$r_uuid" ] || r_uuid="$(xmg_proxy_gen_uuid 2>/dev/null || true)"
@@ -3142,7 +3149,7 @@ xmg_proxy_vless_wizard() {
 
     local cur_listen="" raw_port="" def_port="" v_port=""
     local cur_domain="" v_domain="" cert_choice="" v_src="" v_cert="" v_key=""
-    local v_uuid="" v_path="" v_mode="" v_ext="" v_ext_edited=0
+    local v_uuid="" v_path="" v_mode="" v_ext="" v_ext_edited=0 pending_cert_action=""
     local def_cf="${XMG_ACME_CERT_FILE:-$XMG_HOME/etc/xray/certs/fullchain.crt}"
     local def_kf="${XMG_ACME_KEY_FILE:-$XMG_HOME/etc/xray/certs/priv.key}"
 
@@ -3185,13 +3192,12 @@ xmg_proxy_vless_wizard() {
         v_cert="$XMG_ACME_CERT_FILE"
         v_key="$XMG_ACME_KEY_FILE"
         if [ "${XMG_TEST_MODE:-0}" != "1" ] && { [ ! -f "$v_cert" ] || [ ! -f "$v_key" ]; }; then
-            xmg_proxy_acme_issue "$v_domain" || true
+            pending_cert_action="acme"
         fi
     else
         v_src="user"
         if [ ! -f "$v_cert" ] || [ ! -f "$v_key" ]; then
-            xmg_info "证书不存在，正在自动生成自签名证书 ($v_cert)..."
-            xmg_proxy_self_sign_cert "$v_domain" "$v_cert" "$v_key" || true
+            pending_cert_action="self_sign"
         fi
     fi
 
@@ -3205,6 +3211,19 @@ xmg_proxy_vless_wizard() {
         else
             return 0
         fi
+    fi
+
+    if [ "$pending_cert_action" = "acme" ]; then
+        if XMG_PROXY_TXN=1 xmg_proxy_acme_issue "$v_domain"; then
+            [ -n "${XMG_STATE_STAGE[PROXY_VLESS_CERT_FILE]+set}" ] && v_cert="${XMG_STATE_STAGE[PROXY_VLESS_CERT_FILE]}"
+            [ -n "${XMG_STATE_STAGE[PROXY_VLESS_KEY_FILE]+set}" ] && v_key="${XMG_STATE_STAGE[PROXY_VLESS_KEY_FILE]}"
+            [ -n "${XMG_STATE_STAGE[PROXY_VLESS_CERT_SOURCE]+set}" ] && v_src="${XMG_STATE_STAGE[PROXY_VLESS_CERT_SOURCE]}"
+        fi
+        declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
+    elif [ "$pending_cert_action" = "self_sign" ]; then
+        xmg_info "证书不存在，正在自动生成自签名证书 ($v_cert)..."
+        XMG_PROXY_TXN=1 xmg_proxy_self_sign_cert "$v_domain" "$v_cert" "$v_key" || true
+        declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
     fi
 
     v_uuid="$(xmg_state_get PROXY_VLESS_UUID "")"
@@ -3416,6 +3435,7 @@ xmg_proxy_edit_reality() {
                     xmg_info "REALITY 配置已保存并应用。"
                     xmg_proxy_reality_link 2>/dev/null || true
                     _xmg_proxy_check_firewall_gap
+                    _xmg_proxy_pause
                     return 0
                 fi
                 xmg_warn "配置校验或应用失败，请根据上方报错继续调整或按 q 放弃。"
@@ -3423,7 +3443,10 @@ xmg_proxy_edit_reality() {
                 ;;
             d|D)
                 if xmg_ui_confirm "确认停用 VLESS + XHTTP + REALITY (保留其余并行协议)?" N; then
-                    xmg_proxy_disable reality && return 0
+                    if xmg_proxy_disable reality; then
+                        _xmg_proxy_pause
+                        return 0
+                    fi
                 fi
                 ;;
             0|q|Q)
@@ -3441,7 +3464,7 @@ xmg_proxy_edit_vless() {
     _xmg_proxy_ensure_state_loaded
 
     local v_port="" v_listen="" v_domain="" v_path="" v_mode="" v_uuid="" v_src="" v_cert="" v_key="" v_ext=""
-    local choice=""
+    local choice="" pending_cert_action=""
     v_port="$(xmg_state_get PROXY_VLESS_PORT "443")"
     v_listen="$(xmg_state_get PROXY_VLESS_LISTEN "0.0.0.0")"
     v_domain="$(xmg_state_get PROXY_VLESS_DOMAIN "")"
@@ -3498,22 +3521,35 @@ xmg_proxy_edit_vless() {
                 local tmp_src=""
                 if xmg_ui_prompt_input tmp_src "证书来源 (user/acme)" "$v_src" 0; then
                     if [ "$tmp_src" = "acme" ]; then
+                        local want_acme=0
+                        if xmg_ui_confirm "保存(s)时是否为 ${v_domain:-example.com} 申请/重签 ACME 证书?" N; then
+                            want_acme=1
+                        fi
                         v_src="acme"
                         v_cert="$XMG_ACME_CERT_FILE"
                         v_key="$XMG_ACME_KEY_FILE"
-                        if xmg_ui_confirm "是否立即尝试为 ${v_domain:-example.com} 签发 ACME 证书?" N; then
-                            xmg_proxy_acme_issue "${v_domain:-example.com}" || true
+                        if [ "$want_acme" -eq 1 ]; then
+                            pending_cert_action="acme"
+                        else
+                            pending_cert_action=""
                         fi
                     elif [ "$tmp_src" = "user" ]; then
-                        v_src="user"
                         local def_cf="${XMG_ACME_CERT_FILE:-$XMG_HOME/etc/xray/certs/fullchain.crt}"
                         local def_kf="${XMG_ACME_KEY_FILE:-$XMG_HOME/etc/xray/certs/priv.key}"
-                        xmg_ui_prompt_input v_cert "证书路径" "${v_cert:-$def_cf}" 0 || true
-                        xmg_ui_prompt_input v_key "私钥路径" "${v_key:-$def_kf}" 0 || true
-                        if [ ! -f "$v_cert" ] || [ ! -f "$v_key" ]; then
-                            if xmg_ui_confirm "证书文件不存在，是否立即生成自签名证书?" Y; then
-                                xmg_proxy_self_sign_cert "${v_domain:-example.com}" "$v_cert" "$v_key" || true
+                        local new_cert="${v_cert:-$def_cf}" new_key="${v_key:-$def_kf}"
+                        if xmg_ui_prompt_input new_cert "证书路径" "$new_cert" 0 && \
+                           xmg_ui_prompt_input new_key "私钥路径" "$new_key" 0; then
+                            v_src="user"
+                            v_cert="$new_cert"
+                            v_key="$new_key"
+                            pending_cert_action=""
+                            if [ ! -f "$v_cert" ] || [ ! -f "$v_key" ]; then
+                                if xmg_ui_confirm "证书文件不存在，是否在保存(s)时自动生成自签名证书?" Y; then
+                                    pending_cert_action="self_sign"
+                                fi
                             fi
+                        else
+                            xmg_info "已取消修改证书配置。"
                         fi
                     else
                         xmg_warn "仅支持 user 或 acme"
@@ -3524,6 +3560,25 @@ xmg_proxy_edit_vless() {
                 xmg_ui_prompt_input v_ext "NAT 外部映射端口 (输入 - 清空)" "$v_ext" 1 || true
                 ;;
             s|S)
+                if [ -n "$pending_cert_action" ]; then
+                    if [ -z "$v_domain" ] || [[ ! "$v_domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+                        xmg_error "绑定域名无效或为空，无法执行证书操作: '$v_domain'"
+                        _xmg_proxy_pause
+                        continue
+                    fi
+                    if [ "$pending_cert_action" = "acme" ]; then
+                        if XMG_PROXY_TXN=1 xmg_proxy_acme_issue "$v_domain"; then
+                            [ -n "${XMG_STATE_STAGE[PROXY_VLESS_CERT_FILE]+set}" ] && v_cert="${XMG_STATE_STAGE[PROXY_VLESS_CERT_FILE]}"
+                            [ -n "${XMG_STATE_STAGE[PROXY_VLESS_KEY_FILE]+set}" ] && v_key="${XMG_STATE_STAGE[PROXY_VLESS_KEY_FILE]}"
+                            [ -n "${XMG_STATE_STAGE[PROXY_VLESS_CERT_SOURCE]+set}" ] && v_src="${XMG_STATE_STAGE[PROXY_VLESS_CERT_SOURCE]}"
+                        fi
+                        declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
+                    elif [ "$pending_cert_action" = "self_sign" ]; then
+                        XMG_PROXY_TXN=1 xmg_proxy_self_sign_cert "$v_domain" "$v_cert" "$v_key" || true
+                        declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
+                    fi
+                    pending_cert_action=""
+                fi
                 if xmg_proxy_apply \
                     --vless on \
                     --vless-port "$v_port" \
@@ -3540,6 +3595,7 @@ xmg_proxy_edit_vless() {
                     _xmg_proxy_cf_port_hint "$v_port"
                     xmg_proxy_vless_link 2>/dev/null || true
                     _xmg_proxy_check_firewall_gap
+                    _xmg_proxy_pause
                     return 0
                 fi
                 xmg_warn "配置校验或应用失败，请根据上方报错继续调整或按 q 放弃。"
@@ -3547,7 +3603,10 @@ xmg_proxy_edit_vless() {
                 ;;
             d|D)
                 if xmg_ui_confirm "确认停用 VLESS + XHTTP + TLS (保留其余并行协议)?" N; then
-                    xmg_proxy_disable vless && return 0
+                    if xmg_proxy_disable vless; then
+                        _xmg_proxy_pause
+                        return 0
+                    fi
                 fi
                 ;;
             0|q|Q)
@@ -3642,6 +3701,7 @@ xmg_proxy_edit_socks() {
                     xmg_info "SOCKS5 配置已保存并应用。"
                     xmg_proxy_links_summary socks || true
                     _xmg_proxy_check_firewall_gap
+                    _xmg_proxy_pause
                     return 0
                 fi
                 xmg_warn "配置校验或应用失败，请根据上方报错继续调整或按 q 放弃。"
@@ -3649,7 +3709,10 @@ xmg_proxy_edit_socks() {
                 ;;
             d|D)
                 if xmg_ui_confirm "确认停用 SOCKS5 (保留其余并行协议)?" N; then
-                    xmg_proxy_disable socks && return 0
+                    if xmg_proxy_disable socks; then
+                        _xmg_proxy_pause
+                        return 0
+                    fi
                 fi
                 ;;
             0|q|Q)
