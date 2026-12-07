@@ -267,10 +267,10 @@ xmg_proxy_apply() {
     _xmg_stage_param PROXY_SOCKS_USER   "${PARAMS[socks_user]:-}"
     _xmg_stage_param PROXY_SOCKS_PASS   "${PARAMS[socks_pass]:-}"
     _xmg_stage_param PROXY_VLESS_PORT   "${PARAMS[vless_port]:-}"
-    _xmg_stage_param PROXY_PUBLIC_HOST "${PARAMS[public_host]:-}"
-    _xmg_stage_param PROXY_EXTERNAL_PORT "${PARAMS[external_port]:-}"
-    _xmg_stage_param PROXY_VLESS_EXTERNAL_PORT "${PARAMS[vless_external_port]:-}"
-    _xmg_stage_param PROXY_REALITY_EXTERNAL_PORT "${PARAMS[reality_external_port]:-}"
+    [ -z "${PARAMS[public_host]+set}" ]           || _xmg_stage PROXY_PUBLIC_HOST "${PARAMS[public_host]}"
+    [ -z "${PARAMS[external_port]+set}" ]         || _xmg_stage PROXY_EXTERNAL_PORT "${PARAMS[external_port]}"
+    [ -z "${PARAMS[vless_external_port]+set}" ]   || _xmg_stage PROXY_VLESS_EXTERNAL_PORT "${PARAMS[vless_external_port]}"
+    [ -z "${PARAMS[reality_external_port]+set}" ] || _xmg_stage PROXY_REALITY_EXTERNAL_PORT "${PARAMS[reality_external_port]}"
     _xmg_stage_param PROXY_VLESS_LISTEN "${PARAMS[vless_listen]:-}"
     _xmg_stage_param PROXY_VLESS_DOMAIN "${PARAMS[vless_domain]:-}"
     _xmg_stage_param PROXY_VLESS_UUID   "${PARAMS[vless_uuid]:-}"
@@ -288,7 +288,7 @@ xmg_proxy_apply() {
     _xmg_stage_param PROXY_REALITY_SNI       "${PARAMS[reality_sni]:-}"
     _xmg_stage_param PROXY_REALITY_PRIVATE_KEY "${PARAMS[reality_private_key]:-}"
     _xmg_stage_param PROXY_REALITY_PUBLIC_KEY  "${PARAMS[reality_public_key]:-}"
-    _xmg_stage_param PROXY_REALITY_SHORT_ID  "${PARAMS[reality_sid]:-}"
+    [ -z "${PARAMS[reality_sid]+set}" ]           || _xmg_stage PROXY_REALITY_SHORT_ID "${PARAMS[reality_sid]}"
 
     if [ -n "${PARAMS[buffer_size]+set}" ]; then
         local _buf_arg="${PARAMS[buffer_size]}"
@@ -2374,85 +2374,429 @@ EOF
     esac
 }
 
-# ===== REALITY 配置向导 =====
-# REALITY 不需要证书，只需伪装的 serverName + 回落目标 dest；密钥在 apply 时自动生成。
-xmg_proxy_reality_wizard() {
-    local r_port r_listen r_uuid r_sni r_dest r_path r_mode r_ext r_public cur_listen def_sni def_dest
+# ===== 懒加载辅助（不静态引入 common / system / firewall，兼容孤立单测） =====
+_xmg_proxy_load_common_lib() {
+    declare -F xmg_ui_prompt_input >/dev/null 2>&1 && return 0
+    local _self_dir="${BASH_SOURCE[0]%/*}"
+    [ "$_self_dir" != "${BASH_SOURCE[0]}" ] || _self_dir="."
+    local _f=""
+    for _f in "$_self_dir/common.sh" "${XMG_LIB_DIR:-$XMG_HOME/lib}/common.sh"; do
+        if [ -r "$_f" ]; then
+            # shellcheck source=/dev/null
+            source "$_f" >/dev/null 2>&1 || true
+            declare -F xmg_ui_prompt_input >/dev/null 2>&1 && return 0
+        fi
+    done
+    return 1
+}
 
-    local _wiz_auto=0
-    def_sni="$(xmg_state_get PROXY_REALITY_SNI "")"
-    if [ -z "$def_sni" ] || { [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" != "1" ] && { [ "$def_sni" = "www.microsoft.com" ] || [ "$def_sni" = "mirrors.ocf.berkeley.edu" ]; }; }; then
-        xmg_info "正在按本机地区自动测速优选无 CDN / 大流量 REALITY 伪装目标..."
-        def_sni="$(xmg_proxy_reality_auto_target 2>/dev/null || printf 'mirrors.ocf.berkeley.edu\n')"
-        _wiz_auto=1
-    fi
-    def_dest="$(xmg_state_get PROXY_REALITY_DEST "")"
-    if [ "$_wiz_auto" = "1" ] || [ -z "$def_dest" ]; then
-        def_dest="${def_sni}:443"
-    fi
+_xmg_proxy_load_system_lib() {
+    declare -F xmg_proc_port_listening >/dev/null 2>&1 && return 0
+    local _self_dir="${BASH_SOURCE[0]%/*}"
+    [ "$_self_dir" != "${BASH_SOURCE[0]}" ] || _self_dir="."
+    local _f=""
+    for _f in "$_self_dir/system.sh" "${XMG_LIB_DIR:-$XMG_HOME/lib}/system.sh"; do
+        if [ -r "$_f" ]; then
+            # shellcheck source=/dev/null
+            source "$_f" >/dev/null 2>&1 || true
+            declare -F xmg_proc_port_listening >/dev/null 2>&1 && return 0
+        fi
+    done
+    return 1
+}
 
-    cur_listen="$(xmg_state_get PROXY_REALITY_LISTEN)"
-    if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
-        if [ -z "$cur_listen" ] || [ "$cur_listen" = "0.0.0.0" ]; then
-            cur_listen="::"
+_xmg_proxy_load_firewall_lib() {
+    declare -F xmg_firewall_missing_proxy_ports >/dev/null 2>&1 && return 0
+    local _self_dir="${BASH_SOURCE[0]%/*}"
+    [ "$_self_dir" != "${BASH_SOURCE[0]}" ] || _self_dir="."
+    local _f=""
+    for _f in "$_self_dir/firewall.sh" "${XMG_LIB_DIR:-$XMG_HOME/lib}/firewall.sh"; do
+        if [ -r "$_f" ]; then
+            # shellcheck source=/dev/null
+            source "$_f" >/dev/null 2>&1 || true
+            declare -F xmg_firewall_missing_proxy_ports >/dev/null 2>&1 && return 0
+        fi
+    done
+    return 1
+}
+
+_xmg_proxy_ensure_state_loaded() {
+    declare -F xmg_state_load >/dev/null 2>&1 || return 0
+    if [ "${#XMG_STATE_STAGE[@]}" -eq 0 ]; then
+        if [ -f "${XMG_STATE_FILE:-}" ] || [ "${#XMG_STATE[@]}" -eq 0 ]; then
+            xmg_state_load >/dev/null 2>&1 || true
         fi
     fi
-    [ -n "$cur_listen" ] || cur_listen="0.0.0.0"
+}
 
-    xmg_info "REALITY 不用证书：对伪装站点做真实 TLS 握手，靠密钥区分客户端。"
-    xmg_info "建议 dest 与 serverName 保持同一站点，且该站点支持 TLS1.3。"
-
-    r_port="$(_xmg_read "监听端口" "$(xmg_state_get PROXY_REALITY_PORT "8443")")"
-    r_listen="$(_xmg_read "监听地址" "$cur_listen")"
-    r_uuid="$(_xmg_read "UUID(客户端必须一致，留空自动生成)" "$(xmg_state_get PROXY_REALITY_UUID "$(xmg_state_get PROXY_VLESS_UUID "")")")"
-    r_sni="$(_xmg_read "serverName(伪装域名)" "$def_sni")"
-    if [ -n "$r_sni" ] && [ "$r_sni" != "$def_sni" ] && [ "$def_dest" = "${def_sni}:443" ]; then
-        def_dest="${r_sni%%,*}:443"
+_xmg_proxy_pause() {
+    if declare -F xmg_ui_has_interactive_tty >/dev/null 2>&1; then
+        xmg_ui_has_interactive_tty || return 0
+    elif [ ! -t 0 ] || [ ! -t 1 ]; then
+        return 0
     fi
-    r_dest="$(_xmg_read "target(回落目标 host:port，旧名 dest)" "$def_dest")"
-    r_path="$(_xmg_read "path" "$(xmg_state_get PROXY_REALITY_PATH "/xhttp")")"
-    r_mode="$(_xmg_read "mode(auto/packet-up/stream-up/stream-one)" "$(xmg_state_get PROXY_REALITY_MODE "auto")")"
-    r_ext="$(_xmg_read "外部映射端口(NAT 机型填公网端口，直连留空)" "$(xmg_state_get PROXY_REALITY_EXTERNAL_PORT "")")"
-    r_public="$(_xmg_read "公网地址(域名或公网 IP，NAT 机型建议显式填写)" "$(xmg_state_get PROXY_PUBLIC_HOST "")")"
+    if declare -F xmg_pause >/dev/null 2>&1; then
+        xmg_pause
+    fi
+}
 
-    if ! xmg_proxy_apply \
-        --reality on \
-        --reality-port "$r_port" \
-        --reality-listen "$r_listen" \
-        --reality-uuid "$r_uuid" \
-        --reality-sni "$r_sni" \
-        --reality-dest "$r_dest" \
-        --reality-path "$r_path" \
-        --reality-mode "$r_mode" \
-        --reality-external-port "$r_ext" \
-        --public-host "$r_public"; then
-        return 1
+_xmg_proxy_port_listen_label() {
+    local port="${1:-}"
+    case "$port" in
+        ''|*[!0-9]*)
+            printf '[未知]'
+            return 0
+            ;;
+    esac
+    _xmg_proxy_load_system_lib >/dev/null 2>&1 || true
+    if declare -F xmg_proc_port_listening >/dev/null 2>&1; then
+        if xmg_proc_port_listening "$port" >/dev/null 2>&1; then
+            printf '[监听中]'
+        else
+            printf '[未监听]'
+        fi
+    else
+        printf '[未知]'
+    fi
+}
+
+# ===== 紧凑代理状态表（零外网探测、绝不输出私钥/密码/长链接） =====
+xmg_proxy_print_compact_table() {
+    _xmg_proxy_ensure_state_loaded
+
+    local r_on="" r_listen="" r_port="" r_sni="" r_path="" r_ext="" r_st=""
+    local v_on="" v_listen="" v_port="" v_dom="" v_src="" v_path="" v_ext="" v_st=""
+    local s_on="" s_listen="" s_port="" s_user="" s_udp="" s_udp_txt="关" s_st=""
+    local g_ext="" pub_host=""
+
+    g_ext="$(xmg_state_get PROXY_EXTERNAL_PORT "")"
+    pub_host="$(xmg_state_get PROXY_PUBLIC_HOST "")"
+
+    r_on="$(xmg_state_get PROXY_REALITY_ENABLED 0)"
+    r_listen="$(xmg_state_get PROXY_REALITY_LISTEN "0.0.0.0")"
+    r_port="$(xmg_state_get PROXY_REALITY_PORT "8443")"
+    r_sni="$(xmg_state_get PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
+    r_sni="${r_sni%%,*}"
+    r_path="$(xmg_state_get PROXY_REALITY_PATH "/xhttp")"
+    r_ext="$(xmg_state_get PROXY_REALITY_EXTERNAL_PORT "")"
+    [ -n "$r_ext" ] || r_ext="$g_ext"
+
+    v_on="$(xmg_state_get PROXY_VLESS_ENABLED 0)"
+    v_listen="$(xmg_state_get PROXY_VLESS_LISTEN "0.0.0.0")"
+    v_port="$(xmg_state_get PROXY_VLESS_PORT "443")"
+    v_dom="$(xmg_state_get PROXY_VLESS_DOMAIN "")"
+    v_src="$(xmg_state_get PROXY_VLESS_CERT_SOURCE "user")"
+    v_path="$(xmg_state_get PROXY_VLESS_PATH "/")"
+    v_ext="$(xmg_state_get PROXY_VLESS_EXTERNAL_PORT "")"
+    [ -n "$v_ext" ] || v_ext="$g_ext"
+
+    s_on="$(xmg_state_get PROXY_SOCKS_ENABLED 0)"
+    s_listen="$(xmg_state_get PROXY_SOCKS_LISTEN "0.0.0.0")"
+    s_port="$(xmg_state_get PROXY_SOCKS_PORT "1080")"
+    s_user="$(xmg_state_get PROXY_SOCKS_USER "")"
+    s_udp="$(xmg_state_get PROXY_SOCKS_UDP 0)"
+    [ "$s_udp" = "1" ] && s_udp_txt="开"
+
+    printf '%s\n' "---------- 节点代理状态概览 ----------"
+    if [ "$r_on" = "1" ]; then
+        r_st="$(_xmg_proxy_port_listen_label "$r_port")"
+        printf '  %-9s : 已启用 | %s:%s (外:%s) %s | SNI: %s | path: %s\n' \
+            "REALITY" "$r_listen" "$r_port" "${r_ext:--}" "$r_st" "${r_sni:--}" "$r_path"
+    else
+        printf '  %-9s : 未启用\n' "REALITY"
     fi
 
-    echo
-    xmg_proxy_reality_link 2>/dev/null || true
+    if [ "$v_on" = "1" ]; then
+        v_st="$(_xmg_proxy_port_listen_label "$v_port")"
+        printf '  %-9s : 已启用 | %s:%s (外:%s) %s | 域名: %s (%s) | path: %s\n' \
+            "VLESS+TLS" "$v_listen" "$v_port" "${v_ext:--}" "$v_st" "${v_dom:--}" "$v_src" "$v_path"
+    else
+        printf '  %-9s : 未启用\n' "VLESS+TLS"
+    fi
+
+    if [ "$s_on" = "1" ]; then
+        s_st="$(_xmg_proxy_port_listen_label "$s_port")"
+        printf '  %-9s : 已启用 | %s:%s %s | 用户: %s | UDP: %s\n' \
+            "SOCKS5" "$s_listen" "$s_port" "$s_st" "${s_user:--}" "$s_udp_txt"
+    else
+        printf '  %-9s : 未启用\n' "SOCKS5"
+    fi
+
+    printf '  %-9s : %s\n' "公网地址" "${pub_host:-(自动探测)}"
     return 0
 }
 
-xmg_proxy_menu() {
-    declare -F xmg_state_init >/dev/null 2>&1 && xmg_state_init
-    local choice="" d=""
+# ===== 汇总分享链接与客户端参数卡片（SOCKS5 密码严格脱敏为 ****） =====
+xmg_proxy_links_summary() {
+    local target="${1:-all}"
+    case "$target" in
+        all|reality|vless|socks) ;;
+        *)
+            xmg_error "用法: xmg_proxy_links_summary [all|reality|vless|socks]"
+            return 2
+            ;;
+    esac
+
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    _xmg_proxy_ensure_state_loaded
+
+    local r_on="" v_on="" s_on="" shown=0 any_err=0
+    local -a qr_links=()
+    r_on="$(xmg_state_get PROXY_REALITY_ENABLED 0)"
+    v_on="$(xmg_state_get PROXY_VLESS_ENABLED 0)"
+    s_on="$(xmg_state_get PROXY_SOCKS_ENABLED 0)"
+
+    if [ "$target" = "all" ] || [ "$target" = "reality" ]; then
+        if [ "$r_on" = "1" ]; then
+            local r_out="" _rl=""
+            if r_out="$(xmg_proxy_reality_link)"; then
+                printf '%s\n' "$r_out"
+                shown=$((shown + 1))
+                while IFS= read -r _rl; do
+                    case "$_rl" in
+                        vless://*) qr_links+=("$_rl") ;;
+                    esac
+                done <<< "$r_out"
+            else
+                any_err=1
+            fi
+        elif [ "$target" = "reality" ]; then
+            xmg_warn "REALITY 当前未启用"
+            return 1
+        fi
+    fi
+
+    if [ "$target" = "all" ] || [ "$target" = "vless" ]; then
+        if [ "$v_on" = "1" ]; then
+            local v_out="" _vl=""
+            if [ "$shown" -gt 0 ]; then
+                echo
+            fi
+            if v_out="$(xmg_proxy_vless_link)"; then
+                printf '%s\n' "$v_out"
+                shown=$((shown + 1))
+                while IFS= read -r _vl; do
+                    case "$_vl" in
+                        vless://*) qr_links+=("$_vl") ;;
+                    esac
+                done <<< "$v_out"
+            else
+                any_err=1
+            fi
+        elif [ "$target" = "vless" ]; then
+            xmg_warn "VLESS + XHTTP + TLS 当前未启用"
+            return 1
+        fi
+    fi
+
+    if [ "$target" = "all" ] || [ "$target" = "socks" ]; then
+        if [ "$s_on" = "1" ]; then
+            local s_listen="" s_port="" s_user="" s_pass="" s_udp="" s_udp_txt="关闭" s_host="" s_pass_mask=""
+            s_listen="$(xmg_state_get PROXY_SOCKS_LISTEN "0.0.0.0")"
+            s_port="$(xmg_state_get PROXY_SOCKS_PORT "1080")"
+            s_user="$(xmg_state_get PROXY_SOCKS_USER "")"
+            s_pass="$(xmg_state_get PROXY_SOCKS_PASS "")"
+            s_udp="$(xmg_state_get PROXY_SOCKS_UDP 0)"
+            [ "$s_udp" = "1" ] && s_udp_txt="开启"
+            if [ -n "$s_pass" ]; then
+                s_pass_mask="**** (已隐藏；如需查看明文请通过高级菜单导出 state.export.env)"
+            else
+                s_pass_mask="**** (未设置)"
+            fi
+            s_host="$s_listen"
+            if [ "$s_listen" = "0.0.0.0" ] || [ "$s_listen" = "::" ]; then
+                s_host="$(_xmg_proxy_server_host 2>/dev/null || printf '%s' "$s_listen")"
+            fi
+            if [ "$shown" -gt 0 ]; then
+                echo
+            fi
+            printf '%s\n' "==================== SOCKS5 连接摘要 ===================="
+            printf '协议类型 : SOCKS5 (用户名/密码认证)\n'
+            printf '监听地址 : %s:%s\n' "$s_listen" "$s_port"
+            printf '连接地址 : %s:%s\n' "$s_host" "$s_port"
+            printf '用户名   : %s\n' "${s_user:-(未设置)}"
+            printf '密码     : %s\n' "$s_pass_mask"
+            printf 'UDP 转发 : %s\n' "$s_udp_txt"
+            printf '%s\n' "==========================================================="
+            shown=$((shown + 1))
+        elif [ "$target" = "socks" ]; then
+            xmg_warn "SOCKS5 当前未启用"
+            return 1
+        fi
+    fi
+
+    if [ "$shown" -eq 0 ]; then
+        if [ "$any_err" -ne 0 ]; then
+            return 1
+        fi
+        xmg_warn "当前尚未启用任何代理方案，请先在代理面板中配置启用。"
+        return 0
+    fi
+
+    if [ "${#qr_links[@]}" -gt 0 ] && command -v qrencode >/dev/null 2>&1; then
+        if declare -F xmg_ui_has_interactive_tty >/dev/null 2>&1 && xmg_ui_has_interactive_tty; then
+            echo
+            if xmg_ui_confirm "检测到 qrencode，是否在终端打印 ANSI 二维码?" N; then
+                local _ql=""
+                for _ql in "${qr_links[@]}"; do
+                    printf '%s\n' "$_ql"
+                    qrencode -t ANSIUTF8 "$_ql" 2>/dev/null || qrencode -t ANSI "$_ql" 2>/dev/null || true
+                done
+            fi
+        fi
+    fi
+
+    [ "$any_err" -eq 0 ] || return 1
+    return 0
+}
+
+# ===== 多代理端口冲突检测与空闲端口智能推荐 =====
+_xmg_proxy_port_conflict_owner() {
+    local port="${1:-}" ignore_proto="${2:-}"
+    case "$port" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+
+    if [ "$ignore_proto" != "reality" ] && [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" = "1" ]; then
+        if [ "$(xmg_state_get PROXY_REALITY_PORT "")" = "$port" ]; then
+            printf 'REALITY'
+            return 0
+        fi
+    fi
+    if [ "$ignore_proto" != "vless" ] && [ "$(xmg_state_get PROXY_VLESS_ENABLED 0)" = "1" ]; then
+        if [ "$(xmg_state_get PROXY_VLESS_PORT "")" = "$port" ]; then
+            printf 'VLESS'
+            return 0
+        fi
+    fi
+    if [ "$ignore_proto" != "socks" ] && [ "$(xmg_state_get PROXY_SOCKS_ENABLED 0)" = "1" ]; then
+        if [ "$(xmg_state_get PROXY_SOCKS_PORT "")" = "$port" ]; then
+            printf 'SOCKS5'
+            return 0
+        fi
+    fi
+    return 1
+}
+
+xmg_proxy_suggest_free_port() {
+    local pref="${1:-8443}" ignore_proto="${2:-}"
+    _xmg_proxy_ensure_state_loaded
+
+    case "$pref" in
+        ''|*[!0-9]*) pref=8443 ;;
+    esac
+    if [ "${#pref}" -gt 5 ] || [ "$((10#$pref))" -lt 1 ] || [ "$((10#$pref))" -gt 65535 ]; then
+        pref=8443
+    else
+        pref="$((10#$pref))"
+    fi
+
+    local -a cands=("$pref")
+    case "$pref" in
+        1080)
+            cands+=(10808 10809 2080 8080 8443 9443)
+            ;;
+        8443)
+            cands+=(2053 2083 2087 2096 9443 10443 443)
+            ;;
+        *)
+            cands+=(8443 2053 2083 2087 2096 9443 10443 443)
+            ;;
+    esac
+
+    local cand=""
+    for cand in "${cands[@]}"; do
+        if ! _xmg_proxy_port_conflict_owner "$cand" "$ignore_proto" >/dev/null 2>&1; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+
+    cand=10000
+    while [ "$cand" -le 65535 ]; do
+        if ! _xmg_proxy_port_conflict_owner "$cand" "$ignore_proto" >/dev/null 2>&1; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+        cand=$((cand + 1))
+    done
+
+    printf '%s\n' "$pref"
+    return 0
+}
+
+_xmg_proxy_read_port() {
+    local _rp_var="$1"
+    local _rp_prompt="${2:-监听端口}"
+    local _rp_def="${3:-8443}"
+    local _rp_ignore="${4:-}"
+    local _rp_ans="" _rp_owner="" _rp_sug=""
+
+    [[ "$_rp_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 1
+
     while true; do
-        clear
-        xmg_proxy_status
+        _rp_ans=""
+        xmg_ui_prompt_input _rp_ans "$_rp_prompt" "$_rp_def" 0 || return 1
+        if ! xmg_state_validate_port "$_rp_ans"; then
+            continue
+        fi
+        while [ "${#_rp_ans}" -gt 1 ] && [ "${_rp_ans:0:1}" = "0" ]; do
+            _rp_ans="${_rp_ans:1}"
+        done
+        _rp_owner="$(_xmg_proxy_port_conflict_owner "$_rp_ans" "$_rp_ignore" 2>/dev/null || true)"
+        if [ -n "$_rp_owner" ]; then
+            _rp_sug="$(xmg_proxy_suggest_free_port "$_rp_ans" "$_rp_ignore")"
+            xmg_warn "端口冲突: 端口 $_rp_ans 已被 $_rp_owner 占用，请换用其他端口（推荐: $_rp_sug）"
+            continue
+        fi
+        printf -v "$_rp_var" '%s' "$_rp_ans"
+        return 0
+    done
+}
+
+# ===== 防火墙多端口缺口联动提示 =====
+_xmg_proxy_check_firewall_gap() {
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    _xmg_proxy_load_firewall_lib >/dev/null 2>&1 || true
+    declare -F xmg_firewall_missing_proxy_ports >/dev/null 2>&1 || return 0
+
+    local missing="" line="" list_inline=""
+    missing="$(xmg_firewall_missing_proxy_ports 2>/dev/null || true)"
+    [ -n "$missing" ] || return 0
+
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        list_inline="${list_inline:+$list_inline, }$line"
+    done <<< "$missing"
+    [ -n "$list_inline" ] || return 0
+
+    echo
+    xmg_warn "检测到防火墙已启用，但以下已启用代理端口尚未放行: $list_inline"
+    if xmg_ui_confirm "是否立即一键同步放行上述端口?" Y; then
+        if declare -F xmg_firewall_allow_basic >/dev/null 2>&1; then
+            xmg_firewall_allow_basic || xmg_warn "自动放行失败，请稍后手动执行: xmg firewall allow"
+        else
+            xmg_warn "未加载 xmg_firewall_allow_basic，请手动执行: xmg firewall allow"
+        fi
+    fi
+    return 0
+}
+
+# ===== 节点代理管理主面板（紧凑状态表 + 6 项核心操作；须位于其他 *_menu 定义之前以便单遍扫描识别） =====
+xmg_proxy_menu() {
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    declare -F xmg_state_init >/dev/null 2>&1 && xmg_state_init
+    local choice=""
+    while true; do
+        xmg_ui_banner "节点代理管理" "多协议并行管理 | REALITY / VLESS+TLS / SOCKS5"
+        xmg_proxy_print_compact_table
         echo
-        echo "1. 配置 SOCKS5 方案"
-        echo "2. 配置 VLESS + XHTTP + TLS 方案"
-        echo "3. 配置 VLESS + XHTTP + REALITY 方案 (免证书)"
-        echo "4. 停用 SOCKS5"
-        echo "5. 停用 VLESS"
-        echo "6. 停用 REALITY"
-        echo "7. 导出当前状态到文件"
-        echo "8. 申请证书 (acme.sh)"
-        echo "9. 一键生成自签名证书 (供 CDN Full 模式)"
-        echo "10. 查看客户端节点分享链接 (VLESS)"
-        echo "11. 查看客户端节点分享链接 (REALITY)"
-        echo "12. 生成 REALITY 密钥对"
+        echo "1. 查看分享链接与客户端参数"
+        echo "2. 配置 / 修改 VLESS + REALITY (免证书)"
+        echo "3. 更换 REALITY 伪装域名 (自动切换 / 测速挑源 / 手动验真)"
+        echo "4. 配置 / 修改 VLESS + XHTTP + TLS"
+        echo "5. 配置 / 修改 SOCKS5 代理"
+        echo "6. 启停或管理高级项"
         echo "0. 返回"
         echo
         printf "请选择: "
@@ -2460,107 +2804,924 @@ xmg_proxy_menu() {
 
         case "$choice" in
             1)
-                echo
-                xmg_warn "SOCKS5 协议不对传输加密，公网使用仅提供访问控制，不提供保密性。"
-                xmg_confirm "确认继续?" || { xmg_pause; continue; }
-                local cur_s_listen
-                cur_s_listen="$(xmg_state_get PROXY_SOCKS_LISTEN)"
-                if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
-                    if [ -z "$cur_s_listen" ] || [ "$cur_s_listen" = "0.0.0.0" ]; then
-                        cur_s_listen="::"
-                    fi
-                fi
-                xmg_proxy_apply \
-                    --socks on \
-                    --socks-port "$(_xmg_read "监听端口" "$(xmg_state_get PROXY_SOCKS_PORT)")" \
-                    --socks-listen "$(_xmg_read "监听地址" "$cur_s_listen")" \
-                    --socks-user "$(_xmg_read "用户名" "")" \
-                    --socks-pass "$(_xmg_read "密码(至少8位)" "")" || true
-                xmg_pause
+                xmg_proxy_links_summary all || true
+                _xmg_proxy_pause
                 ;;
             2)
-                local v_port v_listen v_domain v_uuid v_path v_mode v_ext v_src v_cert v_key
-                local def_cf="${XMG_ACME_CERT_FILE:-$XMG_HOME/etc/xray/certs/fullchain.crt}"
-                local def_kf="${XMG_ACME_KEY_FILE:-$XMG_HOME/etc/xray/certs/priv.key}"
-                local cur_v_listen
-                cur_v_listen="$(xmg_state_get PROXY_VLESS_LISTEN)"
-                if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
-                    if [ -z "$cur_v_listen" ] || [ "$cur_v_listen" = "0.0.0.0" ]; then
-                        cur_v_listen="::"
-                    fi
-                fi
-                v_port="$(_xmg_read "监听端口" "$(xmg_state_get PROXY_VLESS_PORT)")"
-                v_listen="$(_xmg_read "监听地址" "$cur_v_listen")"
-                v_domain="$(_xmg_read "域名(用于SNI/CDN回源)" "$(xmg_state_get PROXY_VLESS_DOMAIN)")"
-                v_uuid="$(_xmg_read "UUID" "$(xmg_state_get PROXY_VLESS_UUID)")"
-                [ -z "$v_uuid" ] && v_uuid="$(xmg_proxy_gen_uuid 2>/dev/null || true)"
-                v_path="$(_xmg_read "path" "$(xmg_state_get PROXY_VLESS_PATH "/")")"
-                v_mode="$(_xmg_read "mode(auto/packet-up/stream-up/stream-one)" "$(xmg_state_get PROXY_VLESS_MODE "auto")")"
-                v_ext="$(_xmg_read "外部映射端口(NAT 机型填公网端口，直连留空)" "$(xmg_state_get PROXY_VLESS_EXTERNAL_PORT "")")"
-                v_src="$(_xmg_read "证书来源(user/acme)" "$(xmg_state_get PROXY_VLESS_CERT_SOURCE "user")")"
-                if [ "$v_src" = "user" ]; then
-                    v_cert="$(_xmg_read "证书路径" "$(xmg_state_get PROXY_VLESS_CERT_FILE "$def_cf")")"
-                    v_key="$(_xmg_read "私钥路径" "$(xmg_state_get PROXY_VLESS_KEY_FILE "$def_kf")")"
-                    if [ ! -f "$v_cert" ] || [ ! -f "$v_key" ]; then
-                        echo
-                        xmg_warn "检测到证书或私钥文件不存在: $v_cert"
-                        if xmg_confirm "是否立即一键生成自签名证书（配合 Cloudflare Full 模式）?"; then
-                            xmg_proxy_self_sign_cert "$v_domain" "$v_cert" "$v_key" || true
-                        fi
-                    fi
+                if [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" = "1" ]; then
+                    xmg_proxy_edit_reality || true
                 else
-                    v_cert="$XMG_ACME_CERT_FILE"
-                    v_key="$XMG_ACME_KEY_FILE"
-                    local need_issue=0
-                    if [ ! -f "$v_cert" ] || [ ! -f "$v_key" ]; then
-                        echo
-                        xmg_warn "检测到域名 $v_domain 的 ACME 证书尚未签发"
-                        need_issue=1
+                    xmg_proxy_reality_wizard || true
+                    _xmg_proxy_pause
+                fi
+                ;;
+            3)
+                xmg_proxy_reality_domain_menu || true
+                ;;
+            4)
+                if [ "$(xmg_state_get PROXY_VLESS_ENABLED 0)" = "1" ]; then
+                    xmg_proxy_edit_vless || true
+                else
+                    xmg_proxy_vless_wizard || true
+                    _xmg_proxy_pause
+                fi
+                ;;
+            5)
+                if [ "$(xmg_state_get PROXY_SOCKS_ENABLED 0)" = "1" ]; then
+                    xmg_proxy_edit_socks || true
+                else
+                    xmg_proxy_socks_wizard || true
+                    _xmg_proxy_pause
+                fi
+                ;;
+            6)
+                xmg_proxy_advanced_menu || true
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                xmg_warn "无效选择"
+                _xmg_proxy_pause
+                ;;
+        esac
+    done
+}
+
+# ===== REALITY 域名切换辅助与交互面板 =====
+_xmg_proxy_reality_apply_sni() {
+    local new_sni="${1:-}"
+    [ -n "$new_sni" ] || return 1
+
+    local cur_sni="" cur_dest="" cur_primary="" new_primary=""
+    cur_sni="$(xmg_state_get PROXY_REALITY_SNI "")"
+    cur_dest="$(xmg_state_get PROXY_REALITY_DEST "")"
+    cur_primary="${cur_sni%%,*}"
+    cur_primary="${cur_primary#"${cur_primary%%[![:space:]]*}"}"
+    cur_primary="${cur_primary%"${cur_primary##*[![:space:]]}"}"
+
+    new_primary="${new_sni%%,*}"
+    new_primary="${new_primary#"${new_primary%%[![:space:]]*}"}"
+    new_primary="${new_primary%"${new_primary##*[![:space:]]}"}"
+
+    local -a apply_args=(--reality on --reality-sni "$new_sni")
+    if _xmg_proxy_reality_should_sync_dest "$cur_dest" "$cur_primary"; then
+        apply_args+=(--reality-dest "${new_primary}:443")
+    else
+        if xmg_ui_confirm "检测到当前回落目标为自定义 dest ($cur_dest)，是否同步更新为 ${new_primary}:443?" Y; then
+            apply_args+=(--reality-dest "${new_primary}:443")
+        fi
+    fi
+
+    if xmg_proxy_apply "${apply_args[@]}"; then
+        xmg_info "REALITY 伪装域名已切换为: $new_sni (dest: $(xmg_state_get PROXY_REALITY_DEST ""))"
+        xmg_info "请使用以下最新链接更新客户端节点配置:"
+        xmg_proxy_reality_link || true
+        _xmg_proxy_check_firewall_gap
+        return 0
+    fi
+    xmg_error "切换 REALITY 伪装域名失败"
+    return 1
+}
+
+xmg_proxy_reality_domain_menu() {
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    _xmg_proxy_ensure_state_loaded
+
+    if [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" != "1" ]; then
+        xmg_warn "当前 REALITY 尚未启用。"
+        if xmg_ui_confirm "是否立即进入配置并启用 REALITY?" Y; then
+            xmg_proxy_reality_wizard
+            return $?
+        fi
+        return 0
+    fi
+
+    local cur_region="" vps_cc=""
+    vps_cc="$(_xmg_proxy_ip_country "" 2>/dev/null || true)"
+    cur_region="$(_xmg_proxy_reality_region_key "$vps_cc")"
+
+    local choice="" cur_sni="" cur_dest="" cur_primary=""
+    while true; do
+        cur_sni="$(xmg_state_get PROXY_REALITY_SNI "")"
+        cur_dest="$(xmg_state_get PROXY_REALITY_DEST "")"
+        cur_primary="${cur_sni%%,*}"
+        cur_primary="${cur_primary#"${cur_primary%%[![:space:]]*}"}"
+        cur_primary="${cur_primary%"${cur_primary##*[![:space:]]}"}"
+
+        xmg_ui_banner "更换 REALITY 伪装域名" "无 CDN / 大流量独立源站闭环切换"
+        printf '当前 SNI   : %s\n' "${cur_sni:-未设置}"
+        printf '当前 dest  : %s\n' "${cur_dest:-未设置}"
+        printf '测速地区池 : %s (按 g 切换 JP / SG / HK / US)\n' "$cur_region"
+        echo
+        echo " a) 一键切换至同区下一个可用源 (自动排除当前域名)"
+        echo " t) 查看并测速候选池 (按序号选择即换)"
+        echo " c) 手动输入自定义域名 (即时合规验真)"
+        echo " g) 切换测速地区池 (JP / SG / HK / US)"
+        echo " 0) 返回"
+        echo
+        printf '请选择 [a/t/c/g/0]: '
+        read -r choice || return 0
+
+        case "$choice" in
+            a|A)
+                local new_sni=""
+                xmg_info "正在为地区 $cur_region 自动寻找下一个可用候选源 (排除: ${cur_sni:-无})..."
+                new_sni="$(xmg_proxy_reality_auto_target "$cur_region" "$cur_sni" 2>/dev/null || true)"
+                if [ -z "$new_sni" ]; then
+                    xmg_warn "未能找到可用候选域名"
+                    continue
+                fi
+                printf '推荐切换至: %s (dest: %s:443)\n' "$new_sni" "${new_sni%%,*}"
+                if xmg_ui_confirm "确认应用新伪装域名 $new_sni?" Y; then
+                    _xmg_proxy_reality_apply_sni "$new_sni" || true
+                fi
+                ;;
+            t|T)
+                local -a pool_domains=() pool_ok=() pool_reasons=()
+                local idx=0 _line="" d="" ok="" ms="" cc="" reason="" mark="" status_txt=""
+                printf '\n--- 地区 %s 候选池测速结果 ---\n' "$cur_region"
+                while IFS= read -r _line; do
+                    [ -n "$_line" ] || continue
+                    IFS='|' read -r d ok ms cc reason <<< "$_line"
+                    [ -n "$d" ] || continue
+                    idx=$((idx + 1))
+                    pool_domains+=("$d")
+                    pool_ok+=("$ok")
+                    pool_reasons+=("${reason:-timeout}")
+                    mark=""
+                    [ "${d,,}" = "${cur_primary,,}" ] && mark=" [当前]"
+                    if [ "$ok" = "1" ]; then
+                        status_txt="可用 (${ms}ms)"
                     else
-                        echo
-                        xmg_info "检测到已有证书文件: $v_cert"
-                        if xmg_confirm "是否重新申请域名 $v_domain 的正式 ACME 证书 (acme.sh)?"; then
-                            need_issue=1
-                        fi
+                        status_txt="不可用 (${reason:-timeout})"
                     fi
-                    if [ "$need_issue" -eq 1 ]; then
-                        xmg_proxy_acme_issue "$v_domain" || true
+                    printf '  %d) %-28s | %-18s | 地区:%s%s\n' "$idx" "$d" "$status_txt" "${cc:-$cur_region}" "$mark"
+                done < <(xmg_proxy_reality_probe_pool "$cur_region")
+
+                if [ "$idx" -eq 0 ]; then
+                    xmg_warn "当前地区候选池为空"
+                    continue
+                fi
+
+                local pick=""
+                if xmg_ui_prompt_input pick "输入要切换的序号 (1-${idx})" "" 0; then
+                    if [[ "$pick" =~ ^[0-9]+$ ]] && [ "${#pick}" -le 4 ] && [ "$((10#$pick))" -ge 1 ] && [ "$((10#$pick))" -le "$idx" ]; then
+                        local pidx=$((10#$pick - 1))
+                        local chosen="${pool_domains[$pidx]}"
+                        if [ "${pool_ok[$pidx]}" = "1" ]; then
+                            _xmg_proxy_reality_apply_sni "$chosen" || true
+                        else
+                            if xmg_ui_confirm "候选 $chosen 测速未通过 (${pool_reasons[$pidx]})，确认仍强制切换?" N; then
+                                _xmg_proxy_reality_apply_sni "$chosen" || true
+                            fi
+                        fi
+                    else
+                        xmg_warn "无效序号: $pick"
                     fi
                 fi
-                xmg_proxy_apply \
+                ;;
+            c|C)
+                local custom_d="" fail_act=""
+                while true; do
+                    custom_d=""
+                    xmg_ui_prompt_input custom_d "请输入自定义伪装域名 (如 ftp.riken.jp)" "" 0 || break
+                    if xmg_proxy_reality_check_domain "$custom_d"; then
+                        if xmg_ui_confirm "域名 $custom_d 验真通过，是否立即切换应用?" Y; then
+                            _xmg_proxy_reality_apply_sni "$custom_d" || true
+                        fi
+                        break
+                    fi
+                    echo
+                    echo "该域名未通过 REALITY 合规/连通性校验："
+                    echo "  [1] 重新输入域名"
+                    echo "  [2] 查看当前地区推荐候选池 ($cur_region)"
+                    echo "  [3] 我已知晓风险仍强制使用 ($custom_d)"
+                    echo "  [0] 放弃返回"
+                    printf "请选择 [1/2/3/0]: "
+                    read -r fail_act || return 0
+                    case "$fail_act" in
+                        1)
+                            continue
+                            ;;
+                        2)
+                            local _p_line="" _pd="" _pok="" _pms="" _pcc="" _preason="" _pidx=0
+                            echo
+                            while IFS= read -r _p_line; do
+                                [ -n "$_p_line" ] || continue
+                                IFS='|' read -r _pd _pok _pms _pcc _preason <<< "$_p_line"
+                                [ -n "$_pd" ] || continue
+                                _pidx=$((_pidx + 1))
+                                if [ "$_pok" = "1" ]; then
+                                    printf '  %d) %-28s | 可用 (%sms) | 地区:%s\n' "$_pidx" "$_pd" "$_pms" "${_pcc:-$cur_region}"
+                                else
+                                    printf '  %d) %-28s | 不可用 (%s) | 地区:%s\n' "$_pidx" "$_pd" "${_preason:-timeout}" "${_pcc:-$cur_region}"
+                                fi
+                            done < <(xmg_proxy_reality_probe_pool "$cur_region")
+                            continue
+                            ;;
+                        3)
+                            xmg_warn "风险提示: 已强制使用未通过验真的伪装域名 $custom_d（可能影响客户端连通性）"
+                            _xmg_proxy_reality_apply_sni "$custom_d" || true
+                            break
+                            ;;
+                        *)
+                            break
+                            ;;
+                    esac
+                done
+                ;;
+            g|G)
+                local new_reg=""
+                if xmg_ui_prompt_input new_reg "请选择测速地区池 (JP / SG / HK / US)" "$cur_region" 0; then
+                    cur_region="$(_xmg_proxy_reality_region_key "$new_reg")"
+                    xmg_info "已切换测速地区池为: $cur_region"
+                fi
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                xmg_warn "无效选择: $choice"
+                ;;
+        esac
+    done
+}
+
+# ===== 简化版首次配置向导（自动生成 UUID/密钥/默认项，仅确认核心参数） =====
+# REALITY 不需要证书，只需伪装的 serverName + 回落目标 dest；密钥在 apply 时自动生成。
+xmg_proxy_reality_wizard() {
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    _xmg_proxy_ensure_state_loaded
+
+    xmg_ui_banner "配置 VLESS + XHTTP + REALITY (免证书)" "自动生成 UUID 与密钥对，3 步快速上线"
+    xmg_info "REALITY 无需域名与证书；支持与 VLESS+TLS / SOCKS5 并行共存。"
+
+    local cur_listen="" raw_port="" def_port="" r_port=""
+    local def_sni="" r_sni="" r_dest="" r_uuid="" r_path="" r_mode="" r_ext="" r_public=""
+    local pub_edited=0 ext_edited=0
+
+    cur_listen="$(xmg_state_get PROXY_REALITY_LISTEN "")"
+    if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
+        if [ -z "$cur_listen" ] || [ "$cur_listen" = "0.0.0.0" ]; then
+            cur_listen="::"
+        fi
+    fi
+    [ -n "$cur_listen" ] || cur_listen="0.0.0.0"
+
+    raw_port="$(xmg_state_get PROXY_REALITY_PORT "8443")"
+    def_port="$(xmg_proxy_suggest_free_port "$raw_port" reality)"
+    _xmg_proxy_read_port r_port "1/3 REALITY 监听端口" "$def_port" reality || return 0
+
+    def_sni="$(xmg_state_get PROXY_REALITY_SNI "")"
+    if [ -z "$def_sni" ] || { [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" != "1" ] && { [ "$def_sni" = "www.microsoft.com" ] || [ "$def_sni" = "mirrors.ocf.berkeley.edu" ]; }; }; then
+        xmg_info "正在按本机地区自动测速优选无 CDN / 大流量 REALITY 伪装目标..."
+        def_sni="$(xmg_proxy_reality_auto_target 2>/dev/null || printf 'mirrors.ocf.berkeley.edu\n')"
+    fi
+    xmg_ui_prompt_input r_sni "2/3 伪装域名 serverName (直接回车使用优选域名)" "$def_sni" 0 || return 0
+    r_dest="${r_sni%%,*}:443"
+
+    r_uuid="$(xmg_state_get PROXY_REALITY_UUID "")"
+    [ -n "$r_uuid" ] || r_uuid="$(xmg_proxy_gen_uuid 2>/dev/null || true)"
+    r_path="$(xmg_state_get PROXY_REALITY_PATH "/xhttp")"
+    r_mode="$(xmg_state_get PROXY_REALITY_MODE "auto")"
+    r_ext="$(xmg_state_get PROXY_REALITY_EXTERNAL_PORT "")"
+    r_public="$(xmg_state_get PROXY_PUBLIC_HOST "")"
+
+    if [ -z "${XMG_NET_NAT:-}" ] && [ "${XMG_TEST_MODE:-0}" != "1" ] && declare -F xmg_detect_network >/dev/null 2>&1; then
+        xmg_detect_network >/dev/null 2>&1 || true
+    fi
+    if [ "${XMG_NET_NAT:-0}" = "1" ] || [ -n "$r_ext" ]; then
+        if xmg_ui_prompt_input r_ext "NAT 外部映射端口 (直连留空, 输入 - 清空)" "$r_ext" 1; then
+            ext_edited=1
+        else
+            return 0
+        fi
+        xmg_warn "提示: PROXY_PUBLIC_HOST 供 REALITY/直连节点使用；若 VLESS 走了 Cloudflare CDN，切勿把套了小黄云的 CDN 域名填入 PROXY_PUBLIC_HOST，否则会污染并行 REALITY 链接！"
+        if xmg_ui_prompt_input r_public "公网直连地址 (IP 或直连域名, 输入 - 清空自动探测)" "$r_public" 1; then
+            pub_edited=1
+        else
+            return 0
+        fi
+    else
+        xmg_info "提示: 自动填充 监听=${cur_listen}, path=${r_path}, mode=${r_mode} (切勿把 Cloudflare 小黄云域名写入 PROXY_PUBLIC_HOST 以免污染 REALITY 链接)"
+    fi
+
+    if ! xmg_ui_confirm "3/3 确认立即应用并启用 REALITY (SNI: $r_sni, 端口: $r_port)?" Y; then
+        return 0
+    fi
+
+    local -a apply_args=(
+        --reality on
+        --reality-port "$r_port"
+        --reality-listen "$cur_listen"
+        --reality-uuid "$r_uuid"
+        --reality-sni "$r_sni"
+        --reality-dest "$r_dest"
+        --reality-path "$r_path"
+        --reality-mode "$r_mode"
+    )
+    [ "$ext_edited" -eq 1 ] && apply_args+=(--reality-external-port "$r_ext")
+    [ "$pub_edited" -eq 1 ] && apply_args+=(--public-host "$r_public")
+
+    if ! xmg_proxy_apply "${apply_args[@]}"; then
+        return 1
+    fi
+
+    echo
+    xmg_proxy_reality_link 2>/dev/null || true
+    _xmg_proxy_check_firewall_gap
+    return 0
+}
+
+xmg_proxy_vless_wizard() {
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    _xmg_proxy_ensure_state_loaded
+
+    xmg_ui_banner "配置 VLESS + XHTTP + TLS" "自动生成 UUID，3 步快速上线"
+
+    local cur_listen="" raw_port="" def_port="" v_port=""
+    local cur_domain="" v_domain="" cert_choice="" v_src="" v_cert="" v_key=""
+    local v_uuid="" v_path="" v_mode="" v_ext="" v_ext_edited=0
+    local def_cf="${XMG_ACME_CERT_FILE:-$XMG_HOME/etc/xray/certs/fullchain.crt}"
+    local def_kf="${XMG_ACME_KEY_FILE:-$XMG_HOME/etc/xray/certs/priv.key}"
+
+    cur_listen="$(xmg_state_get PROXY_VLESS_LISTEN "")"
+    if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
+        if [ -z "$cur_listen" ] || [ "$cur_listen" = "0.0.0.0" ]; then
+            cur_listen="::"
+        fi
+    fi
+    [ -n "$cur_listen" ] || cur_listen="0.0.0.0"
+
+    raw_port="$(xmg_state_get PROXY_VLESS_PORT "443")"
+    def_port="$(xmg_proxy_suggest_free_port "$raw_port" vless)"
+    _xmg_proxy_read_port v_port "1/3 VLESS 监听端口" "$def_port" vless || return 0
+
+    cur_domain="$(xmg_state_get PROXY_VLESS_DOMAIN "")"
+    while true; do
+        v_domain=""
+        xmg_ui_prompt_input v_domain "2/3 绑定域名 (用于 SNI 与 CDN 回源)" "$cur_domain" 0 || return 0
+        if [ -z "$v_domain" ]; then
+            xmg_warn "域名不能为空"
+            continue
+        fi
+        if [[ ! "$v_domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+            xmg_warn "域名格式非法: '$v_domain'"
+            continue
+        fi
+        break
+    done
+    xmg_info "提示: $v_domain 仅写入 PROXY_VLESS_DOMAIN；若走了 Cloudflare CDN，切勿把套了小黄云的 CDN 域名填入全局 PROXY_PUBLIC_HOST，否则会污染并行 REALITY 节点地址！"
+
+    v_cert="$(xmg_state_get PROXY_VLESS_CERT_FILE "")"
+    v_key="$(xmg_state_get PROXY_VLESS_KEY_FILE "")"
+    [ -n "$v_cert" ] || v_cert="$def_cf"
+    [ -n "$v_key" ] || v_key="$def_kf"
+
+    xmg_ui_prompt_input cert_choice "3/3 证书方式 [1=自签/现有证书(配合CF Full默认), 2=ACME正式证书]" "1" 0 || return 0
+    if [ "$cert_choice" = "2" ]; then
+        v_src="acme"
+        v_cert="$XMG_ACME_CERT_FILE"
+        v_key="$XMG_ACME_KEY_FILE"
+        if [ "${XMG_TEST_MODE:-0}" != "1" ] && { [ ! -f "$v_cert" ] || [ ! -f "$v_key" ]; }; then
+            xmg_proxy_acme_issue "$v_domain" || true
+        fi
+    else
+        v_src="user"
+        if [ ! -f "$v_cert" ] || [ ! -f "$v_key" ]; then
+            xmg_info "证书不存在，正在自动生成自签名证书 ($v_cert)..."
+            xmg_proxy_self_sign_cert "$v_domain" "$v_cert" "$v_key" || true
+        fi
+    fi
+
+    v_ext="$(xmg_state_get PROXY_VLESS_EXTERNAL_PORT "")"
+    if [ -z "${XMG_NET_NAT:-}" ] && [ "${XMG_TEST_MODE:-0}" != "1" ] && declare -F xmg_detect_network >/dev/null 2>&1; then
+        xmg_detect_network >/dev/null 2>&1 || true
+    fi
+    if [ "${XMG_NET_NAT:-0}" = "1" ] || [ -n "$v_ext" ]; then
+        if xmg_ui_prompt_input v_ext "NAT 外部映射端口 (直连留空, 输入 - 清空)" "$v_ext" 1; then
+            v_ext_edited=1
+        else
+            return 0
+        fi
+    fi
+
+    v_uuid="$(xmg_state_get PROXY_VLESS_UUID "")"
+    [ -n "$v_uuid" ] || v_uuid="$(xmg_proxy_gen_uuid 2>/dev/null || true)"
+    v_path="$(xmg_state_get PROXY_VLESS_PATH "/")"
+    v_mode="$(xmg_state_get PROXY_VLESS_MODE "auto")"
+
+    local -a apply_args=(
+        --vless on
+        --vless-port "$v_port"
+        --vless-listen "$cur_listen"
+        --vless-domain "$v_domain"
+        --vless-uuid "$v_uuid"
+        --vless-path "$v_path"
+        --vless-mode "$v_mode"
+        --vless-cert-source "$v_src"
+        --vless-cert-file "$v_cert"
+        --vless-key-file "$v_key"
+    )
+    [ "$v_ext_edited" -eq 1 ] && apply_args+=(--vless-external-port "$v_ext")
+
+    if ! xmg_proxy_apply "${apply_args[@]}"; then
+        return 1
+    fi
+
+    _xmg_proxy_cf_port_hint "$v_port"
+    xmg_proxy_vless_link 2>/dev/null || true
+    _xmg_proxy_check_firewall_gap
+    return 0
+}
+
+xmg_proxy_socks_wizard() {
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    _xmg_proxy_ensure_state_loaded
+
+    xmg_ui_banner "配置 SOCKS5 代理" "仅支持用户名密码认证"
+    xmg_warn "SOCKS5 协议不对传输加密，公网使用仅提供访问控制，不提供保密性。"
+    xmg_ui_confirm "确认继续配置 SOCKS5?" Y || return 0
+
+    local cur_listen="" raw_port="" def_port="" s_port=""
+    local cur_user="" s_user="" cur_pass="" s_pass="" has_pass=0 new_pass="" s_udp=""
+
+    cur_listen="$(xmg_state_get PROXY_SOCKS_LISTEN "")"
+    if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
+        if [ -z "$cur_listen" ] || [ "$cur_listen" = "0.0.0.0" ]; then
+            cur_listen="::"
+        fi
+    fi
+    [ -n "$cur_listen" ] || cur_listen="0.0.0.0"
+
+    raw_port="$(xmg_state_get PROXY_SOCKS_PORT "1080")"
+    def_port="$(xmg_proxy_suggest_free_port "$raw_port" socks)"
+    _xmg_proxy_read_port s_port "1/3 SOCKS5 监听端口" "$def_port" socks || return 0
+
+    cur_user="$(xmg_state_get PROXY_SOCKS_USER "")"
+    while true; do
+        s_user=""
+        xmg_ui_prompt_input s_user "2/3 SOCKS5 用户名" "$cur_user" 0 || return 0
+        if [ -z "$s_user" ]; then
+            xmg_warn "用户名不能为空"
+            continue
+        fi
+        break
+    done
+
+    cur_pass="$(xmg_state_get PROXY_SOCKS_PASS "")"
+    [ -n "$cur_pass" ] && has_pass=1
+    while true; do
+        new_pass=""
+        xmg_ui_prompt_secret new_pass "3/3 SOCKS5 密码(至少8位)" "$has_pass" || return 0
+        if [ -z "$new_pass" ]; then
+            if [ "$has_pass" -eq 1 ]; then
+                s_pass="$cur_pass"
+                break
+            fi
+            xmg_warn "首次启用 SOCKS5 时密码不能为空"
+            continue
+        fi
+        if [ "${#new_pass}" -lt 8 ]; then
+            xmg_warn "密码长度至少 8 位（当前 ${#new_pass} 位）"
+            continue
+        fi
+        if [ "$new_pass" = "$s_user" ]; then
+            xmg_warn "密码不能与用户名相同"
+            continue
+        fi
+        s_pass="$new_pass"
+        break
+    done
+
+    s_udp="$(xmg_state_get PROXY_SOCKS_UDP 0)"
+    if ! xmg_proxy_apply \
+        --socks on \
+        --socks-port "$s_port" \
+        --socks-listen "$cur_listen" \
+        --socks-user "$s_user" \
+        --socks-pass "$s_pass" \
+        --socks-udp "$s_udp"; then
+        return 1
+    fi
+
+    xmg_proxy_links_summary socks || true
+    _xmg_proxy_check_firewall_gap
+    return 0
+}
+
+# ===== 属性编辑卡片（已启用协议按号单项修改、实时防冲突、s 保存、d 停用、q 放弃） =====
+xmg_proxy_edit_reality() {
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    _xmg_proxy_ensure_state_loaded
+
+    local r_port="" r_listen="" r_sni="" r_dest="" r_path="" r_mode="" r_uuid="" r_ext="" r_pub="" r_sid=""
+    local pub_dirty=0 sid_dirty=0 choice=""
+    r_port="$(xmg_state_get PROXY_REALITY_PORT "8443")"
+    r_listen="$(xmg_state_get PROXY_REALITY_LISTEN "0.0.0.0")"
+    r_sni="$(xmg_state_get PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
+    r_dest="$(xmg_state_get PROXY_REALITY_DEST "${r_sni%%,*}:443")"
+    r_path="$(xmg_state_get PROXY_REALITY_PATH "/xhttp")"
+    r_mode="$(xmg_state_get PROXY_REALITY_MODE "auto")"
+    r_uuid="$(xmg_state_get PROXY_REALITY_UUID "")"
+    r_ext="$(xmg_state_get PROXY_REALITY_EXTERNAL_PORT "")"
+    r_pub="$(xmg_state_get PROXY_PUBLIC_HOST "")"
+    r_sid="$(xmg_state_get PROXY_REALITY_SHORT_ID "")"
+
+    while true; do
+        xmg_ui_banner "修改 REALITY 配置" "输入序号修改单项，s 保存应用，d 停用，q 放弃"
+        printf ' 1) 监听端口      : %s\n' "$r_port"
+        printf ' 2) 监听地址      : %s\n' "$r_listen"
+        printf ' 3) 伪装域名(SNI) : %s  [进入换域名面板]\n' "$r_sni"
+        printf ' 4) 回落目标(dest): %s\n' "$r_dest"
+        printf ' 5) 传输路径(path): %s\n' "$r_path"
+        printf ' 6) 传输模式(mode): %s\n' "$r_mode"
+        printf ' 7) UUID          : %s  (输入 new 自动重生成)\n' "${r_uuid:-(自动生成)}"
+        printf ' 8) NAT 外部端口  : %s\n' "${r_ext:-(未设置)}"
+        printf ' 9) 公网地址      : %s\n' "${r_pub:-(自动探测)}"
+        printf '10) shortId       : %s\n' "${r_sid:-(未启用)}"
+        echo "[s] 保存并应用变更   [d] 停用此协议   [0/q] 返回不保存"
+        echo
+        printf '请选择: '
+        read -r choice || return 0
+
+        case "$choice" in
+            1)
+                _xmg_proxy_read_port r_port "REALITY 监听端口" "$r_port" reality || true
+                ;;
+            2)
+                xmg_ui_prompt_input r_listen "监听地址 (IPv4/IPv6)" "$r_listen" 0 || true
+                ;;
+            3)
+                local before_sni="" before_dest="" after_sni="" after_dest=""
+                before_sni="$(xmg_state_get PROXY_REALITY_SNI "")"
+                before_dest="$(xmg_state_get PROXY_REALITY_DEST "")"
+                xmg_proxy_reality_domain_menu || true
+                after_sni="$(xmg_state_get PROXY_REALITY_SNI "")"
+                after_dest="$(xmg_state_get PROXY_REALITY_DEST "")"
+                if [ "$after_sni" != "$before_sni" ] || [ "$after_dest" != "$before_dest" ]; then
+                    [ -n "$after_sni" ] && r_sni="$after_sni"
+                    [ -n "$after_dest" ] && r_dest="$after_dest"
+                fi
+                ;;
+            4)
+                xmg_ui_prompt_input r_dest "回落目标 dest (host:port)" "$r_dest" 0 || true
+                ;;
+            5)
+                xmg_ui_prompt_input r_path "传输路径 path (以 / 开头)" "$r_path" 0 || true
+                ;;
+            6)
+                xmg_ui_prompt_input r_mode "传输模式 (auto/packet-up/stream-up/stream-one)" "$r_mode" 0 || true
+                ;;
+            7)
+                local tmp_uuid=""
+                if xmg_ui_prompt_input tmp_uuid "UUID (输入 new 自动重生成)" "$r_uuid" 0; then
+                    if [ "$tmp_uuid" = "new" ] || [ "$tmp_uuid" = "NEW" ]; then
+                        r_uuid="$(xmg_proxy_gen_uuid 2>/dev/null || printf '%s' "$r_uuid")"
+                    else
+                        r_uuid="$tmp_uuid"
+                    fi
+                fi
+                ;;
+            8)
+                xmg_ui_prompt_input r_ext "NAT 外部映射端口 (输入 - 清空)" "$r_ext" 1 || true
+                ;;
+            9)
+                xmg_warn "提示: PROXY_PUBLIC_HOST 供 REALITY/直连节点使用；若 VLESS 走了 Cloudflare CDN，切勿填入套了小黄云的 CDN 域名！"
+                if xmg_ui_prompt_input r_pub "公网直连地址 (IP或直连域名, 输入 - 清空)" "$r_pub" 1; then
+                    pub_dirty=1
+                fi
+                ;;
+            10)
+                if xmg_ui_prompt_input r_sid "shortId (2-16位偶数十六进制, 输入 - 清空)" "$r_sid" 1; then
+                    sid_dirty=1
+                fi
+                ;;
+            s|S)
+                local -a apply_args=(
+                    --reality on
+                    --reality-port "$r_port"
+                    --reality-listen "$r_listen"
+                    --reality-sni "$r_sni"
+                    --reality-dest "$r_dest"
+                    --reality-path "$r_path"
+                    --reality-mode "$r_mode"
+                    --reality-uuid "$r_uuid"
+                    --reality-external-port "$r_ext"
+                )
+                [ "$pub_dirty" -eq 1 ] && apply_args+=(--public-host "$r_pub")
+                [ "$sid_dirty" -eq 1 ] && apply_args+=(--reality-sid "$r_sid")
+                if xmg_proxy_apply "${apply_args[@]}"; then
+                    xmg_info "REALITY 配置已保存并应用。"
+                    xmg_proxy_reality_link 2>/dev/null || true
+                    _xmg_proxy_check_firewall_gap
+                    return 0
+                fi
+                xmg_warn "配置校验或应用失败，请根据上方报错继续调整或按 q 放弃。"
+                _xmg_proxy_pause
+                ;;
+            d|D)
+                if xmg_ui_confirm "确认停用 VLESS + XHTTP + REALITY (保留其余并行协议)?" N; then
+                    xmg_proxy_disable reality && return 0
+                fi
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                xmg_warn "无效选择: $choice"
+                ;;
+        esac
+    done
+}
+
+xmg_proxy_edit_vless() {
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    _xmg_proxy_ensure_state_loaded
+
+    local v_port="" v_listen="" v_domain="" v_path="" v_mode="" v_uuid="" v_src="" v_cert="" v_key="" v_ext=""
+    local choice=""
+    v_port="$(xmg_state_get PROXY_VLESS_PORT "443")"
+    v_listen="$(xmg_state_get PROXY_VLESS_LISTEN "0.0.0.0")"
+    v_domain="$(xmg_state_get PROXY_VLESS_DOMAIN "")"
+    v_path="$(xmg_state_get PROXY_VLESS_PATH "/")"
+    v_mode="$(xmg_state_get PROXY_VLESS_MODE "auto")"
+    v_uuid="$(xmg_state_get PROXY_VLESS_UUID "")"
+    v_src="$(xmg_state_get PROXY_VLESS_CERT_SOURCE "user")"
+    v_cert="$(xmg_state_get PROXY_VLESS_CERT_FILE "")"
+    v_key="$(xmg_state_get PROXY_VLESS_KEY_FILE "")"
+    v_ext="$(xmg_state_get PROXY_VLESS_EXTERNAL_PORT "")"
+
+    while true; do
+        xmg_ui_banner "修改 VLESS + XHTTP + TLS 配置" "输入序号修改单项，s 保存应用，d 停用，q 放弃"
+        printf ' 1) 监听端口      : %s\n' "$v_port"
+        printf ' 2) 监听地址      : %s\n' "$v_listen"
+        printf ' 3) 绑定域名      : %s  (仅用于 VLESS SNI/CDN，不修改 PROXY_PUBLIC_HOST)\n' "${v_domain:-(未设置)}"
+        printf ' 4) 传输路径(path): %s\n' "$v_path"
+        printf ' 5) 传输模式(mode): %s\n' "$v_mode"
+        printf ' 6) UUID          : %s  (输入 new 自动重生成)\n' "${v_uuid:-(自动生成)}"
+        printf ' 7) 证书来源      : %s (cert: %s)\n' "$v_src" "${v_cert:-(默认)}"
+        printf ' 8) NAT 外部端口  : %s\n' "${v_ext:-(未设置)}"
+        echo "[s] 保存并应用变更   [d] 停用此协议   [0/q] 返回不保存"
+        echo
+        printf '请选择: '
+        read -r choice || return 0
+
+        case "$choice" in
+            1)
+                _xmg_proxy_read_port v_port "VLESS 监听端口" "$v_port" vless || true
+                ;;
+            2)
+                xmg_ui_prompt_input v_listen "监听地址 (IPv4/IPv6)" "$v_listen" 0 || true
+                ;;
+            3)
+                xmg_ui_prompt_input v_domain "绑定域名 (用于 SNI 与 CDN 回源)" "$v_domain" 0 || true
+                ;;
+            4)
+                xmg_ui_prompt_input v_path "传输路径 path (以 / 开头)" "$v_path" 0 || true
+                ;;
+            5)
+                xmg_ui_prompt_input v_mode "传输模式 (auto/packet-up/stream-up/stream-one)" "$v_mode" 0 || true
+                ;;
+            6)
+                local tmp_vuuid=""
+                if xmg_ui_prompt_input tmp_vuuid "UUID (输入 new 自动重生成)" "$v_uuid" 0; then
+                    if [ "$tmp_vuuid" = "new" ] || [ "$tmp_vuuid" = "NEW" ]; then
+                        v_uuid="$(xmg_proxy_gen_uuid 2>/dev/null || printf '%s' "$v_uuid")"
+                    else
+                        v_uuid="$tmp_vuuid"
+                    fi
+                fi
+                ;;
+            7)
+                local tmp_src=""
+                if xmg_ui_prompt_input tmp_src "证书来源 (user/acme)" "$v_src" 0; then
+                    if [ "$tmp_src" = "acme" ]; then
+                        v_src="acme"
+                        v_cert="$XMG_ACME_CERT_FILE"
+                        v_key="$XMG_ACME_KEY_FILE"
+                        if xmg_ui_confirm "是否立即尝试为 ${v_domain:-example.com} 签发 ACME 证书?" N; then
+                            xmg_proxy_acme_issue "${v_domain:-example.com}" || true
+                        fi
+                    elif [ "$tmp_src" = "user" ]; then
+                        v_src="user"
+                        local def_cf="${XMG_ACME_CERT_FILE:-$XMG_HOME/etc/xray/certs/fullchain.crt}"
+                        local def_kf="${XMG_ACME_KEY_FILE:-$XMG_HOME/etc/xray/certs/priv.key}"
+                        xmg_ui_prompt_input v_cert "证书路径" "${v_cert:-$def_cf}" 0 || true
+                        xmg_ui_prompt_input v_key "私钥路径" "${v_key:-$def_kf}" 0 || true
+                        if [ ! -f "$v_cert" ] || [ ! -f "$v_key" ]; then
+                            if xmg_ui_confirm "证书文件不存在，是否立即生成自签名证书?" Y; then
+                                xmg_proxy_self_sign_cert "${v_domain:-example.com}" "$v_cert" "$v_key" || true
+                            fi
+                        fi
+                    else
+                        xmg_warn "仅支持 user 或 acme"
+                    fi
+                fi
+                ;;
+            8)
+                xmg_ui_prompt_input v_ext "NAT 外部映射端口 (输入 - 清空)" "$v_ext" 1 || true
+                ;;
+            s|S)
+                if xmg_proxy_apply \
                     --vless on \
                     --vless-port "$v_port" \
                     --vless-listen "$v_listen" \
                     --vless-domain "$v_domain" \
-                    --vless-uuid "$v_uuid" \
                     --vless-path "$v_path" \
                     --vless-mode "$v_mode" \
-                    --vless-external-port "$v_ext" \
+                    --vless-uuid "$v_uuid" \
                     --vless-cert-source "$v_src" \
                     --vless-cert-file "$v_cert" \
-                    --vless-key-file "$v_key" || true
-                _xmg_proxy_cf_port_hint "$v_port"
-                xmg_pause
+                    --vless-key-file "$v_key" \
+                    --vless-external-port "$v_ext"; then
+                    xmg_info "VLESS + TLS 配置已保存并应用。"
+                    _xmg_proxy_cf_port_hint "$v_port"
+                    xmg_proxy_vless_link 2>/dev/null || true
+                    _xmg_proxy_check_firewall_gap
+                    return 0
+                fi
+                xmg_warn "配置校验或应用失败，请根据上方报错继续调整或按 q 放弃。"
+                _xmg_proxy_pause
+                ;;
+            d|D)
+                if xmg_ui_confirm "确认停用 VLESS + XHTTP + TLS (保留其余并行协议)?" N; then
+                    xmg_proxy_disable vless && return 0
+                fi
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                xmg_warn "无效选择: $choice"
+                ;;
+        esac
+    done
+}
+
+xmg_proxy_edit_socks() {
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    _xmg_proxy_ensure_state_loaded
+
+    local s_port="" s_listen="" s_user="" s_pass="" s_udp="" choice=""
+    s_port="$(xmg_state_get PROXY_SOCKS_PORT "1080")"
+    s_listen="$(xmg_state_get PROXY_SOCKS_LISTEN "0.0.0.0")"
+    s_user="$(xmg_state_get PROXY_SOCKS_USER "")"
+    s_pass="$(xmg_state_get PROXY_SOCKS_PASS "")"
+    s_udp="$(xmg_state_get PROXY_SOCKS_UDP 0)"
+
+    while true; do
+        local pass_hint="(未设置)" udp_hint="关闭"
+        [ -n "$s_pass" ] && pass_hint="**** (已设置，留空保持不变)"
+        [ "$s_udp" = "1" ] && udp_hint="开启"
+
+        xmg_ui_banner "修改 SOCKS5 配置" "输入序号修改单项，s 保存应用，d 停用，q 放弃"
+        printf ' 1) 监听端口      : %s\n' "$s_port"
+        printf ' 2) 监听地址      : %s\n' "$s_listen"
+        printf ' 3) 用户名        : %s\n' "${s_user:-(未设置)}"
+        printf ' 4) 密码          : %s\n' "$pass_hint"
+        printf ' 5) UDP 转发      : %s (输入 5 切换开关)\n' "$udp_hint"
+        echo "[s] 保存并应用变更   [d] 停用此协议   [0/q] 返回不保存"
+        echo
+        printf '请选择: '
+        read -r choice || return 0
+
+        case "$choice" in
+            1)
+                _xmg_proxy_read_port s_port "SOCKS5 监听端口" "$s_port" socks || true
+                ;;
+            2)
+                xmg_ui_prompt_input s_listen "监听地址 (IPv4/IPv6)" "$s_listen" 0 || true
                 ;;
             3)
-                echo
-                xmg_proxy_reality_wizard || true
-                xmg_pause
+                local tmp_user=""
+                if xmg_ui_prompt_input tmp_user "用户名" "$s_user" 0; then
+                    if [ -n "$tmp_user" ]; then
+                        s_user="$tmp_user"
+                    else
+                        xmg_warn "用户名不能为空"
+                    fi
+                fi
                 ;;
             4)
-                xmg_proxy_disable socks || true
-                xmg_pause
+                local has_p=0 new_p=""
+                [ -n "$s_pass" ] && has_p=1
+                if xmg_ui_prompt_secret new_p "密码(至少8位)" "$has_p"; then
+                    if [ -z "$new_p" ]; then
+                        if [ "$has_p" -eq 1 ]; then
+                            xmg_info "密码留空，保持原密码不变。"
+                        else
+                            xmg_warn "当前未设置密码，不能为空"
+                        fi
+                    elif [ "${#new_p}" -lt 8 ]; then
+                        xmg_warn "密码长度至少 8 位（当前 ${#new_p} 位），未修改"
+                    elif [ "$new_p" = "$s_user" ]; then
+                        xmg_warn "密码不能与用户名相同，未修改"
+                    else
+                        s_pass="$new_p"
+                    fi
+                fi
                 ;;
             5)
+                if [ "$s_udp" = "1" ]; then
+                    s_udp=0
+                else
+                    s_udp=1
+                fi
+                xmg_info "已切换 UDP 转发为: $s_udp (按 s 保存生效)"
+                ;;
+            s|S)
+                if xmg_proxy_apply \
+                    --socks on \
+                    --socks-port "$s_port" \
+                    --socks-listen "$s_listen" \
+                    --socks-user "$s_user" \
+                    --socks-pass "$s_pass" \
+                    --socks-udp "$s_udp"; then
+                    xmg_info "SOCKS5 配置已保存并应用。"
+                    xmg_proxy_links_summary socks || true
+                    _xmg_proxy_check_firewall_gap
+                    return 0
+                fi
+                xmg_warn "配置校验或应用失败，请根据上方报错继续调整或按 q 放弃。"
+                _xmg_proxy_pause
+                ;;
+            d|D)
+                if xmg_ui_confirm "确认停用 SOCKS5 (保留其余并行协议)?" N; then
+                    xmg_proxy_disable socks && return 0
+                fi
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                xmg_warn "无效选择: $choice"
+                ;;
+        esac
+    done
+}
+
+# ===== 二级高级管理菜单（收容停用、独立密钥生成、导出状态、全局公网地址、手动证书） =====
+xmg_proxy_advanced_menu() {
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    _xmg_proxy_ensure_state_loaded
+
+    local choice=""
+    while true; do
+        xmg_ui_banner "代理高级管理" "启停协议 / 密钥管理 / 状态导出 / 全局公网地址"
+        xmg_proxy_print_compact_table
+        echo
+        echo "1. 停用 SOCKS5 代理"
+        echo "2. 停用 VLESS + XHTTP + TLS"
+        echo "3. 停用 VLESS + XHTTP + REALITY"
+        echo "4. 生成 / 重置 REALITY 密钥对"
+        echo "5. 导出当前配置状态到 state.export.env (含明文密码, 权限 600)"
+        echo "6. 修改全局公网直连地址 (PROXY_PUBLIC_HOST)"
+        echo "7. 证书管理 (申请 ACME 证书 / 生成自签名证书)"
+        echo "0. 返回"
+        echo
+        printf "请选择: "
+        read -r choice || return 0
+
+        case "$choice" in
+            1)
+                xmg_proxy_disable socks || true
+                _xmg_proxy_pause
+                ;;
+            2)
                 xmg_proxy_disable vless || true
-                xmg_pause
+                _xmg_proxy_pause
                 ;;
-            6)
+            3)
                 xmg_proxy_disable reality || true
-                xmg_pause
+                _xmg_proxy_pause
                 ;;
-            7)
-                # 导出文件里含密码明文：写 600 文件，只回显路径，绝不打到终端。
+            4)
+                local kg_mode=""
+                if xmg_ui_prompt_input kg_mode "密钥操作 [1=仅打印新密钥对(默认), 2=生成并写入配置]" "1" 0; then
+                    if [ "$kg_mode" = "2" ]; then
+                        local kp="" priv="" pub=""
+                        kp="$(xmg_proxy_reality_keygen_raw 2>/dev/null || true)"
+                        if [ -z "$kp" ]; then
+                            xmg_error "未找到 xray 内核，无法生成密钥（请先执行 xmg core install）"
+                        else
+                            read -r priv pub <<< "$kp"
+                            xmg_warn "写入新密钥对后，所有现有 REALITY 客户端需重新导入链接！"
+                            if xmg_ui_confirm "确认将新密钥对写入配置?" N; then
+                                xmg_proxy_apply --reality-private-key "$priv" --reality-public-key "$pub" || true
+                                if [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" = "1" ]; then
+                                    xmg_proxy_reality_link 2>/dev/null || true
+                                fi
+                            fi
+                        fi
+                    else
+                        xmg_proxy_reality_keygen || true
+                    fi
+                fi
+                _xmg_proxy_pause
+                ;;
+            5)
                 local dst="$XMG_ETC_DIR/xray/state.export.env"
                 mkdir -p "$(dirname "$dst")" 2>/dev/null || true
                 if xmg_proxy_export > "$dst" 2>/dev/null; then
@@ -2569,49 +3730,38 @@ xmg_proxy_menu() {
                 else
                     xmg_error "导出失败: $dst"
                 fi
-                xmg_pause
+                _xmg_proxy_pause
                 ;;
-            8)
-                # 仅手动触发，绝不在 apply 流程中自动执行（低配机型约束）
-                printf "请输入域名: " >&2
-                read -r d || return 0
-                if xmg_proxy_acme_issue "$d"; then
-                    xmg_info "证书路径已写入 state，请到方案 2 或直接执行 apply 生效"
+            6)
+                xmg_warn "说明: PROXY_PUBLIC_HOST 供 REALITY 与直连节点使用；若 VLESS 走了 Cloudflare CDN，切勿把套了小黄云的 CDN 域名填入 PROXY_PUBLIC_HOST，否则会污染并行 REALITY 链接！"
+                local cur_ph="" new_ph=""
+                cur_ph="$(xmg_state_get PROXY_PUBLIC_HOST "")"
+                if xmg_ui_prompt_input new_ph "全局公网直连地址 (IP或直连域名, 输入 - 清空)" "$cur_ph" 1; then
+                    xmg_proxy_apply --public-host "$new_ph" || true
                 fi
-                xmg_pause
+                _xmg_proxy_pause
                 ;;
-            9)
-                printf "请输入域名 (默认 %s): " "$(xmg_state_get PROXY_VLESS_DOMAIN "example.com")" >&2
-                read -r d || return 0
-                [ -z "$d" ] && d="$(xmg_state_get PROXY_VLESS_DOMAIN "example.com")"
-                xmg_proxy_self_sign_cert "$d" || true
-                xmg_pause
-                ;;
-            10)
-                clear
-                if ! xmg_proxy_vless_link; then
-                    xmg_warn "VLESS 尚未配置或未提供有效域名/UUID"
+            7)
+                local cert_act="" def_dom="" dom=""
+                def_dom="$(xmg_state_get PROXY_VLESS_DOMAIN "example.com")"
+                [ -n "$def_dom" ] || def_dom="example.com"
+                if xmg_ui_prompt_input cert_act "证书操作 [1=申请 ACME 正式证书, 2=生成自签名证书 (CDN Full)]" "2" 0; then
+                    if xmg_ui_prompt_input dom "请输入域名" "$def_dom" 0 && [ -n "$dom" ]; then
+                        if [ "$cert_act" = "1" ]; then
+                            xmg_proxy_acme_issue "$dom" || true
+                        else
+                            xmg_proxy_self_sign_cert "$dom" || true
+                        fi
+                    fi
                 fi
-                xmg_pause
+                _xmg_proxy_pause
                 ;;
-            11)
-                clear
-                if ! xmg_proxy_reality_link; then
-                    xmg_warn "REALITY 尚未配置或缺少 UUID/私钥"
-                fi
-                xmg_pause
-                ;;
-            12)
-                clear
-                xmg_proxy_reality_keygen || true
-                xmg_pause
-                ;;
-            0)
+            0|q|Q)
                 return 0
                 ;;
             *)
                 xmg_warn "无效选择"
-                xmg_pause
+                _xmg_proxy_pause
                 ;;
         esac
     done
