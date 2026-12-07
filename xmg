@@ -45,7 +45,7 @@ XMG $XMG_VERSION
   xmg core menu            内核管理菜单
   xmg warp [apply|auto|enable|disable|status|optimize|test|export|import|geo|uninstall|menu] WARP 原生出站管理
             enable routing --geo auto|off|slim|std|full  指定分流地理数据档位
-  xmg tune [bbr|net|dns|dot|swap|time|status|menu] 系统与内核网络调优
+  xmg tune [auto|bbr|net|dns|dot|swap|time|status|menu] 系统与内核网络调优
   xmg firewall [status|allow|enable|disable|reload|flush|menu] 防火墙端口管理
   xmg ssh [status|port|disable-pwd|enable-pwd|fail2ban|menu] SSH 安全与防爆破
   xmg xray [start|stop|restart|reload|status|validate|diag|menu] Xray 服务生命周期与配置校验
@@ -268,6 +268,7 @@ xmg_main() {
             # shellcheck source=/dev/null
             source "$XMG_LIB_DIR/tune.sh"
             case "${1:-menu}" in
+                auto)   shift; xmg_tune_auto "$@" ;;
                 bbr)    shift; xmg_tune_bbr_enable "$@" ;;
                 net)    shift; xmg_tune_net_optimize "$@" ;;
                 dns)    shift; xmg_tune_dns_optimize "$@" ;;

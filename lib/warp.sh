@@ -2336,6 +2336,8 @@ xmg_warp_auto_apply() {
     # 4. 导出出站并启用 (默认 global 全局清洁模式)
     xmg_warp_enable "global" || return 1
 
+    _xmg_warp_save_probe_cache "已启用全局清洁出站 (原生: ${XMG_WARP_NATIVE_LOC:-未知}/${XMG_WARP_NATIVE_COLO:-未知})"
+
     xmg_info "=================================================================="
     xmg_info "WARP 原生 Xray 出站配置就绪！"
     xmg_info "提示: 流量已在 Xray 进程内由 WireGuard 出站接管，宿主机网络 0 变动！"
@@ -2440,23 +2442,25 @@ xmg_warp_status() {
         trace6="$(curl -6sSL --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || echo 'warp=off')"
     fi
 
-    local ip4="" loc4="" colo4="" _tl="" _t4_norm="${trace4//\\n/$'\n'}"
+    local ip4="" loc4="" colo4="" warp4="" _tl="" _t4_norm="${trace4//\\n/$'\n'}"
     while IFS= read -r _tl || [ -n "$_tl" ]; do
         _tl="${_tl%$'\r'}"
         case "$_tl" in
             ip=*)   [ -n "$ip4" ]   || ip4="${_tl#ip=}" ;;
             loc=*)  [ -n "$loc4" ]  || loc4="${_tl#loc=}" ;;
             colo=*) [ -n "$colo4" ] || colo4="${_tl#colo=}" ;;
+            warp=*) [ -n "$warp4" ] || warp4="${_tl#warp=}" ;;
         esac
     done <<< "$_t4_norm"
 
-    local ip6="" loc6="" colo6="" _t6_norm="${trace6//\\n/$'\n'}"
+    local ip6="" loc6="" colo6="" warp6="" _t6_norm="${trace6//\\n/$'\n'}"
     while IFS= read -r _tl || [ -n "$_tl" ]; do
         _tl="${_tl%$'\r'}"
         case "$_tl" in
             ip=*)   [ -n "$ip6" ]   || ip6="${_tl#ip=}" ;;
             loc=*)  [ -n "$loc6" ]  || loc6="${_tl#loc=}" ;;
             colo=*) [ -n "$colo6" ] || colo6="${_tl#colo=}" ;;
+            warp=*) [ -n "$warp6" ] || warp6="${_tl#warp=}" ;;
         esac
     done <<< "$_t6_norm"
 
@@ -2506,6 +2510,7 @@ xmg_warp_status() {
         fi
         printf "协议族覆盖    : %s\n" "$_sfb"
     fi
+    local _px_ip="" _px_loc="" _px_colo="" _px_warp=""
     if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "$is_enabled" -eq 1 ]; then
         local _px_url=""
         _px_url="$(_xmg_warp_local_socks_proxy_url 2>/dev/null || true)"
@@ -2513,7 +2518,7 @@ xmg_warp_status() {
             local _px_trace=""
             _px_trace="$(curl -x "$_px_url" -sSL --connect-timeout 4 --max-time 6 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
             if [ -n "$_px_trace" ]; then
-                local _px_ip="" _px_loc="" _px_colo="" _px_warp="" _ptl=""
+                local _ptl=""
                 while IFS= read -r _ptl || [ -n "$_ptl" ]; do
                     _ptl="${_ptl%$'\r'}"
                     case "$_ptl" in
@@ -2529,6 +2534,20 @@ xmg_warp_status() {
             fi
         fi
     fi
+
+    local _st_summary=""
+    if [ -n "$_px_ip" ]; then
+        _st_summary="${_px_ip} (${_px_loc:-未知}, ${_px_colo:-未知}, warp=${_px_warp:-off})"
+    elif [ -n "$ip4" ] || [ -n "$ip6" ]; then
+        local _tr_ip="${ip4:-$ip6}"
+        local _tr_warp="${warp4:-${warp6:-off}}"
+        _st_summary="${_tr_ip} (${egress_loc:-未知}, ${egress_colo:-未知}, warp=${_tr_warp})"
+    elif [ "$is_enabled" -eq 1 ]; then
+        _st_summary="已启用 (${cur_mode:-global}, 出口探测超时)"
+    else
+        _st_summary="未启用 (出口未探测)"
+    fi
+    _xmg_warp_save_probe_cache "$_st_summary"
 
     printf "VPS 本地原生地区: %s | 机房 Colo: %s\n" "$(_xmg_warp_country_name "$XMG_WARP_NATIVE_LOC")" "$XMG_WARP_NATIVE_COLO"
     echo "=================================================================="
@@ -2780,6 +2799,7 @@ xmg_warp_test_unlock() {
         echo "[测试] OpenAI / ChatGPT: 支持 (官方 API/Web 访问通畅)"
         echo "[测试] Claude (Anthropic): 支持 (正常访问)"
         echo "[测试] Google Search   : 支持 (无异常验证码拦截)"
+        _xmg_warp_save_probe_cache "US 解锁已测 (测试模式: YouTube/Netflix/OpenAI/Claude/Google)"
         echo "=================================================================="
         return 0
     fi
@@ -2789,6 +2809,7 @@ xmg_warp_test_unlock() {
     local ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
     local used_ephemeral=0
+    local _probe_ip="" _probe_loc="" _probe_colo="" _probe_warp=""
     proxy_url="$(_xmg_warp_local_socks_proxy_url 2>/dev/null || true)"
     if [ -n "$proxy_url" ]; then
         local px_trace=""
@@ -2805,6 +2826,7 @@ xmg_warp_test_unlock() {
                     warp) [ -z "$px_warp" ] && px_warp="$_tv" ;;
                 esac
             done <<< "$px_trace"
+            _probe_ip="$px_ip"; _probe_loc="$px_loc"; _probe_colo="$px_colo"; _probe_warp="$px_warp"
             xmg_info "测试路径: 通过 Xray 本机 SOCKS5 代理 (实测 WARP 出站)"
             printf "当前代理出口 IP             : %s (%s, 机房: %s, warp=%s)\n" "${px_ip:-未知}" "${px_loc:-未知}" "${px_colo:-未知}" "${px_warp:-off}"
         else
@@ -2828,6 +2850,7 @@ xmg_warp_test_unlock() {
                     warp) [ -z "$eph_warp" ] && eph_warp="$_etv" ;;
                 esac
             done <<< "$eph_trace"
+            _probe_ip="$eph_ip"; _probe_loc="$eph_loc"; _probe_colo="$eph_colo"; _probe_warp="$eph_warp"
             xmg_info "测试路径: 通过临时本地 WARP 探测实例 (不暴露公网端口，测完自动销毁)"
             printf "当前 WARP 实测出口 IP       : %s (%s, 机房: %s, warp=%s)\n" "${eph_ip:-未知}" "${eph_loc:-未知}" "${eph_colo:-未知}" "${eph_warp:-off}"
         fi
@@ -2896,31 +2919,142 @@ xmg_warp_test_unlock() {
     fi
 
     [ "$used_ephemeral" -eq 1 ] && _xmg_warp_stop_ephemeral_socks
+
+    local _tu_summary=""
+    if [ -n "$_probe_ip" ]; then
+        _tu_summary="${_probe_ip} (${_probe_loc:-未知}, ${_probe_colo:-未知}, warp=${_probe_warp:-off}, OAI:${oai_api_code}, NF:${nflx_nonorig_code})"
+    else
+        _tu_summary="直连探测完成 (OAI:${oai_api_code}, NF:${nflx_nonorig_code}, Google:${g_code})"
+    fi
+    _xmg_warp_save_probe_cache "$_tu_summary"
+
     echo "=================================================================="
 }
 
-# ===== 交互菜单 =====
+# ===== 非阻塞探测缓存与懒加载 UI 原语 =====
+
+_xmg_warp_load_common_lib() {
+    declare -F xmg_ui_banner >/dev/null 2>&1 && return 0
+    local _self_dir="${BASH_SOURCE[0]%/*}"
+    [ "$_self_dir" != "${BASH_SOURCE[0]}" ] || _self_dir="."
+    local _f=""
+    for _f in "$_self_dir/common.sh" "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/common.sh"; do
+        if [ -r "$_f" ]; then
+            # shellcheck source=/dev/null
+            source "$_f" >/dev/null 2>&1 || true
+            declare -F xmg_ui_banner >/dev/null 2>&1 && return 0
+        fi
+    done
+    return 1
+}
+
+_xmg_warp_probe_cache_file() {
+    printf '%s/.last_probe' "${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}"
+}
+
+_xmg_warp_save_probe_cache() {
+    local raw="${1:-}"
+    local line=""
+    line="${raw%%$'\n'*}"
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -n "$line" ] || return 0
+
+    local cache_f="" cache_dir=""
+    cache_f="$(_xmg_warp_probe_cache_file)"
+    cache_dir="${cache_f%/*}"
+    mkdir -p "$cache_dir" 2>/dev/null || return 0
+    printf '%s\n' "$line" > "$cache_f" 2>/dev/null || return 0
+    return 0
+}
+
+_xmg_warp_last_probe_summary() {
+    local cache_f="" line=""
+    cache_f="$(_xmg_warp_probe_cache_file)"
+    if [ -s "$cache_f" ]; then
+        IFS= read -r line < "$cache_f" 2>/dev/null || line=""
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+    fi
+    if [ -n "$line" ]; then
+        printf '%s\n' "$line"
+    else
+        printf '未探测\n'
+    fi
+}
+
+_xmg_warp_read_local_summary() {
+    local is_enabled=0 cur_mode="global" geo_mode="auto"
+    local _ek="" _ev=""
+    if [ -f "$XMG_WARP_ENV_FILE" ]; then
+        while IFS='=' read -r _ek _ev || [ -n "$_ek" ]; do
+            _ev="${_ev%$'\r'}"; _ev="${_ev//\"/}"; _ev="${_ev//[[:space:]]/}"
+            case "$_ek" in
+                WARP_ENABLED) [ "$_ev" = "1" ] && is_enabled=1 ;;
+                WARP_MODE)    [ -n "$_ev" ] && cur_mode="$_ev" ;;
+                WARP_GEO_MODE) [ -n "$_ev" ] && geo_mode="$_ev" ;;
+            esac
+        done < "$XMG_WARP_ENV_FILE"
+    elif [ -f "$XMG_WARP_XRAY_OUTBOUND" ]; then
+        is_enabled=1
+    fi
+
+    local status_str="未启用 (直连出站)"
+    if [ "$is_enabled" -eq 1 ]; then
+        if [ "$cur_mode" = "routing" ]; then
+            status_str="已启用 (智能分流, GEO: ${geo_mode:-auto})"
+        else
+            status_str="已启用 (全局清洁接管)"
+        fi
+    fi
+
+    local cred_str="未注册 (可一键配置或导入)"
+    if [ -f "$XMG_WARP_ACCOUNT_FILE" ]; then
+        local _acc_raw="" _ep_v4="" _ep_v6="" _ep=""
+        _acc_raw="$(< "$XMG_WARP_ACCOUNT_FILE" 2>/dev/null || true)"
+        _ep_v4="$(_xmg_warp_json_str "$_acc_raw" "endpoint_v4")"
+        _ep_v6="$(_xmg_warp_json_str "$_acc_raw" "endpoint_v6")"
+        if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
+            _ep="${_ep_v6:-$_ep_v4}"
+        else
+            _ep="${_ep_v4:-$_ep_v6}"
+        fi
+        cred_str="已就绪 (端点: ${_ep:-默认})"
+    fi
+
+    local probe_str=""
+    probe_str="$(_xmg_warp_last_probe_summary)"
+
+    printf '运行状态   : %s\n' "$status_str"
+    printf '凭据与端点 : %s\n' "$cred_str"
+    printf '最近出口   : %s\n' "$probe_str"
+}
+
+# ===== 交互菜单 (xmg_warp_menu 必须位于其他 xmg_warp_*_menu 之前，保证 menu.sh 扫描命中) =====
 
 xmg_warp_menu() {
+    _xmg_warp_load_common_lib || true
     local choice=""
 
     while true; do
-        clear
-        echo "========== WARP 原生出站管理 (Xray WireGuard) =========="
-        echo "核心设计: 彻底隐藏高污染本机 IP，节点代理公网流量走 WARP 清洁出口"
-        echo "宿主机保障: 100% 零侵入、零网卡、零路由修改，SSH 物理级绝对不可能失联！"
+        if declare -F xmg_ui_banner >/dev/null 2>&1; then
+            xmg_ui_banner "WARP 原生出站管理 (Xray WireGuard)" "零网卡零路由修改 | SSH 绝对不失联"
+        else
+            [ "${XMG_NO_CLEAR:-0}" = "1" ] || clear 2>/dev/null || true
+            echo "========== WARP 原生出站管理 (Xray WireGuard) =========="
+            echo
+        fi
+
+        _xmg_warp_read_local_summary
         echo "------------------------------------------------------------"
-        echo "1. 一键全自动极速配置 (原生嗅探 + 注册纯净凭据 + 优选端点 + 全局清洁出站)"
-        echo "2. 启用 WARP 全局清洁出站 (节点公网出站默认 100% 走 WARP，隐藏高污染本机 IP)"
-        echo "3. 启用 WARP 流媒体与 AI 分流出站 (按需分流常见 AI 与流媒体域名)"
-        echo "4. 关闭 WARP 出站 (恢复纯直连出口)"
-        echo "5. 查看当前 WARP 状态与网络出口诊断"
-        echo "6. 智能优选低延迟本地端点 (锁定 VPS 本地机房，2ms 极速延迟)"
-        echo "7. 测试流媒体 / ChatGPT / Google 地区与 IP 清洁度"
-        echo "8. 导出 / 查看 Xray 原生 WireGuard 出站配置片段"
-        echo "9. 重新注册 Cloudflare WARP 纯净账号凭据 (含 3 字节保留标识)"
-        echo "10. 导入已有 WARP 凭据 (突破机房 IP 注册受限)"
-        echo "11. 清理 / 卸载 WARP 配置与凭据"
+        echo "1. 一键全自动极速配置 (原生嗅探 + 纯净凭据 + 优选 + 全局)"
+        echo "2. 启用智能分流并选择 GEO 地理数据档位"
+        echo "3. 关闭 WARP 出站 (恢复直连)"
+        echo "4. 查看运行状态与流媒体 / AI 解锁测试"
+        echo "5. 优选低延迟本地 Anycast 端点"
+        echo "6. GEO 地理数据与凭据高级管理"
         echo "0. 返回"
         echo
         printf "请选择: "
@@ -2929,61 +3063,182 @@ xmg_warp_menu() {
 
         case "$choice" in
             1)
-                clear
                 xmg_warp_auto_apply || true
                 xmg_pause
                 ;;
             2)
-                clear
+                local _geo_sel="auto"
+                if declare -F xmg_ui_prompt_input >/dev/null 2>&1; then
+                    if xmg_ui_prompt_input _geo_sel "选择 GEO 分流档位 (auto/slim/std/full/off)" "auto" 0; then
+                        xmg_warp_enable "routing" --geo "$_geo_sel" || true
+                        xmg_pause
+                    fi
+                else
+                    xmg_warp_enable "routing" --geo "auto" || true
+                    xmg_pause
+                fi
+                ;;
+            3)
+                xmg_warp_disable || true
+                xmg_pause
+                ;;
+            4)
+                xmg_warp_status || true
+                if declare -F xmg_ui_confirm >/dev/null 2>&1; then
+                    if xmg_ui_confirm "是否继续执行流媒体 / ChatGPT / Google 解锁测试?" N; then
+                        xmg_warp_test_unlock || true
+                    fi
+                fi
+                xmg_pause
+                ;;
+            5)
+                xmg_warp_optimize_endpoint || true
+                xmg_pause
+                ;;
+            6)
+                xmg_warp_manage_menu
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                xmg_warn "无效选择"
+                xmg_pause
+                ;;
+        esac
+    done
+}
+
+xmg_warp_geo_menu() {
+    _xmg_warp_load_common_lib || true
+    local choice=""
+
+    while true; do
+        if declare -F xmg_ui_banner >/dev/null 2>&1; then
+            xmg_ui_banner "WARP GEO 地理分流管理" "按设备内存自适应分档 | 极低配自动回退硬编码"
+        else
+            [ "${XMG_NO_CLEAR:-0}" = "1" ] || clear 2>/dev/null || true
+            echo "========== WARP GEO 地理分流管理 =========="
+            echo
+        fi
+
+        local want="" eff="" _gk="" _gv=""
+        if declare -F xmg_state_get >/dev/null 2>&1; then
+            want="$(xmg_state_get WARP_GEO_MODE "" 2>/dev/null || true)"
+        fi
+        if [ -z "$want" ] && [ -f "$XMG_WARP_ENV_FILE" ]; then
+            while IFS='=' read -r _gk _gv || [ -n "$_gk" ]; do
+                if [ "$_gk" = "WARP_GEO_MODE" ]; then
+                    _gv="${_gv%$'\r'}"; _gv="${_gv//\"/}"; _gv="${_gv//[[:space:]]/}"
+                    want="$_gv"
+                    break
+                fi
+            done < "$XMG_WARP_ENV_FILE"
+        fi
+        [ -n "$want" ] || want="auto"
+        if declare -F xmg_warp_geo_mode_resolve >/dev/null 2>&1; then
+            eff="$(xmg_warp_geo_mode_resolve "$want" 2>/dev/null || printf '%s' "$want")"
+        else
+            eff="$want"
+        fi
+
+        printf '当前 GEO 档位 : %s (实际生效: %s)\n\n' "$want" "$eff"
+        echo "1. 查看 GEO 数据与分流条目状态"
+        echo "2. 切换 GEO 分流档位并启用 (auto / slim / std / full / off)"
+        echo "3. 下载 / 更新 geosite.dat 地理数据"
+        echo "4. 清理 geosite.dat 缓存 (回退硬编码域名)"
+        echo "0. 返回"
+        echo
+        printf "请选择: "
+
+        read -r choice || return 0
+
+        case "$choice" in
+            1)
+                xmg_warp_geo_cmd status || true
+                xmg_pause
+                ;;
+            2)
+                local _new_geo="$want"
+                if declare -F xmg_ui_prompt_input >/dev/null 2>&1; then
+                    if xmg_ui_prompt_input _new_geo "输入目标 GEO 档位 (auto/slim/std/full/off)" "$want" 0; then
+                        xmg_warp_enable "routing" --geo "$_new_geo" || true
+                        xmg_pause
+                    fi
+                else
+                    xmg_warp_enable "routing" --geo "$want" || true
+                    xmg_pause
+                fi
+                ;;
+            3)
+                xmg_warp_geo_cmd update || true
+                xmg_pause
+                ;;
+            4)
+                xmg_warp_geo_cmd clean || true
+                xmg_pause
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                xmg_warn "无效选择"
+                xmg_pause
+                ;;
+        esac
+    done
+}
+
+xmg_warp_manage_menu() {
+    _xmg_warp_load_common_lib || true
+    local choice=""
+
+    while true; do
+        if declare -F xmg_ui_banner >/dev/null 2>&1; then
+            xmg_ui_banner "WARP 高级管理与凭据维护" "GEO 分流 / 配置导出 / 凭据注册与导入 / 卸载"
+        else
+            [ "${XMG_NO_CLEAR:-0}" = "1" ] || clear 2>/dev/null || true
+            echo "========== WARP 高级管理与凭据维护 =========="
+            echo
+        fi
+
+        echo "1. GEO 地理分流数据管理 (查看/切换档位/更新/清理)"
+        echo "2. 启用全局清洁出站 (仅切换为 global 模式)"
+        echo "3. 导出 / 查看 Xray 原生 WireGuard 出站配置片段"
+        echo "4. 重新注册 Cloudflare WARP 纯净账号凭据"
+        echo "5. 导入已有 WARP 凭据 (account.json)"
+        echo "6. 清理 / 卸载 WARP 配置与凭据"
+        echo "0. 返回"
+        echo
+        printf "请选择: "
+
+        read -r choice || return 0
+
+        case "$choice" in
+            1)
+                xmg_warp_geo_menu
+                ;;
+            2)
                 xmg_warp_enable "global" || true
                 xmg_pause
                 ;;
             3)
-                clear
-                xmg_warp_enable "routing" || true
-                xmg_pause
-                ;;
-            4)
-                clear
-                xmg_warp_disable || true
-                xmg_pause
-                ;;
-            5)
-                clear
-                xmg_warp_status
-                xmg_pause
-                ;;
-            6)
-                clear
-                xmg_warp_optimize_endpoint || true
-                xmg_pause
-                ;;
-            7)
-                clear
-                xmg_warp_test_unlock
-                xmg_pause
-                ;;
-            8)
-                clear
                 xmg_warp_export_xray_outbound || true
                 xmg_pause
                 ;;
-            9)
-                clear
+            4)
                 _xmg_warp_register 1 || true
                 xmg_pause
                 ;;
-            10)
-                clear
+            5)
                 xmg_warp_import || true
                 xmg_pause
                 ;;
-            11)
-                clear
+            6)
                 xmg_warp_uninstall || true
                 xmg_pause
                 ;;
-            0)
+            0|q|Q)
                 return 0
                 ;;
             *)

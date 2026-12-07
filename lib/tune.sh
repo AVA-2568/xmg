@@ -1961,7 +1961,7 @@ xmg_tune_swap_calc_size() {
 xmg_tune_swap_create() {
     xmg_require_root
 
-    local size=""
+    local size="${1:-}"
     local mb=0
     local mem_mb=""
 
@@ -1971,12 +1971,14 @@ xmg_tune_swap_create() {
     fi
 
     mem_mb="$(xmg_tune_mem_total_mb)"
-    if [ "$mem_mb" -le 512 ]; then
-        xmg_info "当前内存 ${mem_mb}MB，建议 Swap 1G 左右"
-    fi
+    if [ -z "$size" ]; then
+        if [ "$mem_mb" -le 512 ]; then
+            xmg_info "当前内存 ${mem_mb}MB，建议 Swap 1G 左右"
+        fi
 
-    printf "请输入 Swap 大小，例如 1G / 2G / 512M: "
-    read -r size || return 1
+        printf "请输入 Swap 大小，例如 1G / 2G / 512M: "
+        read -r size || return 1
+    fi
 
     mb="$(xmg_tune_swap_to_mb "$size")" || {
         xmg_warn "大小格式无效，示例: 1G、2G、512M"
@@ -2194,21 +2196,97 @@ xmg_tune_status() {
     _xmg_tune_swap_devices
 }
 
-# ===== 菜单 =====
+# ===== 一键推荐调优与菜单 =====
+
+_xmg_tune_load_common_lib() {
+    declare -F xmg_ui_banner >/dev/null 2>&1 && return 0
+    local _self_dir="${BASH_SOURCE[0]%/*}"
+    [ "$_self_dir" != "${BASH_SOURCE[0]}" ] || _self_dir="."
+    local _f=""
+    for _f in "$_self_dir/common.sh" "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/common.sh"; do
+        if [ -r "$_f" ]; then
+            # shellcheck source=/dev/null
+            source "$_f" >/dev/null 2>&1 || true
+            declare -F xmg_ui_banner >/dev/null 2>&1 && return 0
+        fi
+    done
+    return 1
+}
+
+xmg_tune_auto() {
+    xmg_require_root
+    _xmg_tune_load_common_lib || true
+
+    local mem_mb="" profile="" os_str=""
+    mem_mb="$(xmg_tune_mem_total_mb)"
+    profile="$(xmg_tune_mem_profile "$mem_mb")"
+    os_str="$(xmg_os_summary 2>/dev/null || echo unknown)"
+
+    if declare -F xmg_ui_banner >/dev/null 2>&1; then
+        xmg_ui_banner "VPS 一键推荐调优" "系统: $os_str | 内存: ${mem_mb}MB (档位: $profile)"
+    else
+        echo "========== VPS 一键推荐调优 =========="
+        echo "系统: $os_str | 内存: ${mem_mb}MB (档位: $profile)"
+        echo
+    fi
+
+    xmg_info "[1/3] 启用 BBR + FQ..."
+    xmg_tune_bbr_enable || xmg_warn "BBR + FQ 未完全生效（受限容器或内核不支持时可忽略），继续后续优化"
+
+    xmg_info "[2/3] 应用内核网络参数优化 (档位: $profile)..."
+    xmg_tune_net_optimize || xmg_warn "部分内核网络参数未能生效，已继续后续优化"
+
+    xmg_info "[3/3] 配置系统时区与时间同步..."
+    xmg_tune_time_sync || xmg_warn "时间同步配置未完全成功（容器时钟通常由宿主机同步），已跳过"
+
+    local swap_mb=0 swap_allowed=1
+    swap_mb="$(xmg_tune_swap_total_mb 2>/dev/null || printf 0)"
+    case "$swap_mb" in ''|*[!0-9]*) swap_mb=0 ;; esac
+    if declare -F xmg_detect_container_restricted >/dev/null 2>&1; then
+        if ! xmg_detect_container_restricted; then
+            swap_allowed=0
+        fi
+    fi
+
+    if [ "$profile" = "extreme_low" ] && [ "$swap_mb" -eq 0 ] && [ "$swap_allowed" -eq 1 ]; then
+        local _want_swap=1
+        if declare -F xmg_ui_confirm >/dev/null 2>&1; then
+            xmg_ui_confirm "检测到极低内存(<=256MB)且无 Swap，是否创建轻量 Swap 防 OOM?" Y || _want_swap=0
+        else
+            xmg_confirm "检测到极低内存(<=256MB)且无 Swap，是否创建轻量 Swap 防 OOM?" || _want_swap=0
+        fi
+        if [ "$_want_swap" -eq 1 ]; then
+            xmg_tune_swap_create "512M" || true
+        else
+            xmg_info "已跳过创建轻量 Swap"
+        fi
+    fi
+
+    xmg_info "一键推荐调优流程执行完毕"
+    return 0
+}
 
 xmg_tune_menu() {
+    _xmg_tune_load_common_lib || true
     local choice=""
 
     while true; do
-        clear
-        echo "========== 系统调优 =========="
-        echo "1. 一键开启 BBR + FQ"
-        echo "2. 一键内核网络参数优化"
-        echo "3. 一键 DNS 优化 (UDP)"
-        echo "4. 一键加密 DNS (DoT, 带回退)"
-        echo "5. 时间同步配置"
-        echo "6. Swap 管理"
-        echo "7. 查看当前调优状态"
+        if declare -F xmg_ui_banner >/dev/null 2>&1; then
+            xmg_ui_banner "系统调优" "按机型内存自适应 | 备份目录: $XMG_BACKUP_DIR/tune/"
+        else
+            [ "${XMG_NO_CLEAR:-0}" = "1" ] || clear 2>/dev/null || true
+            echo "========== 系统调优 =========="
+            echo
+        fi
+
+        echo "1. 一键应用本机推荐优化 (BBR + 网络分档 + 时间同步)"
+        echo "2. 一键开启 BBR + FQ"
+        echo "3. 一键内核网络参数优化"
+        echo "4. 一键 DNS 优化 (UDP)"
+        echo "5. 一键加密 DNS (DoT, 带回退)"
+        echo "6. 时间同步配置"
+        echo "7. Swap 管理"
+        echo "8. 查看当前调优状态"
         echo "0. 返回"
         echo
         echo "说明:"
@@ -2223,40 +2301,38 @@ xmg_tune_menu() {
 
         case "$choice" in
             1)
-                clear
+                xmg_tune_auto || true
+                xmg_pause
+                ;;
+            2)
                 # 动作失败不退出菜单：set -e 下裸调用非零返回会终止整个 xmg
                 xmg_tune_bbr_enable || true
                 xmg_pause
                 ;;
-            2)
-                clear
+            3)
                 xmg_tune_net_optimize || true
                 xmg_pause
                 ;;
-            3)
-                clear
+            4)
                 xmg_tune_dns_optimize || true
                 xmg_pause
                 ;;
-            4)
-                clear
+            5)
                 xmg_tune_dns_dot || true
                 xmg_pause
                 ;;
-            5)
-                clear
+            6)
                 xmg_tune_time_sync || true
                 xmg_pause
                 ;;
-            6)
+            7)
                 xmg_tune_swap_panel
                 ;;
-            7)
-                clear
+            8)
                 xmg_tune_status
                 xmg_pause
                 ;;
-            0)
+            0|q|Q)
                 return 0
                 ;;
             *)
