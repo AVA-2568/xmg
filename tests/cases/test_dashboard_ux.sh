@@ -464,6 +464,149 @@ bash -c '
 t_equals "menu.sh 独立加载并在 strict pipefail 下运行退出 0" "$_du_std_menu_rc" "0"
 
 # ==================================================================
+# 9. Review Round 1 回归：通道状态载入 / SIGPIPE / 高级更新直达
+# ==================================================================
+_du_stable_state="$_DU_TMP/stable_state.env"
+printf 'XRAY_CHANNEL=stable\n' > "$_du_stable_state"
+
+_du_core_load_rc=0
+_du_core_load_out="$(
+    bash -c '
+        set -Eeuo pipefail
+        export XMG_HOME="'"$_DU_SRC"'"
+        export XMG_LIB_DIR="'"$_DU_SRC/lib"'"
+        export XMG_STATE_FILE="'"$_du_stable_state"'"
+        export XMG_NO_CLEAR=1
+        source "$XMG_LIB_DIR/menu.sh"
+        xmg_xray_install_update() {
+            source "$XMG_LIB_DIR/core.sh"
+            printf "CORE_ARGS=[%s]\n" "$(xmg_core_install_args)"
+            return 0
+        }
+        xmg_menu_core_xray
+    ' <<< $'1\n0\n' 2>&1
+)" || _du_core_load_rc=$?
+t_equals "xmg_menu_core_xray 选项 1 独立加载载入 state.env 返回 0" "$_du_core_load_rc" "0"
+t_contains "xmg_menu_core_xray 选项 1 遵循 XRAY_CHANNEL=stable" "$_du_core_load_out" "CORE_ARGS=[]"
+t_not_contains "xmg_menu_core_xray 选项 1 不得回退为 --beta" "$_du_core_load_out" "CORE_ARGS=[--beta]"
+
+_du_core_real_rc=0
+_du_core_real_out="$(
+    bash -c '
+        set -Eeuo pipefail
+        export XMG_HOME="'"$_DU_SRC"'"
+        export XMG_LIB_DIR="'"$_DU_SRC/lib"'"
+        export XMG_STATE_FILE="'"$_du_stable_state"'"
+        export XMG_XRAY_LOG_DIR="'"$_DU_TMP/xray_log"'"
+        export XMG_XRAY_CONFIG="'"$_DU_TMP/nonexistent_cfg.json"'"
+        export XMG_NO_CLEAR=1
+        source "$XMG_LIB_DIR/common.sh"
+        source "$XMG_LIB_DIR/menu.sh"
+        source "$XMG_LIB_DIR/xray.sh"
+        xmg_require_root() { return 0; }
+        xmg_mkdirs() { return 0; }
+        xmg_core_memcheck() { return 0; }
+        xmg_init_is_systemd() { return 0; }
+        xmg_core_install_official() { printf "OFFICIAL_ARGS=[%s]\n" "$1"; return 0; }
+        xmg_core_patch_systemd_unit() { return 0; }
+        xmg_xray_patch_systemd_unit() { return 0; }
+        xmg_svc_supported() { return 1; }
+        xmg_svc_reload_manager() { return 0; }
+        xmg_core_version() { return 0; }
+        xmg_menu_core_xray
+    ' <<< $'1\n0\n' 2>&1
+)" || _du_core_real_rc=$?
+t_equals "xmg_menu_core_xray 选项 1 真实安装链路返回 0" "$_du_core_real_rc" "0"
+t_contains "xmg_menu_core_xray 选项 1 真实调用 xmg_core_install_official 参数为空" "$_du_core_real_out" "OFFICIAL_ARGS=[]"
+
+_du_wiz_stable_rc=0
+_du_wiz_stable_out="$(
+    bash -c '
+        set -Eeuo pipefail
+        export XMG_HOME="'"$_DU_SRC"'"
+        export XMG_LIB_DIR="'"$_DU_SRC/lib"'"
+        export XMG_STATE_FILE="'"$_du_stable_state"'"
+        export XMG_NO_CLEAR=1
+        source "$XMG_LIB_DIR/menu.sh"
+        _xmg_menu_find_xray_bin() { return 1; }
+        xmg_core_install() {
+            source "$XMG_LIB_DIR/core.sh"
+            printf "WIZ_ARGS=[%s]\n" "$(xmg_core_install_args)"
+            return 0
+        }
+        xmg_onboarding_wizard
+    ' <<< $'y\nn\nq\n' 2>&1
+)" || _du_wiz_stable_rc=$?
+t_equals "xmg_onboarding_wizard 步骤 1 遵循 stable 通道返回 0" "$_du_wiz_stable_rc" "0"
+t_contains "xmg_onboarding_wizard 步骤 1 解析 XRAY_CHANNEL=stable" "$_du_wiz_stable_out" "WIZ_ARGS=[]"
+t_not_contains "xmg_onboarding_wizard 步骤 1 不得回退为 --beta" "$_du_wiz_stable_out" "WIZ_ARGS=[--beta]"
+
+_du_missing_xray_state="$_DU_TMP/never_created_xray/state.env"
+_du_missing_xray_rc=0
+_du_missing_xray_out="$(
+    bash -c '
+        set -Eeuo pipefail
+        export XMG_HOME="'"$_DU_SRC"'"
+        export XMG_LIB_DIR="'"$_DU_SRC/lib"'"
+        export XMG_STATE_FILE="'"$_du_missing_xray_state"'"
+        export XMG_NO_CLEAR=1
+        source "$XMG_LIB_DIR/menu.sh"
+        xmg_xray_install_update() {
+            source "$XMG_LIB_DIR/core.sh"
+            printf "MISSING_ARGS=[%s]\n" "$(xmg_core_install_args)"
+            return 0
+        }
+        xmg_menu_core_xray
+    ' <<< $'1\n0\n' 2>&1
+)" || _du_missing_xray_rc=$?
+t_equals "xmg_menu_core_xray 在 state.env 缺失时运行返回 0" "$_du_missing_xray_rc" "0"
+t_contains "xmg_menu_core_xray 在 state.env 缺失时默认 preview 参数" "$_du_missing_xray_out" "MISSING_ARGS=[--beta]"
+t_assert "_xmg_menu_load_xray_state 不得在 state.env 缺失时创建文件" test ! -e "$_du_missing_xray_state"
+
+_du_sigpipe_dir="$_DU_TMP/sigpipe_bin"
+mkdir -p "$_du_sigpipe_dir"
+cat > "$_du_sigpipe_dir/xray" <<'EOF'
+#!/usr/bin/env bash
+printf 'Xray 25.1.1 (sigpipe-ok)\n'
+for _n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    printf '%08192d\n' 0 2>/dev/null || exit 0
+done
+EOF
+chmod +x "$_du_sigpipe_dir/xray"
+_du_sigpipe_rc=0
+_du_sigpipe_out="$(
+    bash -c '
+        set -Eeuo pipefail
+        export XMG_HOME="'"$_DU_SRC"'"
+        export XMG_LIB_DIR="'"$_DU_SRC/lib"'"
+        export XMG_STATE_FILE="'"$_du_missing_xray_state"'"
+        export XMG_NO_CLEAR=1
+        source "$XMG_LIB_DIR/menu.sh"
+        _xmg_menu_find_xray_bin() { printf "%s\n" "'"$_du_sigpipe_dir/xray"'"; }
+        xmg_menu_core_xray
+    ' <<< $'0\n' 2>&1
+)" || _du_sigpipe_rc=$?
+t_equals "xmg_menu_core_xray 版本读取在 pipefail 下免疫 SIGPIPE" "$_du_sigpipe_rc" "0"
+t_contains "xmg_menu_core_xray 正确显示首行版本" "$_du_sigpipe_out" "Xray 25.1.1 (sigpipe-ok)"
+
+_du_self_adv_rc=0
+_du_self_adv_out="$(
+    bash -c '
+        set -Eeuo pipefail
+        export XMG_HOME="'"$_DU_SRC"'"
+        export XMG_LIB_DIR="'"$_DU_SRC/lib"'"
+        export XMG_STATE_FILE="'"$_du_missing_xray_state"'"
+        export XMG_NO_CLEAR=1
+        source "$XMG_LIB_DIR/menu.sh"
+        xmg_menu_self_mgmt
+    ' <<< $'5\n0\n0\n' 2>&1
+)" || _du_self_adv_rc=$?
+t_equals "xmg_menu_self_mgmt 选项 5 直达高级更新并退出 0" "$_du_self_adv_rc" "0"
+t_contains "xmg_menu_self_mgmt 选项 5 显示高级更新子菜单" "$_du_self_adv_out" "XMG 高级更新与安装验证"
+t_contains "xmg_menu_self_mgmt 选项 5 包含强制更新项" "$_du_self_adv_out" "强制更新"
+t_not_contains "xmg_menu_self_mgmt 选项 5 跳过冗余顶层 xmg_update_menu" "$_du_self_adv_out" "XMG 自身更新与管理"
+
+# ==================================================================
 # 清理恢复环境
 # ==================================================================
 unset -f curl xmg_monitor_loop xmg_port_status xmg_system_refresh_all xmg_system_refresh_basic \
@@ -492,3 +635,6 @@ unset _du_mon_calls _du_anti_rec_rc _du_anti_rec_out _du_mon_switch_rc
 unset _du_cx_rc _du_cx_out _du_sec_rc _du_sec_out _du_vps_rc _du_vps_out _du_self_rc _du_self_out
 unset _du_wiz_log _du_wiz_rc _du_wiz_cancel_rc _du_mon_nofile_state _du_mon_empty
 unset _du_mon_state _du_mon_warp _du_mon_multi _du_mon_flag_file _du_upd_out _du_mnt_out _du_std_menu_rc
+unset _du_stable_state _du_core_load_rc _du_core_load_out _du_core_real_rc _du_core_real_out
+unset _du_wiz_stable_rc _du_wiz_stable_out _du_missing_xray_state _du_missing_xray_rc _du_missing_xray_out
+unset _du_sigpipe_dir _du_sigpipe_rc _du_sigpipe_out _du_self_adv_rc _du_self_adv_out

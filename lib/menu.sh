@@ -672,15 +672,23 @@ xmg_menu_draw_dashboard() {
 
 # ===== 聚合二级子菜单 =====
 
+_xmg_menu_load_xray_state() {
+    _xmg_menu_ensure_func state.sh xmg_state_load >/dev/null 2>&1 || return 0
+    xmg_state_load >/dev/null 2>&1 || true
+    return 0
+}
+
 xmg_menu_core_xray() {
     _xmg_menu_load_common_lib >/dev/null 2>&1 || true
+    _xmg_menu_load_system_lib >/dev/null 2>&1 || true
     local state_file="${XMG_STATE_FILE:-${XMG_ETC_DIR:-${XMG_HOME:-/opt/xmg}/etc}/xray/state.env}"
     local choice=""
 
     while true; do
         local xbin="" xver="未安装" chan="preview" xst="unknown"
         if xbin="$(_xmg_menu_find_xray_bin 2>/dev/null)"; then
-            xver="$("$xbin" version 2>/dev/null | head -n 1 || printf '已安装')"
+            xver="$("$xbin" version 2>/dev/null | head -n 1 || true)"
+            [ -n "$xver" ] || xver="已安装"
         fi
         chan="$(_xmg_menu_read_kv "$state_file" XRAY_CHANNEL 2>/dev/null || printf 'preview')"
         [ -n "$chan" ] || chan="preview"
@@ -707,8 +715,10 @@ xmg_menu_core_xray() {
         case "$choice" in
             1)
                 if _xmg_menu_ensure_func xray.sh xmg_xray_install_update; then
+                    _xmg_menu_load_xray_state
                     xmg_xray_install_update || true
                 elif _xmg_menu_ensure_func core.sh xmg_core_install; then
+                    _xmg_menu_load_xray_state
                     xmg_core_install || true
                 else
                     xmg_warn "内核安装模块不可用"
@@ -717,18 +727,21 @@ xmg_menu_core_xray() {
                 ;;
             2)
                 if _xmg_menu_ensure_func core.sh xmg_core_channel_set; then
+                    _xmg_menu_load_xray_state
                     local ch_sel="" ver_tag=""
                     if _xmg_menu_prompt ch_sel "选择通道 [1=preview, 2=stable, 3=pinned 指定版本]" "1" 0; then
                         case "$ch_sel" in
                             1|preview)
                                 xmg_core_channel_set preview || true
                                 if _xmg_menu_confirm "是否立即按 preview 通道安装/更新内核?" Y; then
+                                    _xmg_menu_load_xray_state
                                     xmg_core_install || true
                                 fi
                                 ;;
                             2|stable)
                                 xmg_core_channel_set stable || true
                                 if _xmg_menu_confirm "是否立即按 stable 通道安装/更新内核?" Y; then
+                                    _xmg_menu_load_xray_state
                                     xmg_core_install || true
                                 fi
                                 ;;
@@ -736,6 +749,7 @@ xmg_menu_core_xray() {
                                 if _xmg_menu_prompt ver_tag "请输入要锁定的 Xray 版本标签 (如 v25.8.3)" "" 0 && [ -n "$ver_tag" ]; then
                                     if xmg_core_channel_set pinned "$ver_tag"; then
                                         if _xmg_menu_confirm "是否立即安装 $ver_tag?" Y; then
+                                            _xmg_menu_load_xray_state
                                             xmg_core_install || true
                                         fi
                                     fi
@@ -789,6 +803,7 @@ xmg_menu_core_xray() {
                 ;;
             6)
                 if _xmg_menu_ensure_func xray.sh xmg_xray_sync_runtime; then
+                    _xmg_menu_load_xray_state
                     xmg_xray_sync_runtime || true
                 else
                     xmg_warn "xray.sh 不可用"
@@ -797,6 +812,7 @@ xmg_menu_core_xray() {
                 ;;
             7)
                 if _xmg_menu_ensure_func xray.sh xmg_xray_diag; then
+                    _xmg_menu_load_xray_state
                     local adv_c=""
                     while true; do
                         _xmg_menu_banner "内核与服务高级维护" "安装诊断 / 恢复官方 unit / 卸载 Xray"
@@ -1074,7 +1090,11 @@ xmg_menu_self_mgmt() {
                 _xmg_menu_pause
                 ;;
             5)
-                _xmg_menu_ensure_func update.sh xmg_update_menu && { xmg_update_menu || true; }
+                if _xmg_menu_ensure_func update.sh _xmg_update_advanced_menu; then
+                    _xmg_update_advanced_menu || true
+                elif _xmg_menu_ensure_func update.sh xmg_update_menu; then
+                    xmg_update_menu || true
+                fi
                 ;;
             6)
                 _xmg_menu_ensure_func uninstall.sh xmg_uninstall_menu && { xmg_uninstall_menu || true; }
@@ -1104,6 +1124,7 @@ xmg_onboarding_wizard() {
         xmg_info "步骤 1/4 [内核检查]: 已检测到 Xray 内核 ($xbin)"
         if ! _xmg_menu_confirm "是否保留现有 Xray 内核直接继续?" Y; then
             if _xmg_menu_ensure_func core.sh xmg_core_install; then
+                _xmg_menu_load_xray_state
                 xmg_core_install || { xmg_error "Xray 内核更新失败，开局向导已中止"; return 1; }
             fi
         fi
@@ -1111,6 +1132,7 @@ xmg_onboarding_wizard() {
         xmg_warn "步骤 1/4 [内核检查]: 未检测到 Xray 内核"
         if _xmg_menu_confirm "是否立即安装 Xray 内核?" Y; then
             if _xmg_menu_ensure_func core.sh xmg_core_install; then
+                _xmg_menu_load_xray_state
                 xmg_core_install || { xmg_error "Xray 内核安装失败，开局向导已中止"; return 1; }
             else
                 xmg_error "缺少 core.sh 模块，无法安装内核"
