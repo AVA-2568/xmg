@@ -53,6 +53,55 @@ xmg_monitor_print_status_line() {
 }
 
 xmg_monitor_draw() {
+    local state_file="${XMG_STATE_FILE:-${XMG_ETC_DIR:-${XMG_HOME:-/opt/xmg}/etc}/xray/state.env}"
+    local warp_env="${XMG_WARP_ENV_FILE:-${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}/warp.env}"
+    local r_on="0" r_port="" v_on="0" v_port="" s_on="0" s_port=""
+    local w_on="0" w_mode="global" w_geo="auto"
+
+    if [ -r "$state_file" ]; then
+        local _sk="" _sv=""
+        while IFS='=' read -r _sk _sv || [ -n "$_sk" ]; do
+            case "$_sk" in
+                ''|'#'*) continue ;;
+            esac
+            _sv="${_sv%$'\r'}"
+            _sv="${_sv#\"}"
+            _sv="${_sv%\"}"
+            _sv="${_sv//[[:space:]]/}"
+            case "$_sk" in
+                PROXY_REALITY_ENABLED) r_on="$_sv" ;;
+                PROXY_REALITY_PORT)    r_port="$_sv" ;;
+                PROXY_VLESS_ENABLED)   v_on="$_sv" ;;
+                PROXY_VLESS_PORT)      v_port="$_sv" ;;
+                PROXY_SOCKS_ENABLED)   s_on="$_sv" ;;
+                PROXY_SOCKS_PORT)      s_port="$_sv" ;;
+                WARP_ENABLED)          [ -n "$_sv" ] && w_on="$_sv" ;;
+                WARP_MODE)             [ -n "$_sv" ] && w_mode="$_sv" ;;
+                WARP_GEO_MODE)         [ -n "$_sv" ] && w_geo="$_sv" ;;
+            esac
+        done < "$state_file"
+    fi
+
+    if [ -r "$warp_env" ]; then
+        local _wk="" _wv=""
+        while IFS='=' read -r _wk _wv || [ -n "$_wk" ]; do
+            case "$_wk" in
+                ''|'#'*) continue ;;
+            esac
+            _wv="${_wv%$'\r'}"
+            _wv="${_wv#\"}"
+            _wv="${_wv%\"}"
+            _wv="${_wv//[[:space:]]/}"
+            case "$_wk" in
+                WARP_ENABLED)  [ -n "$_wv" ] && w_on="$_wv" ;;
+                WARP_MODE)     [ -n "$_wv" ] && w_mode="$_wv" ;;
+                WARP_GEO_MODE) [ -n "$_wv" ] && w_geo="$_wv" ;;
+            esac
+        done < "$warp_env"
+    elif [ -f "${XMG_WARP_XRAY_OUTBOUND:-${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}/xray_warp.json}" ]; then
+        w_on="1"
+    fi
+
     xmg_monitor_clear
 
     printf '%sXMG Monitor (Real-Time)%s\n' "$XMG_C_CYAN" "$XMG_C_RESET"
@@ -70,12 +119,46 @@ xmg_monitor_draw() {
 
     printf '%s服务%s\n' "$XMG_C_BOLD" "$XMG_C_RESET"
     xmg_monitor_print_status_line "Xray" "$XMG_STATUS_XRAY"
+    if [ "$w_on" = "1" ]; then
+        printf '  %-11s : ' "WARP"
+        xmg_status_color "running"
+        if [ "$w_mode" = "routing" ]; then
+            printf ' (分流/%s)\n' "${w_geo:-auto}"
+        else
+            printf ' (全局)\n'
+        fi
+    else
+        xmg_monitor_print_status_line "WARP" "未启用"
+    fi
     printf '\n'
 
     printf '%s监听端口%s\n' "$XMG_C_BOLD" "$XMG_C_RESET"
     xmg_monitor_print_status_line "${XMG_STATUS_SSH_PORT:-22}/SSH" "$XMG_STATUS_PORT_22"
     xmg_monitor_print_status_line "80/HTTP" "$XMG_STATUS_PORT_80"
     xmg_monitor_print_status_line "443/HTTPS" "$XMG_STATUS_PORT_443"
+
+    local seen_ports=" 80 443 " pair="" p_on="" p_val="" p_lbl="" p_st=""
+    for pair in "REALITY:$r_on:$r_port" "VLESS:$v_on:$v_port" "SOCKS5:$s_on:$s_port"; do
+        p_lbl="${pair%%:*}"
+        p_on="${pair#*:}"
+        p_val="${p_on#*:}"
+        p_on="${p_on%%:*}"
+        [ "$p_on" = "1" ] || continue
+        case "$p_val" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        [ "$p_val" -ge 1 ] && [ "$p_val" -le 65535 ] || continue
+        case "$seen_ports" in
+            *" $p_val "*) continue ;;
+        esac
+        seen_ports="${seen_ports}${p_val} "
+        if declare -F xmg_port_status >/dev/null 2>&1; then
+            p_st="$(xmg_port_status "$p_val" 2>/dev/null || printf 'unknown')"
+        else
+            p_st="unknown"
+        fi
+        xmg_monitor_print_status_line "${p_val}/${p_lbl}" "$p_st"
+    done
     printf '\n'
 
     printf '操作: '
@@ -105,7 +188,22 @@ xmg_monitor_loop() {
             case "$key" in
                 m|M)
                     xmg_monitor_show_cursor
-                    xmg_menu_loop
+                    if ! declare -F xmg_menu_loop >/dev/null 2>&1; then
+                        local _self_dir="${BASH_SOURCE[0]%/*}"
+                        [ "$_self_dir" != "${BASH_SOURCE[0]}" ] || _self_dir="."
+                        local _mf=""
+                        for _mf in "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/menu.sh" "$_self_dir/menu.sh"; do
+                            if [ -r "$_mf" ]; then
+                                # shellcheck source=/dev/null
+                                source "$_mf" >/dev/null 2>&1 || true
+                                break
+                            fi
+                        done
+                    fi
+                    local _prev_in_mon="${_XMG_IN_MONITOR:-0}"
+                    _XMG_IN_MONITOR=1
+                    xmg_menu_loop || true
+                    _XMG_IN_MONITOR="$_prev_in_mon"
                     xmg_monitor_hide_cursor
                     xmg_system_refresh_all force
                     ;;

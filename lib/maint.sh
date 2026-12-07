@@ -564,24 +564,40 @@ xmg_maint_disk_overview() {
 
 # ===== 菜单 =====
 
-xmg_maint_menu() {
+_xmg_maint_banner() {
+    local title="${1:-系统维护}"
+    local sub="${2:-}"
+    if declare -F xmg_ui_banner >/dev/null 2>&1; then
+        xmg_ui_banner "$title" "$sub"
+        return 0
+    fi
+    if [ "${XMG_NO_CLEAR:-0}" != "1" ] && [ -t 1 ]; then
+        clear 2>/dev/null || true
+    fi
+    echo "========== $title =========="
+    [ -n "$sub" ] && echo "$sub"
+    echo
+}
+
+_xmg_maint_pause() {
+    if declare -F xmg_ui_has_interactive_tty >/dev/null 2>&1; then
+        xmg_ui_has_interactive_tty || return 0
+    elif [ ! -t 0 ] || [ ! -t 1 ]; then
+        return 0
+    fi
+    if declare -F xmg_pause >/dev/null 2>&1; then
+        xmg_pause
+    fi
+}
+
+_xmg_maint_emergency_menu() {
     local choice=""
 
     while true; do
-        clear
-        echo "========== 系统维护 =========="
-        echo "1. 一键系统更新"
-        echo "2. 一键深度磁盘清理 (journal 限容 + 包缓存 + 残留配置 + 旧日志)"
-        echo "3. 流量统计 (vnstat)"
-        echo "4. 磁盘占用概览"
-        echo "5. 进程与资源异常排查 (TOP 5 负载 / 僵尸进程)"
-        echo "6. 一键释放内存缓存 (drop_caches)"
-        echo "7. 一键解除 apt/dpkg 锁并修复状态 (Debian 系；Alpine 自动跳过)"
+        _xmg_maint_banner "系统急救与低频工具" "释放内存缓存 / 强解 apt/dpkg 死锁"
+        echo "1. 一键释放内存缓存 (drop_caches)"
+        echo "2. 强解 apt/dpkg 锁并修复状态 (Debian 系；Alpine 自动跳过)"
         echo "0. 返回"
-        echo
-        echo "说明:"
-        echo "  - 深度磁盘清理会同时把 journal 持久化限容到 $XMG_MAINT_JOURNAL_MAX 并彻底清理包残留"
-        echo "  - 系统更新后如提示 reboot-required 建议尽快重启"
         echo
         printf "请选择: "
 
@@ -589,55 +605,82 @@ xmg_maint_menu() {
 
         case "$choice" in
             1)
-                clear
-                xmg_maint_update
-                xmg_pause
+                xmg_maint_drop_caches || true
+                _xmg_maint_pause
                 ;;
             2)
-                clear
-                xmg_maint_clean
-                xmg_pause
-                ;;
-            3)
-                clear
-                xmg_maint_vnstat
-                xmg_pause
-                ;;
-            4)
-                clear
-                xmg_maint_disk_overview
-                xmg_pause
-                ;;
-            5)
-                clear
-                xmg_maint_process_inspect
-                xmg_pause
-                ;;
-            6)
-                clear
-                xmg_maint_drop_caches
-                xmg_pause
-                ;;
-            7)
-                clear
                 if declare -F xmg_apt_unlock_and_repair >/dev/null 2>&1; then
                     xmg_warn "此操作会终止当前持有 apt/dpkg 锁的进程并修复包数据库（仅在确认后台更新已僵死时使用）"
                     if xmg_confirm "确认强制解除 apt/dpkg 锁并修复状态?"; then
-                        xmg_apt_unlock_and_repair
+                        xmg_apt_unlock_and_repair || true
                     else
                         xmg_info "已取消"
                     fi
                 else
                     xmg_warn "当前函数不可用"
                 fi
-                xmg_pause
+                _xmg_maint_pause
                 ;;
-            0)
+            0|q|Q)
                 return 0
                 ;;
             *)
                 xmg_warn "无效选择"
-                xmg_pause
+                _xmg_maint_pause
+                ;;
+        esac
+    done
+}
+
+xmg_maint_menu() {
+    local choice=""
+
+    while true; do
+        _xmg_maint_banner "系统维护" "日常更新 / 深度清理(journal限容:$XMG_MAINT_JOURNAL_MAX) / 流量与进程排查"
+        echo "1. 一键系统更新"
+        echo "2. 深度磁盘清理 (journal 限容 + 包缓存 + 残留配置 + 旧日志)"
+        echo "3. 流量统计 (vnstat)"
+        echo "4. 磁盘占用概览"
+        echo "5. 进程与资源排查 (TOP 5 负载 / 僵尸进程)"
+        echo "6. 急救与低频工具 (释放内存缓存 drop_caches / 强解 apt 锁)"
+        echo "0. 返回"
+        echo
+        echo "说明: 系统更新后如提示 reboot-required 建议尽快重启"
+        echo
+        printf "请选择: "
+
+        read -r choice || return 0
+
+        case "$choice" in
+            1)
+                xmg_maint_update || true
+                _xmg_maint_pause
+                ;;
+            2)
+                xmg_maint_clean || true
+                _xmg_maint_pause
+                ;;
+            3)
+                xmg_maint_vnstat || true
+                _xmg_maint_pause
+                ;;
+            4)
+                xmg_maint_disk_overview || true
+                _xmg_maint_pause
+                ;;
+            5)
+                xmg_maint_process_inspect || true
+                _xmg_maint_pause
+                ;;
+            6)
+                _xmg_maint_emergency_menu
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                xmg_warn "无效选择"
+                _xmg_maint_pause
                 ;;
         esac
     done

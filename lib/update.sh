@@ -729,25 +729,42 @@ xmg_update_rollback() {
 }
 
 # ===== 更新菜单 =====
-xmg_update_menu() {
+_xmg_update_banner() {
+    local title="${1:-XMG 更新管理}"
+    local sub="${2:-}"
+    if declare -F xmg_ui_banner >/dev/null 2>&1; then
+        xmg_ui_banner "$title" "$sub"
+        return 0
+    fi
+    if [ "${XMG_NO_CLEAR:-0}" != "1" ] && [ -t 1 ]; then
+        clear 2>/dev/null || true
+    fi
+    echo "========== $title =========="
+    [ -n "$sub" ] && echo "$sub"
+    echo
+}
+
+_xmg_update_pause() {
+    if declare -F xmg_ui_has_interactive_tty >/dev/null 2>&1; then
+        xmg_ui_has_interactive_tty || return 0
+    elif [ ! -t 0 ] || [ ! -t 1 ]; then
+        return 0
+    fi
+    if declare -F xmg_pause >/dev/null 2>&1; then
+        xmg_pause
+    fi
+}
+
+_xmg_update_advanced_menu() {
     local choice=""
     local branch=""
 
     while true; do
-        clear
-        echo "========== XMG 更新管理 =========="
-        echo "1. 检查更新"
-        echo "2. 执行更新"
-        echo "3. 强制更新 (跳过版本检查)"
-        echo "4. 验证安装"
-        echo "5. 回滚更新"
-        echo "6. 指定分支更新 (当前: $XMG_UPDATE_BRANCH)"
+        _xmg_update_banner "XMG 高级更新与安装验证" "分支: $XMG_UPDATE_BRANCH | 仓库: $XMG_UPDATE_REPO"
+        echo "1. 强制更新 (跳过版本检查)"
+        echo "2. 指定分支更新 (当前: $XMG_UPDATE_BRANCH)"
+        echo "3. 验证当前安装完整性"
         echo "0. 返回"
-        echo
-        echo "当前配置:"
-        echo "  仓库: $XMG_UPDATE_REPO"
-        echo "  分支: $XMG_UPDATE_BRANCH"
-        echo "  安装目录: $XMG_HOME"
         echo
         printf "请选择: "
 
@@ -755,38 +772,72 @@ xmg_update_menu() {
 
         case "$choice" in
             1)
-                xmg_update_check_updates
-                xmg_pause
+                xmg_update_run "$XMG_UPDATE_BRANCH" 1 || true
+                _xmg_update_pause
                 ;;
             2)
-                xmg_update_run
-                xmg_pause
-                ;;
-            3)
-                xmg_update_run "$XMG_UPDATE_BRANCH" 1
-                xmg_pause
-                ;;
-            4)
-                xmg_update_verify
-                xmg_pause
-                ;;
-            5)
-                xmg_update_rollback
-                xmg_pause
-                ;;
-            6)
-                printf "请输入分支名 (当前: $XMG_UPDATE_BRANCH): "
+                printf '请输入分支名 (当前: %s): ' "$XMG_UPDATE_BRANCH"
                 read -r branch || continue
                 [ -z "$branch" ] && continue
-                xmg_update_run "$branch"
-                xmg_pause
+                xmg_update_run "$branch" || true
+                _xmg_update_pause
                 ;;
-            0)
+            3)
+                xmg_update_verify || true
+                _xmg_update_pause
+                ;;
+            0|q|Q)
                 return 0
                 ;;
             *)
                 xmg_warn "无效选择"
-                xmg_pause
+                _xmg_update_pause
+                ;;
+        esac
+    done
+}
+
+xmg_update_menu() {
+    local choice=""
+    local cur_ver=""
+
+    while true; do
+        cur_ver="$(xmg_update_current_version 2>/dev/null || printf 'unknown')"
+        _xmg_update_banner "XMG 更新管理" "当前版本: $cur_ver | 仓库: $XMG_UPDATE_REPO ($XMG_UPDATE_BRANCH)"
+        echo "1. 检查可用更新"
+        echo "2. 执行在线升级"
+        echo "3. 回滚到上一备份版本"
+        echo "4. 高级更新与安装验证 (强制更新 / 指定分支 / 验证安装)"
+        echo "0. 返回"
+        echo
+        echo "安装目录: $XMG_HOME"
+        echo
+        printf "请选择: "
+
+        read -r choice || return 0
+
+        case "$choice" in
+            1)
+                xmg_update_check_updates || true
+                _xmg_update_pause
+                ;;
+            2)
+                xmg_update_run || true
+                _xmg_update_pause
+                ;;
+            3)
+                xmg_update_rollback || true
+                _xmg_update_pause
+                ;;
+            4)
+                _xmg_update_advanced_menu
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                xmg_warn "无效选择"
+                _xmg_update_pause
                 ;;
         esac
     done

@@ -29,6 +29,8 @@ t_contains "xmg --version 输出包含 XMG" "$out_ver2" "XMG"
 out_help="$(XMG_LIB_DIR="/nonexistent" bash "$MAIN" help)"
 rc_help=$?
 t_equals "xmg help 零依赖退出码为 0" "$rc_help" "0"
+t_contains "帮助含 wizard" "$out_help" "wizard"
+t_contains "帮助含 monitor" "$out_help" "monitor"
 t_contains "帮助含 tune" "$out_help" "tune"
 t_contains "帮助含 firewall" "$out_help" "firewall"
 t_contains "帮助含 ssh" "$out_help" "ssh"
@@ -74,13 +76,37 @@ EOF
 
 cat > "$MOCK_LIB/menu.sh" <<'EOF'
 xmg_menu_loop() { echo "MOCK_MENU_LOOP"; }
+xmg_onboarding_wizard() { echo "MOCK_ONBOARDING_WIZARD:$*"; }
 EOF
 
 cat > "$MOCK_LIB/monitor.sh" <<'EOF'
 xmg_monitor_loop() { echo "MOCK_MONITOR_LOOP"; }
 EOF
 
+cat > "$MOCK_LIB/core.sh" <<'EOF'
+xmg_core_install() { echo "MOCK_CORE_INSTALL:$*"; }
+xmg_core_version() { echo "MOCK_CORE_VERSION:$*"; }
+xmg_core_status() { echo "MOCK_CORE_STATUS:$*"; }
+xmg_core_menu() { echo "MOCK_CORE_MENU:$*"; }
+EOF
+
+cat > "$MOCK_LIB/state.sh" <<'EOF'
+xmg_state_init() { :; }
+EOF
+
+cat > "$MOCK_LIB/render.sh" <<'EOF'
+xmg_render_config() { :; }
+EOF
+
+cat > "$MOCK_LIB/proxy.sh" <<'EOF'
+xmg_proxy_apply() { echo "MOCK_PROXY_APPLY:$*"; }
+xmg_proxy_status() { echo "MOCK_PROXY_STATUS:$*"; }
+xmg_proxy_reality_sni_cli() { echo "MOCK_PROXY_REALITY_SNI:$*"; }
+xmg_proxy_menu() { echo "MOCK_PROXY_MENU:$*"; }
+EOF
+
 cat > "$MOCK_LIB/tune.sh" <<'EOF'
+xmg_tune_auto() { echo "MOCK_TUNE_AUTO:$*"; }
 xmg_tune_bbr_enable() { echo "MOCK_TUNE_BBR:$*"; }
 xmg_tune_net_optimize() { echo "MOCK_TUNE_NET:$*"; }
 xmg_tune_dns_optimize() { echo "MOCK_TUNE_DNS:$*"; }
@@ -234,5 +260,21 @@ t_equals "uninstall 非法子命令返回 2" "$rc_un_invalid" "2"
 out_sys="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" system)"
 t_contains "system 刷新状态" "$out_sys" "MOCK_SYS_REFRESH:force"
 t_contains "system 打印摘要" "$out_sys" "MOCK_SYS_SUMMARY"
+
+# 4.9 顶层入口与新增门面 (无参 -> menu, monitor, wizard, tune auto, proxy)
+out_default="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN")"
+t_equals "无参 xmg 默认进 MOCK_MENU_LOOP" "$out_default" "MOCK_MENU_LOOP"
+out_menu="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" menu)"
+t_equals "xmg menu 进 MOCK_MENU_LOOP" "$out_menu" "MOCK_MENU_LOOP"
+out_mon="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" monitor)"
+t_equals "xmg monitor 进 MOCK_MONITOR_LOOP" "$out_mon" "MOCK_MONITOR_LOOP"
+out_wiz="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" wizard)"
+t_equals "xmg wizard 进 MOCK_ONBOARDING_WIZARD" "$out_wiz" "MOCK_ONBOARDING_WIZARD:"
+out_tune_auto="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" tune auto)"
+t_equals "tune auto 路由" "$out_tune_auto" "MOCK_TUNE_AUTO:"
+out_proxy_st="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" proxy status --json)"
+t_equals "proxy status 路由" "$out_proxy_st" "MOCK_PROXY_STATUS:--json"
+out_proxy_sni="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" proxy reality-sni list --region JP)"
+t_equals "proxy reality-sni 路由" "$out_proxy_sni" "MOCK_PROXY_REALITY_SNI:list --region JP"
 
 rm -rf "$MOCK_LIB"

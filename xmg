@@ -5,8 +5,8 @@
 # xmg - XMG 主入口
 #
 # 说明：
-#   - 默认启动实时监控界面
-#   - 可通过子命令进入菜单、查看系统摘要、显示版本或帮助
+#   - 默认进入 XMG 管理控制台首页（支持一键开局向导、多代理并行与实时监控）
+#   - 可通过子命令进入实时监控、一键开局、查看系统摘要、显示版本或帮助
 #   - 所有 XMG 管理的文件默认集中放在 /opt/xmg
 #
 
@@ -26,9 +26,10 @@ xmg_usage() {
 XMG $XMG_VERSION
 
 用法:
-  xmg                 启动 XMG Monitor (Real-Time)
+  xmg                 进入 XMG 管理控制台（默认）
+  xmg menu            进入 XMG 管理控制台
+  xmg wizard          启动新机一键开局向导 (装内核 -> 调优 -> 配代理 -> 防火墙)
   xmg monitor         启动 XMG Monitor (Real-Time)
-  xmg menu            进入管理菜单
   xmg doctor [--dry-run] 运行 VPS 一键健康诊断
   xmg proxy apply [参数]   应用代理方案配置（幂等，NAT 机型支持 --external-port）
   xmg proxy status [--json] 查看代理方案状态
@@ -59,9 +60,12 @@ XMG $XMG_VERSION
   xmg version         显示版本
   xmg help            显示帮助
 
-按键:
-  m                   进入管理菜单
-  q                   退出
+控制台快捷键:
+  w                   一键开局向导
+  m                   进入 / 切换实时监控
+  u                   XMG 自身更新与卸载
+  r                   强制刷新状态摘要
+  0 / q               退出控制台
 
 环境变量:
   XMG_HOME             XMG 统一根目录，默认 /opt/xmg
@@ -187,7 +191,7 @@ source "$XMG_LIB_DIR/menu.sh"
 source "$XMG_LIB_DIR/monitor.sh"
 
 xmg_main() {
-    local sub="${1:-monitor}"
+    local sub="${1:-menu}"
     shift || true
 
     case "$sub" in
@@ -196,6 +200,9 @@ xmg_main() {
             ;;
         menu)
             ( set +e; xmg_menu_loop )
+            ;;
+        wizard)
+            ( set +e; xmg_onboarding_wizard "$@" )
             ;;
         proxy)
             xmg_require_core_file core.sh
