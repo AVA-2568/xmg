@@ -37,6 +37,7 @@ XMG $XMG_VERSION
   xmg proxy acme <域名>    申请并写入证书
   xmg proxy link [vless|reality]  查看客户端节点分享链接
   xmg proxy keygen         生成 REALITY 密钥对（privateKey / pbk）
+  xmg proxy reality-sni <list|next|set|check> [选项]  REALITY 伪装域名测速、验真与切换
   xmg proxy menu           代理方案交互向导
   xmg core install         安装/更新内核（按记录的通道）
   xmg core version         查看内核版本
@@ -209,22 +210,22 @@ xmg_main() {
             source "$XMG_LIB_DIR/render.sh"
             # shellcheck source=/dev/null
             source "$XMG_LIB_DIR/proxy.sh"
-            xmg_state_init
             case "${1:-menu}" in
-                apply)   shift; xmg_proxy_apply "$@" ;;
-                status)  shift; xmg_proxy_status "$@" ;;
-                disable) shift; xmg_proxy_disable "$@" ;;
-                export)  shift; xmg_proxy_export "$@" ;;
-                acme)    shift; xmg_proxy_acme_issue "$@" ;;
-                link)    shift
-                         case "${1:-vless}" in
-                             reality) shift; xmg_proxy_reality_link "$@" ;;
-                             *)       xmg_proxy_vless_link "$@" ;;
-                         esac
-                         ;;
-                keygen)  shift; xmg_proxy_reality_keygen "$@" ;;
-                menu)    shift || true; ( set +e; xmg_proxy_menu "$@" ) ;;
-                *)       xmg_error "未知的 proxy 子命令: $1"; exit 2 ;;
+                apply)       shift; xmg_state_init; xmg_proxy_apply "$@" ;;
+                status)      shift; xmg_state_init; xmg_proxy_status "$@" ;;
+                disable)     shift; xmg_state_init; xmg_proxy_disable "$@" ;;
+                export)      shift; xmg_state_init; xmg_proxy_export "$@" ;;
+                acme)        shift; xmg_state_init; xmg_proxy_acme_issue "$@" ;;
+                link)        shift; xmg_state_init
+                             case "${1:-vless}" in
+                                 reality) shift; xmg_proxy_reality_link "$@" ;;
+                                 *)       xmg_proxy_vless_link "$@" ;;
+                             esac
+                             ;;
+                keygen)      shift; xmg_state_init; xmg_proxy_reality_keygen "$@" ;;
+                reality-sni) shift; xmg_proxy_reality_sni_cli "$@" ;;
+                menu)        shift || true; xmg_state_init; ( set +e; xmg_proxy_menu "$@" ) ;;
+                *)           xmg_error "未知的 proxy 子命令: $1"; exit 2 ;;
             esac
             ;;
         core)

@@ -144,6 +144,7 @@ xmg_proxy_parse_args() {
             --reality-private-key) PARAMS["reality_private_key"]="${2:-}"; shift 2 || return 2 ;;
             --reality-public-key|--reality-pbk) PARAMS["reality_public_key"]="${2:-}"; shift 2 || return 2 ;;
             --reality-sid)       PARAMS["reality_sid"]="${2:-}";       shift 2 || return 2 ;;
+            --exclude)           PARAMS["exclude"]="${2:-}";           shift 2 || return 2 ;;
             --buffer-size)       PARAMS["buffer_size"]="${2:-}";       shift 2 || return 2 ;;
             *)
                 xmg_error "未知参数: $1"
@@ -237,6 +238,13 @@ xmg_proxy_apply() {
     declare -F xmg_state_init >/dev/null 2>&1 && xmg_state_init
     xmg_proxy_parse_args "$@" || return 2
     _xmg_stage_reset
+
+    local _prev_sni="" _prev_dest="" _prev_primary=""
+    _prev_sni="$(xmg_state_get PROXY_REALITY_SNI "")"
+    _prev_dest="$(xmg_state_get PROXY_REALITY_DEST "")"
+    _prev_primary="${_prev_sni%%,*}"
+    _prev_primary="${_prev_primary#"${_prev_primary%%[![:space:]]*}"}"
+    _prev_primary="${_prev_primary%"${_prev_primary##*[![:space:]]}"}"
 
     # --file：覆盖式导入一份 state 文件到草稿（也参与落盘，保证幂等）
     if [ -n "${PARAMS[file]:-}" ]; then
@@ -368,24 +376,26 @@ xmg_proxy_apply() {
             fi
         fi
         if [ "$_need_auto" = "1" ]; then
-            _auto_sni="$(xmg_proxy_reality_auto_target 2>/dev/null || printf 'mirrors.ocf.berkeley.edu\n')"
+            _auto_sni="$(xmg_proxy_reality_auto_target "" "${PARAMS[exclude]:-}" 2>/dev/null || printf 'mirrors.ocf.berkeley.edu\n')"
             _xmg_stage PROXY_REALITY_SNI "$_auto_sni"
             if [ -z "${PARAMS[reality_dest]:-}" ] || [ "${PARAMS[reality_dest]:-}" = "auto" ]; then
-                if [ -z "$_cur_dest" ] || [ "$_cur_dest" = "auto" ] || [ "$_cur_sni" = "auto" ] || [ "${_was_reality_on:-0}" != "1" ]; then
+                if [ "${PARAMS[reality_dest]:-}" = "auto" ] || _xmg_proxy_reality_should_sync_dest "$_prev_dest" "$_prev_primary"; then
                     _xmg_stage PROXY_REALITY_DEST "${_auto_sni}:443"
+                else
+                    xmg_info "检测到自定义 REALITY 回落目标(dest=$_prev_dest)，已予以保留；如需同步为 ${_auto_sni}:443 请显式传 --reality-dest"
                 fi
             fi
-            xmg_info "已按本机地区自动优选 REALITY 伪装目标(无 CDN / 大流量独立源站): $_auto_sni (${_auto_sni}:443)"
+            xmg_info "已按本机地区自动优选 REALITY 伪装目标(无 CDN / 大流量独立源站): $_auto_sni ($(xmg_state_get PROXY_REALITY_DEST ""))"
         elif [ -n "$_cur_sni" ]; then
             if [ -n "${PARAMS[reality_sni]:-}" ] && [ -z "${PARAMS[reality_dest]:-}" ]; then
-                case "$_cur_dest" in
-                    ""|mirrors.ocf.berkeley.edu:443|www.microsoft.com:443)
-                        local _first_sni="${_cur_sni%%,*}"
-                        _first_sni="${_first_sni#"${_first_sni%%[![:space:]]*}"}"
-                        _first_sni="${_first_sni%"${_first_sni##*[![:space:]]}"}"
-                        [ -n "$_first_sni" ] && _xmg_stage PROXY_REALITY_DEST "${_first_sni}:443"
-                        ;;
-                esac
+                local _first_sni="${_cur_sni%%,*}"
+                _first_sni="${_first_sni#"${_first_sni%%[![:space:]]*}"}"
+                _first_sni="${_first_sni%"${_first_sni##*[![:space:]]}"}"
+                if _xmg_proxy_reality_should_sync_dest "$_prev_dest" "$_prev_primary"; then
+                    [ -n "$_first_sni" ] && _xmg_stage PROXY_REALITY_DEST "${_first_sni}:443"
+                elif [ -n "$_first_sni" ] && [ "$_prev_dest" != "${_first_sni}:443" ]; then
+                    xmg_info "检测到自定义 REALITY 回落目标(dest=$_prev_dest)，已予以保留；如需同步为 ${_first_sni}:443 请显式传 --reality-dest"
+                fi
             fi
             _xmg_proxy_reality_warn_if_cdn "$_cur_sni"
         fi
@@ -1578,6 +1588,19 @@ _xmg_proxy_ip_country() {
     return 0
 }
 
+_xmg_proxy_reality_should_sync_dest() {
+    local prev_dest="${1:-}" prev_primary="${2:-}"
+    case "$prev_dest" in
+        ""|auto|mirrors.ocf.berkeley.edu:443|www.microsoft.com:443)
+            return 0
+            ;;
+    esac
+    if [ -n "$prev_primary" ] && [ "$prev_dest" = "${prev_primary}:443" ]; then
+        return 0
+    fi
+    return 1
+}
+
 # 校验单个候选域名是否满足 XTLS/REALITY 官方标准：
 # 1) TLSv1.3 + HTTP/2 (h2)
 # 2) HTTP 2xx 非跳转（拒绝 301/302/307/308 跳转站与 4xx/5xx 异常站）
@@ -1589,6 +1612,10 @@ _xmg_proxy_reality_probe_domain() {
     [ -n "$d" ] || return 1
     if _xmg_proxy_reality_is_gfw_blocked_domain "$d"; then
         return 1
+    fi
+    if [ "${XMG_TEST_MODE:-0}" = "1" ] && [ "${XMG_ALLOW_TEST_PROBE:-0}" != "1" ]; then
+        printf '20|\n'
+        return 0
     fi
     command -v curl >/dev/null 2>&1 || return 1
 
@@ -1733,9 +1760,248 @@ _xmg_proxy_reality_warn_if_cdn() {
     fi
 }
 
+# 细分 REALITY 域名探测失败原因：
+# 输出: gfw_blocked | cdn | redirect_or_http | no_tls13_h2 | timeout
+_xmg_proxy_reality_probe_reason() {
+    local d="${1:-}"
+    d="${d%%,*}"
+    d="${d%%:*}"
+    d="${d//[[:space:]]/}"
+    [ -n "$d" ] || { printf 'timeout\n'; return 0; }
+
+    if _xmg_proxy_reality_is_gfw_blocked_domain "$d"; then
+        printf 'gfw_blocked\n'
+        return 0
+    fi
+
+    if [ "${XMG_TEST_MODE:-0}" = "1" ] && [ "${XMG_ALLOW_TEST_PROBE:-0}" != "1" ]; then
+        printf 'timeout\n'
+        return 0
+    fi
+
+    command -v curl >/dev/null 2>&1 || { printf 'timeout\n'; return 0; }
+
+    local -a fam_args=()
+    if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
+        fam_args=(-6)
+    elif [ "${XMG_NET_IPV4:-}" = "1" ] && [ "${XMG_NET_IPV6:-}" = "0" ]; then
+        fam_args=(-4)
+    fi
+
+    local resp="" meta="" hdrs="" _ml=""
+    resp="$(curl "${fam_args[@]}" --tlsv1.3 --http2 -sI -o /dev/null -D - \
+        -w "\n__XMG_META__:%{http_version}|%{http_code}|%{time_appconnect}|%{remote_ip}" \
+        --connect-timeout 2 --max-time 3 "https://${d}" 2>/dev/null || true)"
+    resp="${resp//$'\r'/}"
+    while IFS= read -r _ml; do
+        if [[ "$_ml" == __XMG_META__:* ]]; then
+            meta="$_ml"
+        else
+            hdrs+="${_ml}"$'\n'
+        fi
+    done <<< "$resp"
+
+    if [ -n "$meta" ]; then
+        meta="${meta#__XMG_META__:}"
+        local ver="" code="" rtt="" rip=""
+        IFS='|' read -r ver code rtt rip <<< "$meta"
+        if _xmg_proxy_reality_is_cdn_headers "$hdrs"; then
+            printf 'cdn\n'
+            return 0
+        fi
+        if [ -n "$code" ] && [ "$code" != "000" ]; then
+            if [ "$ver" != "2" ] && [ "$ver" != "2.0" ]; then
+                printf 'no_tls13_h2\n'
+                return 0
+            fi
+            if [[ ! "$code" =~ ^2[0-9]{2}$ ]]; then
+                printf 'redirect_or_http\n'
+                return 0
+            fi
+            printf 'no_tls13_h2\n'
+            return 0
+        fi
+    fi
+
+    local plain_code=""
+    plain_code="$(curl "${fam_args[@]}" -sI -o /dev/null -w "%{http_code}" \
+        --connect-timeout 2 --max-time 2 "https://${d}" 2>/dev/null || true)"
+    if [ -n "$plain_code" ] && [ "$plain_code" != "000" ]; then
+        printf 'no_tls13_h2\n'
+        return 0
+    fi
+
+    printf 'timeout\n'
+    return 0
+}
+
+_xmg_proxy_reality_probe_one_line() {
+    local d="${1:-}" region_key="${2:-US}"
+    [ -n "$d" ] || return 0
+
+    if [ -n "${XMG_MOCK_REALITY_PROBE_POOL:-}" ]; then
+        case "${XMG_MOCK_REALITY_PROBE_POOL}" in
+            fail|0)
+                printf '%s|0|0|%s|timeout\n' "$d" "$region_key"
+                return 0
+                ;;
+            ok|1)
+                printf '%s|1|20|%s|ok\n' "$d" "$region_key"
+                return 0
+                ;;
+        esac
+        local _ml="" _md="" _mok="" _mms="" _mcc="" _mreason="" _matched=0
+        while IFS= read -r _ml; do
+            _ml="${_ml%$'\r'}"
+            [ -n "$_ml" ] || continue
+            IFS='|' read -r _md _mok _mms _mcc _mreason <<< "$_ml"
+            if [ "${_md,,}" = "${d,,}" ]; then
+                [ -n "$_mok" ] || _mok="0"
+                [ -n "$_mms" ] || _mms="0"
+                [ -n "$_mcc" ] || _mcc="$region_key"
+                if [ -z "$_mreason" ]; then
+                    if [ "$_mok" = "1" ]; then _mreason="ok"; else _mreason="timeout"; fi
+                fi
+                printf '%s|%s|%s|%s|%s\n' "$d" "$_mok" "$_mms" "$_mcc" "$_mreason"
+                _matched=1
+                break
+            fi
+        done <<< "$XMG_MOCK_REALITY_PROBE_POOL"
+        if [ "$_matched" -eq 0 ]; then
+            printf '%s|0|0|%s|timeout\n' "$d" "$region_key"
+        fi
+        return 0
+    fi
+
+    local probe_res="" probe_rc=0
+    if probe_res="$(_xmg_proxy_reality_probe_domain "$d" 2>/dev/null)"; then
+        probe_rc=0
+    else
+        probe_rc=$?
+    fi
+    if [ "$probe_rc" -eq 0 ] && [ -n "$probe_res" ]; then
+        local ms="" rip="" cc=""
+        IFS='|' read -r ms rip <<< "$probe_res"
+        [[ "$ms" =~ ^[0-9]+$ ]] || ms=0
+        if [ -n "$rip" ]; then
+            cc="$(_xmg_proxy_ip_country "$rip" 2>/dev/null || true)"
+        fi
+        [ -n "$cc" ] || cc="$region_key"
+        printf '%s|1|%s|%s|ok\n' "$d" "$ms" "$cc"
+    else
+        local reason=""
+        reason="$(_xmg_proxy_reality_probe_reason "$d" 2>/dev/null || printf 'timeout\n')"
+        [ -n "$reason" ] || reason="timeout"
+        printf '%s|0|0|%s|%s\n' "$d" "$region_key" "$reason"
+    fi
+    return 0
+}
+
+# 探测指定地区（或本机推导地区）的 REALITY 候选池：
+# 每行输出: domain|ok(1/0)|ms|country|reason
+xmg_proxy_reality_probe_pool() {
+    local region_override="${1:-}" region_key="" vps_cc=""
+    if [ -n "$region_override" ]; then
+        region_key="$(_xmg_proxy_reality_region_key "$region_override")"
+    else
+        vps_cc="$(_xmg_proxy_ip_country "")"
+        region_key="$(_xmg_proxy_reality_region_key "$vps_cc")"
+    fi
+
+    local -a pool=()
+    local _p_line=""
+    while IFS= read -r _p_line; do
+        [ -n "$_p_line" ] && pool+=("$_p_line")
+    done < <(_xmg_proxy_reality_pool_for_region "$region_key")
+    [ "${#pool[@]}" -gt 0 ] || return 0
+
+    local d=""
+    # 测试模式或桩环境变量启用时顺序探测，避免子 shell 桩隔离与系统 fork 开销
+    if [ "${XMG_TEST_MODE:-0}" = "1" ] || [ -n "${XMG_MOCK_REALITY_PROBE_POOL:-}" ]; then
+        for d in "${pool[@]}"; do
+            _xmg_proxy_reality_probe_one_line "$d" "$region_key"
+        done
+        return 0
+    fi
+
+    # 生产模式：受控并发（最多 4 个后台探针写入独立临时文件后汇总）
+    local tmp_dir=""
+    tmp_dir="$(mktemp -d 2>/dev/null || true)"
+    if [ -z "$tmp_dir" ] || [ ! -d "$tmp_dir" ]; then
+        for d in "${pool[@]}"; do
+            _xmg_proxy_reality_probe_one_line "$d" "$region_key"
+        done
+        return 0
+    fi
+
+    local -a pids=()
+    local idx=0
+    for d in "${pool[@]}"; do
+        (
+            _xmg_proxy_reality_probe_one_line "$d" "$region_key" > "$tmp_dir/$idx.out" 2>/dev/null || true
+        ) &
+        pids+=("$!")
+        idx=$((idx + 1))
+        if [ "${#pids[@]}" -ge 4 ]; then
+            local _pid=""
+            for _pid in "${pids[@]}"; do
+                wait "$_pid" 2>/dev/null || true
+            done
+            pids=()
+        fi
+    done
+    local _pid=""
+    for _pid in "${pids[@]}"; do
+        wait "$_pid" 2>/dev/null || true
+    done
+
+    local i=0 _out_line=""
+    for ((i = 0; i < idx; i++)); do
+        if [ -r "$tmp_dir/$i.out" ]; then
+            IFS= read -r _out_line < "$tmp_dir/$i.out" || true
+            [ -n "$_out_line" ] && printf '%s\n' "$_out_line"
+        fi
+    done
+    rm -rf "$tmp_dir" 2>/dev/null || true
+    return 0
+}
+
+_xmg_proxy_reality_pick_from_pool_probe() {
+    local rk="$1"
+    local best_exact="" best_exact_ms=999999
+    local best_pool="" best_pool_ms=999999
+    local _line="" d="" ok="" ms="" cc="" reason="" d_low=""
+    while IFS= read -r _line; do
+        [ -n "$_line" ] || continue
+        IFS='|' read -r d ok ms cc reason <<< "$_line"
+        [ -n "$d" ] || continue
+        d_low="${d,,}"
+        d_low="${d_low%.}"
+        [ -z "${_excl_map[$d_low]+set}" ] || continue
+        [ "$ok" = "1" ] || continue
+        [[ "$ms" =~ ^[0-9]+$ ]] || ms=999998
+        if [ "$ms" -lt "$best_pool_ms" ]; then
+            best_pool_ms="$ms"
+            best_pool="$d"
+        fi
+        if [ "$cc" = "$rk" ] && [ "$ms" -lt "$best_exact_ms" ]; then
+            best_exact_ms="$ms"
+            best_exact="$d"
+        fi
+    done < <(xmg_proxy_reality_probe_pool "$rk")
+    if [ -n "$best_exact" ]; then
+        printf '%s\n' "$best_exact"
+        return 0
+    elif [ -n "$best_pool" ]; then
+        printf '%s\n' "$best_pool"
+        return 0
+    fi
+    return 1
+}
+
 # ===== REALITY 伪装目标按地区自动优选（JP/SG/HK 独立池，其他统一 US 通用池；无 CDN / 大流量 / 官方合规） =====
 xmg_proxy_reality_auto_target() {
-    local region_override="${1:-}"
+    local region_override="${1:-}" exclude_csv="${2:-}"
     if [ -n "${XMG_MOCK_REALITY_AUTO_TARGET:-}" ]; then
         printf '%s\n' "$XMG_MOCK_REALITY_AUTO_TARGET"
         return 0
@@ -1754,73 +2020,358 @@ xmg_proxy_reality_auto_target() {
         region_key="$(_xmg_proxy_reality_region_key "$vps_cc")"
     fi
 
-    # 读取当前地区池（首项作为该区静态兜底）
-    local -a primary_pool=()
-    local _p_line=""
-    while IFS= read -r _p_line; do
-        [ -n "$_p_line" ] && primary_pool+=("$_p_line")
-    done < <(_xmg_proxy_reality_pool_for_region "$region_key")
-    local fallback_default="${primary_pool[0]:-mirrors.ocf.berkeley.edu}"
+    # 解析逗号分隔排除列表（忽略空白、大小写归一）
+    local -A _excl_map=()
+    if [ -n "$exclude_csv" ]; then
+        local -a _excl_items=()
+        local _ei=""
+        IFS=',' read -r -a _excl_items <<< "$exclude_csv"
+        for _ei in "${_excl_items[@]}"; do
+            _ei="${_ei%%:*}"
+            _ei="${_ei#"${_ei%%[![:space:]]*}"}"
+            _ei="${_ei%"${_ei##*[![:space:]]}"}"
+            _ei="${_ei,,}"
+            _ei="${_ei%.}"
+            [ -n "$_ei" ] && _excl_map["$_ei"]=1
+        done
+    fi
 
-    # 测试模式下不发起外网探测，直接返回对应地区池首选独立域名
-    if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
+    # 构造后备地区优先级列表：非 US 优先降级 US，再试其余地区池；US 则依次试 JP/SG/HK
+    local -a region_order=("$region_key")
+    local _r=""
+    if [ "$region_key" != "US" ]; then
+        region_order+=("US")
+    fi
+    for _r in JP SG HK; do
+        [ "$_r" = "$region_key" ] && continue
+        region_order+=("$_r")
+    done
+
+    # 计算首个未被排除的静态兜底域名（优先本区，其次后备地区，最终保底 mirrors.ocf.berkeley.edu）
+    local fallback_default="" first_raw="" _p_line="" _d_low=""
+    for _r in "${region_order[@]}"; do
+        while IFS= read -r _p_line; do
+            [ -n "$_p_line" ] || continue
+            [ -z "$first_raw" ] && first_raw="$_p_line"
+            _d_low="${_p_line,,}"
+            _d_low="${_d_low%.}"
+            if [ -z "${_excl_map[$_d_low]+set}" ]; then
+                fallback_default="$_p_line"
+                break 2
+            fi
+        done < <(_xmg_proxy_reality_pool_for_region "$_r")
+    done
+    [ -n "$fallback_default" ] || fallback_default="${first_raw:-mirrors.ocf.berkeley.edu}"
+
+    # 测试模式下（未注入探针池桩）不发起外网探测，直接返回首个未被排除的候选
+    if [ "${XMG_TEST_MODE:-0}" = "1" ] && [ -z "${XMG_MOCK_REALITY_PROBE_POOL:-}" ]; then
         printf '%s\n' "$fallback_default"
         return 0
     fi
 
-    local best_exact="" best_exact_ms=999999
-    local best_pool="" best_pool_ms=999999
-    local d="" probe="" ms=0 rip="" dst_cc=""
-
-    # 第一阶段：严格在当前地区独立池（JP / SG / HK / US）内按官方合规 + 握手耗时优选
-    if command -v curl >/dev/null 2>&1; then
-        for d in "${primary_pool[@]}"; do
-            probe="$(_xmg_proxy_reality_probe_domain "$d" 2>/dev/null || true)"
-            [ -n "$probe" ] || continue
-            IFS='|' read -r ms rip <<< "$probe"
-            [[ "$ms" =~ ^[0-9]+$ ]] || continue
-
-            if [ "$ms" -lt "$best_pool_ms" ]; then
-                best_pool_ms="$ms"
-                best_pool="$d"
-            fi
-
-            if [ -n "$rip" ]; then
-                dst_cc="$(_xmg_proxy_ip_country "$rip")"
-                if [ "$dst_cc" = "$region_key" ] && [ "$ms" -lt "$best_exact_ms" ]; then
-                    best_exact_ms="$ms"
-                    best_exact="$d"
-                fi
-            fi
-        done
-
-        # 第二阶段：若非 US 独立池在极端网络下全军覆没，安全降级探测 US 通用池
-        if [ -z "$best_exact" ] && [ -z "$best_pool" ] && [ "$region_key" != "US" ]; then
-            local -a us_pool=()
-            while IFS= read -r _p_line; do
-                [ -n "$_p_line" ] && us_pool+=("$_p_line")
-            done < <(_xmg_proxy_reality_pool_for_region "US")
-            for d in "${us_pool[@]}"; do
-                probe="$(_xmg_proxy_reality_probe_domain "$d" 2>/dev/null || true)"
-                [ -n "$probe" ] || continue
-                IFS='|' read -r ms rip <<< "$probe"
-                [[ "$ms" =~ ^[0-9]+$ ]] || continue
-                if [ "$ms" -lt "$best_pool_ms" ]; then
-                    best_pool_ms="$ms"
-                    best_pool="$d"
-                fi
-            done
+    local _picked=""
+    for _r in "${region_order[@]}"; do
+        if _picked="$(_xmg_proxy_reality_pick_from_pool_probe "$_r")" && [ -n "$_picked" ]; then
+            printf '%s\n' "$_picked"
+            return 0
         fi
+    done
+
+    xmg_warn "所有地区 REALITY 候选源探测均不可用，回退至静态兜底域名: $fallback_default"
+    printf '%s\n' "$fallback_default"
+    return 0
+}
+
+# 单域名 REALITY 合规性与连通性验真（只读）
+# 返回: 0 合规，1 不合规
+xmg_proxy_reality_check_domain() {
+    local raw="${1:-}" d=""
+    d="${raw#"${raw%%[![:space:]]*}"}"
+    d="${d%"${d##*[![:space:]]}"}"
+    d="${d%.}"
+
+    if [ -z "$d" ]; then
+        printf '域名检测: (空) -> 不合规\n'
+        printf '  详情: 未提供待检测域名\n'
+        return 1
     fi
 
-    if [ -n "$best_exact" ]; then
-        printf '%s\n' "$best_exact"
-    elif [ -n "$best_pool" ]; then
-        printf '%s\n' "$best_pool"
-    else
-        printf '%s\n' "$fallback_default"
+    if [[ "$d" == *..* ]] || [[ "$d" != *.* ]] || [[ ! "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+        printf '域名检测: %s -> 不合规 (格式非法)\n' "$d"
+        printf '  详情: 请提供不含协议头、端口与路径的有效域名（如 ftp.riken.jp）\n'
+        return 1
     fi
-    return 0
+
+    if _xmg_proxy_reality_is_gfw_blocked_domain "$d"; then
+        printf '域名检测: %s -> 不合规 (gfw_blocked)\n' "$d"
+        printf '  详情: 命中中国大陆常见被墙/GFW SNI 阻断黑名单，ClientHello 明文 SNI 会被 RST 阻断\n'
+        return 1
+    fi
+
+    if [ -n "${XMG_MOCK_REALITY_CHECK_FAIL:-}" ] && [ "${XMG_MOCK_REALITY_CHECK_FAIL}" != "0" ]; then
+        printf '域名检测: %s -> 不合规 (模拟验真失败: %s)\n' "$d" "$XMG_MOCK_REALITY_CHECK_FAIL"
+        printf '  详情: 目标未通过 TLSv1.3 / HTTP/2 / 无共享 CDN 校验\n'
+        return 1
+    fi
+
+    if [ "${XMG_TEST_MODE:-0}" = "1" ] && [ "${XMG_ALLOW_TEST_PROBE:-0}" != "1" ]; then
+        printf '域名检测: %s -> 合规 (测试模式跳过外网探测；格式与 GFW 黑名单校验通过)\n' "$d"
+        return 0
+    fi
+
+    local probe_out=""
+    if probe_out="$(_xmg_proxy_reality_probe_domain "$d" 2>/dev/null)" && [ -n "$probe_out" ]; then
+        local ms="" rip="" cc=""
+        IFS='|' read -r ms rip <<< "$probe_out"
+        [ -n "$rip" ] && cc="$(_xmg_proxy_ip_country "$rip" 2>/dev/null || true)"
+        printf '域名检测: %s -> 合规 (TLSv1.3 + HTTP/2 + X25519 + HTTP 2xx + 无共享 CDN)\n' "$d"
+        printf '  延迟: %sms | 解析IP: %s | 地区: %s\n' "${ms:-0}" "${rip:-unknown}" "${cc:-unknown}"
+        return 0
+    fi
+
+    local reason=""
+    reason="$(_xmg_proxy_reality_probe_reason "$d" 2>/dev/null || printf 'timeout\n')"
+    [ -n "$reason" ] || reason="timeout"
+    printf '域名检测: %s -> 不合规 (%s)\n' "$d" "$reason"
+    case "$reason" in
+        gfw_blocked)      printf '  详情: 命中被墙高危/GFW SNI 阻断黑名单\n' ;;
+        cdn)              printf '  详情: 检测到共享 CDN 响应头（Cloudflare/Akamai/Fastly/CloudFront 等），不符合无 CDN 要求\n' ;;
+        redirect_or_http) printf '  详情: HTTP 状态码非 2xx（存在跳转或错误响应，不符合 REALITY 官方非跳转建议）\n' ;;
+        no_tls13_h2)      printf '  详情: 未满足 TLSv1.3 + HTTP/2 + X25519 + 短证书链(<=3层) 标准\n' ;;
+        *)                printf '  详情: 连接超时或 TLS 握手不可达\n' ;;
+    esac
+    return 1
+}
+
+# CLI 子命令: xmg proxy reality-sni <list|next|set|check> [选项]
+# 退出码: 0 成功 / 1 check 不合规 / 2 参数或状态保护校验失败（未修改现网）
+xmg_proxy_reality_sni_cli() {
+    local sub="${1:-list}"
+    if [ "$#" -gt 0 ]; then
+        shift
+    fi
+
+    case "$sub" in
+        -h|--help|help)
+            cat <<'EOF'
+用法:
+  xmg proxy reality-sni list [--region JP|SG|HK|US]
+  xmg proxy reality-sni next [--region JP|SG|HK|US] [--enable]
+  xmg proxy reality-sni set <domain|auto> [--dest <host:port>] [--region JP|SG|HK|US] [--force] [--enable]
+  xmg proxy reality-sni check <domain>
+EOF
+            return 0
+            ;;
+        list)
+            local region_opt=""
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --region)
+                        [ "$#" -ge 2 ] || { xmg_error "--region 缺少参数"; return 2; }
+                        region_opt="$2"
+                        shift 2
+                        ;;
+                    --region=*)
+                        region_opt="${1#*=}"
+                        shift
+                        ;;
+                    *)
+                        xmg_error "未知参数: $1"
+                        return 2
+                        ;;
+                esac
+            done
+            declare -F xmg_state_load >/dev/null 2>&1 && { xmg_state_load >/dev/null 2>&1 || true; }
+            local cur_sni="" cur_primary="" eff_region="" vps_cc=""
+            cur_sni="$(xmg_state_get PROXY_REALITY_SNI "")"
+            cur_primary="${cur_sni%%,*}"
+            cur_primary="${cur_primary#"${cur_primary%%[![:space:]]*}"}"
+            cur_primary="${cur_primary%"${cur_primary##*[![:space:]]}"}"
+            if [ -n "$region_opt" ]; then
+                eff_region="$(_xmg_proxy_reality_region_key "$region_opt")"
+            else
+                vps_cc="$(_xmg_proxy_ip_country "")"
+                eff_region="$(_xmg_proxy_reality_region_key "$vps_cc")"
+            fi
+            printf 'REALITY 候选源测速池 (地区: %s | 当前 SNI: %s):\n' "$eff_region" "${cur_sni:-未设置}"
+            local idx=0 _line="" d="" ok="" ms="" cc="" reason="" mark="" status_txt=""
+            while IFS= read -r _line; do
+                [ -n "$_line" ] || continue
+                idx=$((idx + 1))
+                IFS='|' read -r d ok ms cc reason <<< "$_line"
+                mark=""
+                [ "${d,,}" = "${cur_primary,,}" ] && mark=" [当前]"
+                if [ "$ok" = "1" ]; then
+                    status_txt="可用 (${ms}ms)"
+                else
+                    status_txt="不可用 (${reason:-timeout})"
+                fi
+                printf '  %d) %-28s | %-18s | 地区:%s%s\n' "$idx" "$d" "$status_txt" "${cc:-$eff_region}" "$mark"
+            done < <(xmg_proxy_reality_probe_pool "$eff_region")
+            return 0
+            ;;
+        check)
+            local target=""
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    -*)
+                        xmg_error "未知参数: $1"
+                        return 2
+                        ;;
+                    *)
+                        if [ -z "$target" ]; then
+                            target="$1"
+                        else
+                            xmg_error "多余参数: $1"
+                            return 2
+                        fi
+                        shift
+                        ;;
+                esac
+            done
+            if [ -z "$target" ]; then
+                xmg_error "用法: xmg proxy reality-sni check <domain>"
+                return 2
+            fi
+            local _chk_rc=0
+            xmg_proxy_reality_check_domain "$target" || _chk_rc=$?
+            return "$_chk_rc"
+            ;;
+        next)
+            local region_opt="" enable_flag=0
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --region)
+                        [ "$#" -ge 2 ] || { xmg_error "--region 缺少参数"; return 2; }
+                        region_opt="$2"
+                        shift 2
+                        ;;
+                    --region=*)
+                        region_opt="${1#*=}"
+                        shift
+                        ;;
+                    --enable)
+                        enable_flag=1
+                        shift
+                        ;;
+                    *)
+                        xmg_error "未知参数: $1"
+                        return 2
+                        ;;
+                esac
+            done
+            declare -F xmg_state_load >/dev/null 2>&1 && { xmg_state_load >/dev/null 2>&1 || true; }
+            if [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" != "1" ] && [ "$enable_flag" -ne 1 ]; then
+                xmg_error "REALITY 尚未启用；请先执行 xmg proxy apply --reality on，或附加 --enable 参数"
+                return 2
+            fi
+            local cur_sni="" new_sni="" _apply_rc=0
+            cur_sni="$(xmg_state_get PROXY_REALITY_SNI "")"
+            new_sni="$(xmg_proxy_reality_auto_target "$region_opt" "$cur_sni")"
+            if [ -z "$new_sni" ]; then
+                xmg_error "未能选出可用的 REALITY 替代域名"
+                return 4
+            fi
+            xmg_proxy_apply --reality on --reality-sni "$new_sni" || _apply_rc=$?
+            [ "$_apply_rc" -eq 0 ] || return "$_apply_rc"
+            xmg_proxy_reality_link || true
+            return 0
+            ;;
+        set)
+            local target="" dest_opt="" region_opt="" force_flag=0 enable_flag=0
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --dest)
+                        [ "$#" -ge 2 ] || { xmg_error "--dest 缺少参数"; return 2; }
+                        dest_opt="$2"
+                        shift 2
+                        ;;
+                    --dest=*)
+                        dest_opt="${1#*=}"
+                        shift
+                        ;;
+                    --region)
+                        [ "$#" -ge 2 ] || { xmg_error "--region 缺少参数"; return 2; }
+                        region_opt="$2"
+                        shift 2
+                        ;;
+                    --region=*)
+                        region_opt="${1#*=}"
+                        shift
+                        ;;
+                    --force)
+                        force_flag=1
+                        shift
+                        ;;
+                    --enable)
+                        enable_flag=1
+                        shift
+                        ;;
+                    -*)
+                        xmg_error "未知参数: $1"
+                        return 2
+                        ;;
+                    *)
+                        if [ -z "$target" ]; then
+                            target="$1"
+                        else
+                            xmg_error "多余参数: $1"
+                            return 2
+                        fi
+                        shift
+                        ;;
+                esac
+            done
+            if [ -z "$target" ]; then
+                xmg_error "用法: xmg proxy reality-sni set <domain|auto> [--dest <host:port>] [--force] [--enable]"
+                return 2
+            fi
+            declare -F xmg_state_load >/dev/null 2>&1 && { xmg_state_load >/dev/null 2>&1 || true; }
+            if [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" != "1" ] && [ "$enable_flag" -ne 1 ]; then
+                xmg_error "REALITY 尚未启用；请先执行 xmg proxy apply --reality on，或附加 --enable 参数"
+                return 2
+            fi
+            local new_sni=""
+            if [ "$target" = "auto" ]; then
+                new_sni="$(xmg_proxy_reality_auto_target "$region_opt" "")"
+            else
+                local -a _sni_parts=()
+                local _sp="" _chk_failed=0
+                IFS=',' read -r -a _sni_parts <<< "$target"
+                [ "${#_sni_parts[@]}" -gt 0 ] || _chk_failed=1
+                for _sp in "${_sni_parts[@]}"; do
+                    _sp="${_sp#"${_sp%%[![:space:]]*}"}"
+                    _sp="${_sp%"${_sp##*[![:space:]]}"}"
+                    if ! xmg_proxy_reality_check_domain "$_sp"; then
+                        _chk_failed=1
+                        break
+                    fi
+                done
+                if [ "$_chk_failed" -eq 1 ]; then
+                    if [ "$force_flag" -ne 1 ]; then
+                        xmg_error "域名 $target 未通过 REALITY 合规/连通性校验，已拒绝切换（未修改现网配置）；若确认仍要使用请加 --force"
+                        return 2
+                    fi
+                    xmg_warn "风险提示: 已使用 --force 强制覆盖 REALITY 域名为 $target（可能影响客户端连通性）"
+                fi
+                new_sni="$target"
+            fi
+
+            local -a apply_args=(--reality on --reality-sni "$new_sni")
+            if [ -n "$dest_opt" ]; then
+                apply_args+=(--reality-dest "$dest_opt")
+            fi
+            local _apply_rc=0
+            xmg_proxy_apply "${apply_args[@]}" || _apply_rc=$?
+            [ "$_apply_rc" -eq 0 ] || return "$_apply_rc"
+            xmg_proxy_reality_link || true
+            return 0
+            ;;
+        *)
+            xmg_error "未知的 reality-sni 子命令: $sub（可用: list|next|set|check）"
+            return 2
+            ;;
+    esac
 }
 
 # ===== REALITY 配置向导 =====
