@@ -54,6 +54,15 @@ for case_file in "${CASES[@]}"; do
              sysctl dd mkswap swapon swapoff chattr ip curl systemctl rc-service rc-update \
              ufw iptables ip6tables fail2ban-client unbound chronyd ntpd vnstat \
              die xmg_require_root xmg_confirm _xmg_read xmg_pause 2>/dev/null || true
+    unset PARAMS 2>/dev/null || true
+    while IFS= read -r _run_fn; do
+        case "$_run_fn" in
+            xmg_*|_xmg_*|_state_*|_st_*|_warp_*)
+                unset -f "$_run_fn" 2>/dev/null || true
+                ;;
+        esac
+    done < <(compgen -A function)
+    unset _run_fn 2>/dev/null || true
 
     # shellcheck source=/dev/null
     source "$case_file"

@@ -286,7 +286,7 @@ xmg_state_init() {
 xmg_state_load() {
     local line="" key="" val="" rc=0
 
-    XMG_STATE=()
+    declare -gA XMG_STATE=()
 
     if [ -f "$XMG_STATE_FILE" ]; then
         while IFS= read -r line || [ -n "$line" ]; do
