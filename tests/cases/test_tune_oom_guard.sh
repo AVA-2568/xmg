@@ -104,6 +104,8 @@ t_equals "sysctl 失败 256 项退出码归一化为 1 而非截断溢出为 0" 
 # 4. 验证 Btrfs Swap 创建前执行 chattr +C
 # ==================================================================
 export XMG_TUNE_SWAPFILE="$XMG_TMP/test_swapfile"
+export XMG_TUNE_FSTAB="$XMG_TMP/fstab"
+printf '# keep\n' > "$XMG_TUNE_FSTAB"
 CHATTR_LOG="$XMG_TMP/chattr.log"
 chattr() {
     echo "$*" > "$CHATTR_LOG"
@@ -112,11 +114,20 @@ chattr() {
 dd() { return 0; }
 mkswap() { return 0; }
 swapon() { return 0; }
+swapoff() { return 0; }
 xmg_tune_disk_avail_mb() { echo 5000; }
 xmg_tune_fs_type() { echo "btrfs"; }
 
 # 模拟输入 512M（避免管道子 shell 丢状态）
-xmg_tune_swap_create <<< "512M" >/dev/null 2>&1
+# 旧代码会追加到主机挂载表；即使以后回归，也不能在测试机上执行它。
+if [[ "$(declare -f xmg_tune_swap_create xmg_tune_swap_remove)" == *'/etc/fstab'* ]]; then
+    t_assert "Swap 创建和删除不得硬编码系统 fstab" false
+else
+    xmg_tune_swap_create <<< "512M" >/dev/null 2>&1
+    t_contains "Swap 只写入测试挂载表" "$(< "$XMG_TUNE_FSTAB")" "$XMG_TUNE_SWAPFILE none swap sw 0 0"
+    t_assert "清除测试 Swap 成功" xmg_tune_swap_remove
+    t_equals "移除 Swap 保留其他挂载记录" "$(< "$XMG_TUNE_FSTAB")" "# keep"
+fi
 CHATTR_CALLED="$(cat "$CHATTR_LOG" 2>/dev/null || true)"
 t_contains "Btrfs 创建 Swap 执行了 chattr +C 禁用 COW" "$CHATTR_CALLED" "+C"
 

@@ -1294,32 +1294,74 @@ _xmg_warp_account_set_ep() {
     chmod 600 "$XMG_WARP_ACCOUNT_FILE" 2>/dev/null || true
 }
 
+# 恢复一次启停操作开始前的状态暂存区和内存状态。
+_xmg_warp_restore_stage_snapshot() {
+    local snapshot_name="$1" key
+    local -n snapshot_ref="$snapshot_name"
+    XMG_STATE_STAGE=()
+    xmg_state_load >/dev/null 2>&1 || true
+    for key in "${!snapshot_ref[@]}"; do
+        XMG_STATE_STAGE["$key"]="${snapshot_ref[$key]}"
+        XMG_STATE["$key"]="${snapshot_ref[$key]}"
+    done
+}
+
+_xmg_warp_abort_transaction() {
+    local cfg="$1" config_snapshot="$2" state_file="$3" state_snapshot="$4" state_existed="$5"
+    local env_file="$6" env_snapshot="$7" env_existed="$8" config_existed="$9" stage_snapshot="${10}"
+    _xmg_warp_restore_file "$cfg" "$config_snapshot" "$config_existed" 2>/dev/null || true
+    _xmg_warp_restore_file "$state_file" "$state_snapshot" "$state_existed" 2>/dev/null || true
+    _xmg_warp_restore_file "$env_file" "$env_snapshot" "$env_existed" 2>/dev/null || true
+    _xmg_warp_restore_stage_snapshot "$stage_snapshot"
+    rm -f "$config_snapshot" "$state_snapshot" "$env_snapshot" 2>/dev/null || true
+}
+
+_xmg_warp_snapshot_file() {
+    local path="$1" snapshot="$2"
+    if [ -f "$path" ]; then
+        cp -p "$path" "$snapshot" || return 1
+        printf present
+    else
+        printf absent
+    fi
+}
+
+_xmg_warp_restore_file() {
+    local path="$1" snapshot="$2" existed="$3"
+    if [ "$existed" = present ]; then
+        cp -p "$snapshot" "$path"
+    else
+        rm -f "$path"
+    fi
+}
+
 _xmg_warp_env_set() {
-    mkdir -p "$(dirname "$XMG_WARP_ENV_FILE")" 2>/dev/null || true
+    local env_file="$XMG_WARP_ENV_FILE" env_dir tmp
+    env_dir="$(dirname "$env_file")"
+    mkdir -p "$env_dir" 2>/dev/null || return 1
+    tmp="$(mktemp "${env_file}.tmp.XXXXXX")" || return 1
     local -A _updates=()
     local -a _order=()
-    local _kv="" _k="" _v=""
+    local _kv="" _k="" _v="" _line="" _lk="" _out="" _nl=$'\n'
     for _kv in "$@"; do
         _k="${_kv%%=*}"
         _v="${_kv#*=}"
         _updates["$_k"]="$_v"
         _order+=("$_k")
     done
-    local _line="" _lk="" _out="" _nl=$'\n'
-    if [ -f "$XMG_WARP_ENV_FILE" ]; then
+    if [ -f "$env_file" ]; then
         while IFS= read -r _line || [ -n "$_line" ]; do
             _lk="${_line%%=*}"
-            if [ -n "${_updates[$_lk]+set}" ]; then
-                continue
-            fi
+            if [ -n "${_updates[$_lk]+set}" ]; then continue; fi
             [ -n "$_line" ] && _out="${_out}${_line}${_nl}"
-        done < "$XMG_WARP_ENV_FILE"
+        done < "$env_file"
     fi
-    for _k in "${_order[@]}"; do
-        _out="${_out}${_k}=${_updates[$_k]}${_nl}"
-    done
-    printf '%s' "$_out" > "$XMG_WARP_ENV_FILE" 2>/dev/null || true
-    chmod 600 "$XMG_WARP_ENV_FILE" 2>/dev/null || true
+    for _k in "${_order[@]}"; do _out="${_out}${_k}=${_updates[$_k]}${_nl}"; done
+    if ! printf '%s' "$_out" > "$tmp" || ! chmod 600 "$tmp" 2>/dev/null || ! mv -f "$tmp" "$env_file"; then
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    return 0
 }
 
 # ===== 辅助: 从 account.json 提取账号变量（纯 Bash 单次内存读取，零外部子进程）=====
@@ -1604,6 +1646,11 @@ _xmg_warp_render_managed_config() {
 xmg_warp_enable() {
     local mode="${1:-global}"
     local geo_want=""
+    local -A _warp_stage_before=()
+    if declare -p XMG_STATE_STAGE >/dev/null 2>&1; then
+        local _stage_key
+        for _stage_key in "${!XMG_STATE_STAGE[@]}"; do _warp_stage_before["$_stage_key"]="${XMG_STATE_STAGE[$_stage_key]}"; done
+    fi
     [ "${XMG_TEST_MODE:-0}" = "1" ] || xmg_require_root
 
     # 第二种写法是 xmg warp enable routing --geo slim|std|full|off|auto
@@ -1694,19 +1741,24 @@ xmg_warp_enable() {
     # 服务被拉起后读的是另一份配置，表现为「改了却没生效，必须手工重启」
     [ -n "$xray_cfg" ] && export XMG_XRAY_CONFIG="$xray_cfg"
 
+    local bak="" txn_cfg="${xray_cfg}.warp-txn.$$" txn_state="${XMG_STATE_FILE}.warp-txn.$$" txn_env="${XMG_WARP_ENV_FILE}.warp-txn.$$"
+    local txn_cfg_existed txn_state_existed txn_env_existed
+    txn_cfg_existed="$(_xmg_warp_snapshot_file "$xray_cfg" "$txn_cfg")" || return 1
+    txn_state_existed="$(_xmg_warp_snapshot_file "$XMG_STATE_FILE" "$txn_state")" || { rm -f "$txn_cfg"; return 1; }
+    txn_env_existed="$(_xmg_warp_snapshot_file "$XMG_WARP_ENV_FILE" "$txn_env")" || { rm -f "$txn_cfg" "$txn_state"; return 1; }
+
     if [ -f "$xray_cfg" ]; then
         # ===== 增量无损合成: 100% 保留现有所有 inbounds/节点/证书/路由，仅注入/置顶 warp-out =====
         local warp_json=""
         warp_json="$(cat "$XMG_WARP_XRAY_OUTBOUND" 2>/dev/null || true)"
         if [ -z "$warp_json" ]; then
             xmg_error "未找到 WARP 出站配置片段: $XMG_WARP_XRAY_OUTBOUND"
+            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
             return 1
         fi
 
-        local bak=""
         bak="$(_xmg_warp_backup_config "$xray_cfg")"
         [ -n "$bak" ] && xmg_info "已安全备份当前原始 Xray 配置至: $bak"
-
         local tmp_cfg="${xray_cfg}.tmp.$$.json"
         local merged_ok=0
 
@@ -1850,6 +1902,7 @@ EOF_GLOBAL_JQ
                 else
                     xmg_error "渲染 XMG 托管配置失败，取消应用"
                 fi
+                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
                 return 1
             fi
         fi
@@ -1865,7 +1918,12 @@ EOF_GLOBAL_JQ
             fi
 
             # 单栈主机 + WARP 全局接管：把 DNS/出站策略从 UseIPv6 放开为 UseIP
-            _xmg_warp_relax_stack_strategy "$tmp_cfg" "$mode" "$WARP_ACC_IPV4"
+            if ! _xmg_warp_relax_stack_strategy "$tmp_cfg" "$mode" "$WARP_ACC_IPV4"; then
+                rm -f "$tmp_cfg" 2>/dev/null || true
+                if [ -n "${jq_file:-}" ]; then rm -f "$jq_file" 2>/dev/null || true; fi
+                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+                return 1
+            fi
 
             if [ -n "$xray_bin" ] && [ -x "$xray_bin" ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; then
                 local test_out=""
@@ -1887,12 +1945,18 @@ EOF_GLOBAL_JQ
                             XMG_WARP_GEO_DISABLE=1 _xmg_warp_render_managed_config "$xray_cfg" "$tmp_cfg" && fallback_ok=1
                         fi
                         if [ "$fallback_ok" -eq 1 ]; then
-                            _xmg_warp_relax_stack_strategy "$tmp_cfg" "$mode" "$WARP_ACC_IPV4"
+                            if ! _xmg_warp_relax_stack_strategy "$tmp_cfg" "$mode" "$WARP_ACC_IPV4"; then
+                                rm -f "$tmp_cfg" 2>/dev/null || true
+                                if [ -n "${jq_file:-}" ]; then rm -f "$jq_file" 2>/dev/null || true; fi
+                                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+                                return 1
+                            fi
                             if ! test_out="$("$xray_bin" run -test -format json -c "$tmp_cfg" 2>&1)"; then
                                 xmg_error "回退后仍校验失败，取消应用，详细错误信息如下:"
                                 printf '%s\n' "$test_out" >&2
                                 rm -f "$tmp_cfg" 2>/dev/null || true
                                 [ -n "${jq_file:-}" ] && rm -f "$jq_file" 2>/dev/null
+                                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
                                 return 1
                             fi
                             xmg_info "已回退为硬编码分流规则，并通过内核校验"
@@ -1908,6 +1972,7 @@ EOF_GLOBAL_JQ
                             xmg_error "回退硬编码规则失败，取消应用"
                             rm -f "$tmp_cfg" 2>/dev/null || true
                             [ -n "${jq_file:-}" ] && rm -f "$jq_file" 2>/dev/null
+                            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
                             return 1
                         fi
                     else
@@ -1915,6 +1980,7 @@ EOF_GLOBAL_JQ
                         printf '%s\n' "$test_out" >&2
                         rm -f "$tmp_cfg" 2>/dev/null || true
                         [ -n "${jq_file:-}" ] && rm -f "$jq_file" 2>/dev/null
+                        _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
                         return 1
                     fi
                 fi
@@ -1922,7 +1988,12 @@ EOF_GLOBAL_JQ
             fi
             [ -n "${jq_file:-}" ] && rm -f "$jq_file" 2>/dev/null || true
 
-            mv -f "$tmp_cfg" "$xray_cfg"
+            if ! _xmg_warp_preserve_file_mode "$xray_cfg" "$tmp_cfg" || ! mv -f "$tmp_cfg" "$xray_cfg"; then
+                rm -f "$tmp_cfg" 2>/dev/null || true
+                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+                xmg_error "发布 WARP 配置失败，已保留原配置"
+                return 1
+            fi
             local alt_cfg="${XMG_HOME:-/opt/xmg}/xray/config.json"
             if [ "$alt_cfg" != "$xray_cfg" ] && [ -d "$(dirname "$alt_cfg")" ]; then
                 cp -f "$xray_cfg" "$alt_cfg" 2>/dev/null || true
@@ -1946,6 +2017,7 @@ EOF_GLOBAL_JQ
         else
             rm -f "$tmp_cfg" 2>/dev/null || true
             xmg_error "增量注入 WARP 出站失败，取消应用"
+            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
             return 1
         fi
 
@@ -1953,8 +2025,9 @@ EOF_GLOBAL_JQ
         # 不再用 "-f $XMG_STATE_FILE" 做守卫：首装即启 WARP 时 state.env 还不存在，
         # 跳过落盘会让下一次 xmg proxy apply 按默认值把 warp-out 静默撤掉。
         # commit_draft 自身会创建目录与文件。
-        if declare -F xmg_state_commit_draft >/dev/null 2>&1; then
-            xmg_state_commit_draft >/dev/null 2>&1 || true
+        if declare -F xmg_state_commit_draft >/dev/null 2>&1 && ! xmg_state_commit_draft >/dev/null 2>&1; then
+            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+            return 1
         fi
     else
         # 仅当宿主机完全不存在任何 Xray 配置文件时，才通过模板生成初始骨架配置
@@ -1968,6 +2041,7 @@ EOF_GLOBAL_JQ
             if ! xmg_state_commit; then
                 [ "$_tc_set" -eq 1 ] && unset XMG_XRAY_CONFIG_TESTCMD XMG_XRAY_RELOAD_TESTCMD
                 xmg_error "WARP 出站初始配置渲染失败"
+                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
                 return 1
             fi
             [ "$_tc_set" -eq 1 ] && unset XMG_XRAY_CONFIG_TESTCMD XMG_XRAY_RELOAD_TESTCMD
@@ -1976,10 +2050,17 @@ EOF_GLOBAL_JQ
 
     # 4.5 配置已成功落盘，此刻才把启用状态写进 warp.env（兼容副本，纯 Bash 零 sed）
     if [ "$mode" = "routing" ]; then
-        _xmg_warp_env_set "WARP_ENABLED=1" "WARP_MODE=$mode" "WARP_GEO_MODE=${geo_want:-auto}"
+        _xmg_warp_env_set "WARP_ENABLED=1" "WARP_MODE=$mode" "WARP_GEO_MODE=${geo_want:-auto}" || {
+            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+            return 1
+        }
     else
-        _xmg_warp_env_set "WARP_ENABLED=1" "WARP_MODE=$mode"
+        _xmg_warp_env_set "WARP_ENABLED=1" "WARP_MODE=$mode" || {
+            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+            return 1
+        }
     fi
+    rm -f "$txn_cfg" "$txn_state" "$txn_env" 2>/dev/null || true
 
     # 6. 清理任何可能存在的第三方 wireproxy 残留服务
     if [ "${XMG_TEST_MODE:-0}" != "1" ] && _warp_can_manage_service; then
@@ -2017,6 +2098,7 @@ EOF_GLOBAL_JQ
                     xmg_state_commit_draft >/dev/null 2>&1 || true
                 fi
             fi
+            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
             return 1
         else
             xmg_info "已成功重启 $s_name 服务并确认运行健康 (active)"
@@ -2058,100 +2140,171 @@ _warp_warn_manual_restart() {
     return 0
 }
 
-# WARP 让单栈机获得双栈出口后，DNS / 出站策略要跟着放开
-# 纯 IPv6 主机渲染时被固定成 UseIPv6（因为宿主机没有 IPv4），
-# 隧道带来 172.16.x.x 之后仍只查 AAAA，所有 IPv4-only 站点依旧不可达
-_xmg_warp_relax_stack_strategy() {
-    local cfg="$1"
-    local mode="${2:-global}"
-    local v4="${3:-}"
+# 以原配置权限设置临时文件；兼容 GNU/BSD stat 与非 GNU chmod。
+_xmg_warp_preserve_file_mode() {
+    local source="$1" target="$2" mode=""
+    [ -f "$source" ] && [ -f "$target" ] || return 1
+    mode="$(stat -c '%a' "$source" 2>/dev/null)" || mode="$(stat -f '%Lp' "$source" 2>/dev/null)" || return 1
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    chmod "$mode" "$target" 2>/dev/null || return 1
+    return 0
+}
 
-    [ -f "$cfg" ] || return 0
-    # 只对纯 IPv6 主机处理；IPv4 主机本来就是 UseIP
-    xmg_warp_is_ipv6_only || return 0
-    [ -n "$v4" ] || return 0
+# 无 jq 时按 JSON 作用域更新单栈策略；仅替换 dns.queryStrategy 与
+# outbounds[].streamSettings.sockopt.domainStrategy，保留其他同名业务字段。
+_xmg_warp_json_swap_strategy() {
+    local cfg="$1" from_val="$2" to_val="$3" swap_domain="${4:-1}" swap_query="${5:-1}"
+    [ -f "$cfg" ] || return 1
 
-    if command -v jq >/dev/null 2>&1; then
-        local tmp="${cfg}.stack.$$"
-        # 分流模式下 direct 出站仍走宿主机原生 IPv6（保持 UseIPv6），
-        # 但 DNS queryStrategy 必须放开为 UseIP，否则 IPIfNonMatch 查不到 A 记录导致 IPv4 规则永不命中。
-        # 同时确保纯 IPv6 机的直连 DoH 服务器为 IPv6（https+local 不走路由，纯 IPv6 连不上 1.1.1.1）。
-        if jq --arg mode "$mode" '
-            (if ($mode == "global" or ((.routing // {}).domainStrategy // "") == "IPIfNonMatch")
-                and ((.dns // {}).queryStrategy == "UseIPv6")
-             then .dns.queryStrategy = "UseIP"
-             else . end)
-            | (if (.dns // {}).servers then
-                 if ([.dns.servers[] | select(tostring | test("2606:4700|2001:4860"))] | length) == 0
-                    and ([.dns.servers[] | select(tostring | test("^https[+]local://(1[.]1[.]1[.]1|8[.]8[.]8[.]8)"))] | length) > 0
-                 then .dns.servers = ["https+local://[2606:4700:4700::1111]/dns-query", "https+local://[2001:4860:4860::8888]/dns-query", "localhost"]
-                 else . end
-               else . end)
-            | (if $mode == "global" then
-                 (.outbounds // []) |= map(
-                   if (((.streamSettings // {}).sockopt // {}).domainStrategy // "") == "UseIPv6"
-                   then .streamSettings.sockopt.domainStrategy = "UseIP"
-                   else . end)
-               else . end)
-        ' "$cfg" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
-            chmod --reference="$cfg" "$tmp" 2>/dev/null || true
-            mv -f "$tmp" "$cfg"
-            if [ "$mode" = "global" ]; then
-                xmg_info "已把 DNS/出站策略放开为 UseIP：WARP 隧道为纯 IPv6 主机提供了 IPv4 出口"
-            else
-                xmg_info "已把 DNS 查询策略放开为 UseIP（分流模式需解析 A 记录以匹配 WARP IPv4 规则）"
-            fi
-            return 0
-        fi
-        rm -f "$tmp" 2>/dev/null || true
+    local tmp="${cfg}.stack.$$" transform="global"
+    if [ "$swap_query" = "1" ] && [ "$swap_domain" = "0" ]; then
+        transform="routing"
+    elif [ "$from_val" = "UseIP" ] && [ "$to_val" = "UseIPv6" ]; then
+        transform="restore"
+    elif [ "$swap_domain" != "1" ] || [ "$swap_query" != "1" ]; then
+        transform="none"
     fi
 
-    # 无 jq 纯 Bash 原子兜底（兼容紧凑/宽松 JSON 空白，零 sed -i）
-    if [ "$mode" = "global" ]; then
-        _xmg_warp_json_swap_strategy "$cfg" "UseIPv6" "UseIP" 1
-        xmg_info "已把 DNS/出站策略放开为 UseIP（WARP 隧道提供 IPv4 出口）"
-    else
-        _xmg_warp_json_swap_strategy "$cfg" "UseIPv6" "UseIP" 0
-        xmg_info "已把 DNS 查询策略放开为 UseIP（分流模式）"
+    if ! awk -v from="$from_val" -v to="$to_val" -v transform="$transform" '
+        function scan(transform_output,    i,j,k,c,esc,raw,value,nextc,ws,depth,route_ipifnonmatch,replace_value,child_label) {
+            depth=0; route_ipifnonmatch=(transform_output ? route_flag : 0); output=""
+            delete kind; delete label; delete key
+            for (i=1; i<=length(text); i++) {
+                c=substr(text,i,1)
+                if (c=="\"") {
+                    j=i+1; esc=0
+                    while (j<=length(text)) {
+                        c=substr(text,j,1)
+                        if (esc) esc=0
+                        else if (c=="\\") esc=1
+                        else if (c=="\"" ) break
+                        j++
+                    }
+                    if (j>length(text)) return 0
+                    raw=substr(text,i,j-i+1); value=substr(text,i+1,j-i-1)
+                    k=j+1
+                    while (k<=length(text) && substr(text,k,1) ~ /[[:space:]]/) k++
+                    nextc=substr(text,k,1)
+                    if (depth>0 && kind[depth]=="{" && nextc==":") {
+                        key[depth]=value
+                        output=output raw
+                    } else {
+                        replace_value=0
+                        if (depth==2 && label[depth]=="routing" && key[depth]=="domainStrategy" && value=="IPIfNonMatch")
+                            route_ipifnonmatch=1
+                        if (depth==2 && label[depth]=="dns" && key[depth]=="queryStrategy") {
+                            if (transform=="global" && value==from) replace_value=1
+                            if (transform=="restore" && value==from) replace_value=1
+                            if (transform=="routing" && route_ipifnonmatch && value==from) replace_value=1
+                        }
+                        if (transform!="routing" && transform!="none" && key[depth]=="domainStrategy" && value==from &&
+                            depth>=5 && label[depth]=="sockopt" && label[depth-1]=="streamSettings" &&
+                            label[depth-2]=="outbounds" && kind[depth-3]=="[" && label[depth-3]=="outbounds")
+                            replace_value=1
+                        if (replace_value) output=output "\"" to "\""
+                        else output=output raw
+                    }
+                    i=j
+                    continue
+                }
+                if (c=="{" || c=="[") {
+                    child_label=""
+                    if (depth>0) {
+                        if (kind[depth]=="{") child_label=key[depth]
+                        else child_label=label[depth]
+                    }
+                    depth++; kind[depth]=c; label[depth]=child_label; key[depth]=""
+                    output=output c
+                    continue
+                }
+                if (c=="}" || c=="]") {
+                    delete kind[depth]; delete label[depth]; delete key[depth]
+                    depth--; if (depth<0) return 0
+                    output=output c
+                    continue
+                }
+                output=output c
+            }
+            if (depth!=0) return 0
+            if (transform_output) printf "%s", output
+            else { result=(route_ipifnonmatch ? "yes" : "no") }
+            return 1
+        }
+        { text=text $0 "\n" }
+        END {
+            if (NR==0) exit 1
+            # Routing 策略可能位于 dns 之后，先全量判断，再执行定点替换。
+            if (scan(0)!=1) exit 1
+            route_flag=(result=="yes")
+            if (transform=="routing" && !route_flag) transform="none"
+            if (scan(1)!=1) exit 1
+        }
+    ' "$cfg" > "$tmp" 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null || true
+        xmg_error "解析或生成 Xray 策略配置失败，已保留原配置"
+        return 1
+    fi
+
+    if [ ! -s "$tmp" ] || ! _xmg_warp_preserve_file_mode "$cfg" "$tmp"; then
+        rm -f "$tmp" 2>/dev/null || true
+        xmg_error "无法安全写入 Xray 策略临时配置，已保留原配置"
+        return 1
+    fi
+    if ! mv -f "$tmp" "$cfg"; then
+        rm -f "$tmp" 2>/dev/null || true
+        xmg_error "替换 Xray 配置失败，已保留原配置"
+        return 1
     fi
     return 0
 }
 
-# 纯 Bash 零 sed -i 原子替换 queryStrategy / domainStrategy（兼容任意空白符并保留权限）
-_xmg_warp_json_swap_strategy() {
-    local cfg="$1"
-    local from_val="$2"
-    local to_val="$3"
-    local swap_domain="${4:-1}"
-
+# WARP 让纯 IPv6 主机获得隧道 IPv4 后，DNS / 出站策略必须与分流模式一致。
+_xmg_warp_relax_stack_strategy() {
+    local cfg="$1" mode="${2:-global}" v4="${3:-}"
     [ -f "$cfg" ] || return 0
-    local content=""
-    content="$(< "$cfg")" 2>/dev/null || return 0
+    xmg_warp_is_ipv6_only || return 0
+    [ -n "$v4" ] || return 0
 
-    local changed=0 re_q="" re_d=""
-    re_q='^(.*)"queryStrategy"[[:space:]]*:[[:space:]]*"'"$from_val"'"(.*)$'
-    while [[ "$content" =~ $re_q ]]; do
-        content="${BASH_REMATCH[1]}\"queryStrategy\": \"${to_val}\"${BASH_REMATCH[2]}"
-        changed=1
-    done
-
-    if [ "$swap_domain" = "1" ]; then
-        re_d='^(.*)"domainStrategy"[[:space:]]*:[[:space:]]*"'"$from_val"'"(.*)$'
-        while [[ "$content" =~ $re_d ]]; do
-            content="${BASH_REMATCH[1]}\"domainStrategy\": \"${to_val}\"${BASH_REMATCH[2]}"
-            changed=1
-        done
-    fi
-
-    [ "$changed" = "1" ] || return 0
-    local tmp="${cfg}.stack.$$"
-    if printf '%s
-' "$content" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
-        chmod --reference="$cfg" "$tmp" 2>/dev/null || true
-        mv -f "$tmp" "$cfg"
-    else
+    if [ "${XMG_WARP_NO_JQ:-0}" != "1" ] && command -v jq >/dev/null 2>&1; then
+        local tmp="${cfg}.stack.$$" jq_filter='
+            (if ($mode == "global" or ((.routing // {}).domainStrategy // "") == "IPIfNonMatch") and
+                ((.dns // {}).queryStrategy == "UseIPv6") then .dns.queryStrategy = "UseIP" else . end)
+            | (if (.dns // {}).servers then
+                if ([.dns.servers[] | select(tostring | test("2606:4700|2001:4860"))] | length) == 0 and
+                   ([.dns.servers[] | select(tostring | test("^https[+]local://(1[.]1[.]1[.]1|8[.]8[.]8[.]8)"))] | length) > 0
+                then .dns.servers = ["https+local://[2606:4700:4700::1111]/dns-query", "https+local://[2001:4860:4860::8888]/dns-query", "localhost"] else . end
+                else . end)
+            | (if $mode == "global" then (.outbounds // []) |= map(
+                if (((.streamSettings // {}).sockopt // {}).domainStrategy // "") == "UseIPv6"
+                then .streamSettings.sockopt.domainStrategy = "UseIP" else . end) else . end)
+        '
+        if jq --arg mode "$mode" "$jq_filter" "$cfg" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+            if _xmg_warp_preserve_file_mode "$cfg" "$tmp" && mv -f "$tmp" "$cfg"; then
+                if [ "$mode" = "global" ]; then
+                    xmg_info "已把 DNS/出站策略放开为 UseIP：WARP 隧道为纯 IPv6 主机提供了 IPv4 出口"
+                else
+                    xmg_info "已按 routing.domainStrategy 放开分流所需 DNS A 记录"
+                fi
+                return 0
+            fi
+            rm -f "$tmp" 2>/dev/null || true
+            xmg_error "无法保留 Xray 配置权限或替换策略，已保留原配置"
+            return 1
+        fi
         rm -f "$tmp" 2>/dev/null || true
+        xmg_error "jq 无法解析 Xray 配置，拒绝使用不安全的文本回退"
+        return 1
     fi
+
+    local swap_domain=1 swap_query=1
+    if [ "$mode" = "routing" ]; then swap_domain=0; fi
+    _xmg_warp_json_swap_strategy "$cfg" "UseIPv6" "UseIP" "$swap_domain" "$swap_query" || return 1
+    if [ "$mode" = "routing" ]; then
+        xmg_info "已按 routing.domainStrategy 放开分流所需 DNS A 记录"
+    else
+        xmg_info "已把 DNS/出站策略放开为 UseIP（WARP 隧道提供 IPv4 出口）"
+    fi
+    return 0
 }
 
 # 停用 WARP 后反向收紧：纯 IPv6 主机没有 IPv4 直连，必须回到 UseIPv6
@@ -2161,7 +2314,7 @@ _xmg_warp_restore_stack_strategy() {
     [ -f "$cfg" ] || return 0
     xmg_warp_is_ipv6_only || return 0
 
-    if command -v jq >/dev/null 2>&1; then
+    if [ "${XMG_WARP_NO_JQ:-0}" != "1" ] && command -v jq >/dev/null 2>&1; then
         local tmp="${cfg}.stack.$$"
         if jq '
             (if (.dns // {}).queryStrategy == "UseIP" then .dns.queryStrategy = "UseIPv6" else . end)
@@ -2170,15 +2323,23 @@ _xmg_warp_restore_stack_strategy() {
                 then .streamSettings.sockopt.domainStrategy = "UseIPv6"
                 else . end)
         ' "$cfg" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
-            chmod --reference="$cfg" "$tmp" 2>/dev/null || true
-            mv -f "$tmp" "$cfg"
+            if ! _xmg_warp_preserve_file_mode "$cfg" "$tmp"; then
+                rm -f "$tmp" 2>/dev/null || true
+                xmg_error "无法安全保留 Xray 配置权限，已取消策略更新"
+                return 1
+            fi
+            if ! mv -f "$tmp" "$cfg"; then
+                rm -f "$tmp" 2>/dev/null || true
+                xmg_error "替换 Xray 配置失败，已保留原配置"
+                return 1
+            fi
             xmg_info "已恢复 DNS/出站策略为 UseIPv6（宿主机无 IPv4 直连）"
             return 0
         fi
         rm -f "$tmp" 2>/dev/null || true
     fi
 
-    _xmg_warp_json_swap_strategy "$cfg" "UseIP" "UseIPv6" 1
+    _xmg_warp_json_swap_strategy "$cfg" "UseIP" "UseIPv6" 1 || return 1
     xmg_info "已恢复 DNS/出站策略为 UseIPv6（宿主机无 IPv4 直连）"
     return 0
 }
@@ -2186,6 +2347,11 @@ _xmg_warp_restore_stack_strategy() {
 # ===== 停用 Xray 原生 WireGuard 出站 =====
 
 xmg_warp_disable() {
+    local -A _warp_stage_before=()
+    if declare -p XMG_STATE_STAGE >/dev/null 2>&1; then
+        local _stage_key
+        for _stage_key in "${!XMG_STATE_STAGE[@]}"; do _warp_stage_before["$_stage_key"]="${XMG_STATE_STAGE[$_stage_key]}"; done
+    fi
     [ "${XMG_TEST_MODE:-0}" = "1" ] || xmg_require_root
     xmg_info "正在停用 Xray 原生 WireGuard (WARP) 出站..."
 
@@ -2205,11 +2371,15 @@ xmg_warp_disable() {
     # 服务被拉起后读的是另一份配置，表现为「改了却没生效，必须手工重启」
     [ -n "$xray_cfg" ] && export XMG_XRAY_CONFIG="$xray_cfg"
 
+    local bak="" txn_cfg="${xray_cfg}.warp-txn.$$" txn_state="${XMG_STATE_FILE}.warp-txn.$$" txn_env="${XMG_WARP_ENV_FILE}.warp-txn.$$"
+    local txn_cfg_existed txn_state_existed txn_env_existed
+    txn_cfg_existed="$(_xmg_warp_snapshot_file "$xray_cfg" "$txn_cfg")" || return 1
+    txn_state_existed="$(_xmg_warp_snapshot_file "$XMG_STATE_FILE" "$txn_state")" || { rm -f "$txn_cfg"; return 1; }
+    txn_env_existed="$(_xmg_warp_snapshot_file "$XMG_WARP_ENV_FILE" "$txn_env")" || { rm -f "$txn_cfg" "$txn_state"; return 1; }
+
     if [ -f "$xray_cfg" ]; then
-        local bak=""
         bak="$(_xmg_warp_backup_config "$xray_cfg")"
         [ -n "$bak" ] && xmg_info "已安全备份当前原始 Xray 配置至: $bak"
-
         local tmp_cfg="${xray_cfg}.tmp.$$.json"
         local removed_ok=0
 
@@ -2234,6 +2404,7 @@ EOF_DISABLE_JQ
                 rm -f "$jq_file" "$tmp_cfg" 2>/dev/null || true
                 xmg_error "解析 Xray 配置失败（文件可能已损坏或为空），已取消停用 WARP"
                 xmg_warn "请先执行 xray run -test -c $xray_cfg 检查配置，再重试"
+                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
                 return 1
             fi
         else
@@ -2249,6 +2420,7 @@ EOF_DISABLE_JQ
                 else
                     xmg_error "渲染 XMG 托管配置失败，取消停用"
                 fi
+                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
                 return 1
             fi
         fi
@@ -2264,7 +2436,11 @@ EOF_DISABLE_JQ
             fi
 
             # 停用后纯 IPv6 主机失去隧道 IPv4，策略要收回 UseIPv6
-            _xmg_warp_restore_stack_strategy "$tmp_cfg"
+            if ! _xmg_warp_restore_stack_strategy "$tmp_cfg"; then
+                rm -f "$tmp_cfg" 2>/dev/null || true
+                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+                return 1
+            fi
 
             if [ -n "$xray_bin" ] && [ -x "$xray_bin" ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; then
                 local test_out=""
@@ -2272,11 +2448,17 @@ EOF_DISABLE_JQ
                     xmg_error "Xray 内核校验新配置失败，取消停用 WARP:"
                     printf '%s\n' "$test_out" >&2
                     rm -f "$tmp_cfg" 2>/dev/null || true
+                    _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
                     return 1
                 fi
             fi
 
-            mv -f "$tmp_cfg" "$xray_cfg"
+            if ! _xmg_warp_preserve_file_mode "$xray_cfg" "$tmp_cfg" || ! mv -f "$tmp_cfg" "$xray_cfg"; then
+                rm -f "$tmp_cfg" 2>/dev/null || true
+                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+                xmg_error "发布 WARP 配置失败，已保留原配置"
+                return 1
+            fi
             local alt_cfg="${XMG_HOME:-/opt/xmg}/xray/config.json"
             if [ "$alt_cfg" != "$xray_cfg" ] && [ -d "$(dirname "$alt_cfg")" ]; then
                 cp -f "$xray_cfg" "$alt_cfg" 2>/dev/null || true
@@ -2285,13 +2467,15 @@ EOF_DISABLE_JQ
         else
             rm -f "$tmp_cfg" 2>/dev/null || true
             xmg_error "移除 warp-out 未成功，已保留原有状态（不写 state，避免状态谎报）"
+            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
             return 1
         fi
 
         # 首装时 state.env 可能尚不存在；commit_draft 自身会建目录与文件，
         # 跳过落盘会让下一次 proxy apply 按默认值把 WARP 重新渲染回来
-        if declare -F xmg_state_commit_draft >/dev/null 2>&1; then
-            xmg_state_commit_draft >/dev/null 2>&1 || true
+        if declare -F xmg_state_commit_draft >/dev/null 2>&1 && ! xmg_state_commit_draft >/dev/null 2>&1; then
+            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+            return 1
         fi
 
         if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ]; then
@@ -2306,7 +2490,11 @@ EOF_DISABLE_JQ
         fi
     fi
     # 走到这里说明配置已确实移除（或本来就没有），此刻才写停用标记
-    _xmg_warp_env_set "WARP_ENABLED=0"
+    _xmg_warp_env_set "WARP_ENABLED=0" || {
+        _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+        return 1
+    }
+    rm -f "$txn_cfg" "$txn_state" "$txn_env" 2>/dev/null || true
 
     xmg_info "Xray WARP 出站已关闭 (warp-out 已停用，已恢复直连出站)"
     return 0

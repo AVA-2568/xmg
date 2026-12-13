@@ -94,6 +94,39 @@ t_contains "proxy apply 后 warp-out 协议依然为 wireguard" "$CFG_AFTER_PROX
 STATE_AFTER_PROXY="$(cat "$XMG_STATE_FILE")"
 t_contains "proxy apply 后 state.env 依然保持 WARP_ENABLED=1" "$STATE_AFTER_PROXY" "WARP_ENABLED=1"
 
+# 配置落盘或状态写入失败都不能在菜单会话遗留暂存值；保留调用者预先暂存的键。
+_tps_fail_change() {
+    local fault="$1" operation="$2" expected="$3" rc=0
+    local cfg_before="" env_before="" state_before=""
+    cfg_before="$(< "$XMG_XRAY_CONFIG")"
+    env_before="$(< "$XMG_WARP_ENV_FILE")"
+    state_before="$(< "$XMG_STATE_FILE")"
+    xmg_state_stage PROXY_PUBLIC_HOST pending.example
+    mv() {
+        case "$fault:${!#}" in
+            "config:$XMG_XRAY_CONFIG"|"state:$XMG_STATE_FILE"|"env:$XMG_WARP_ENV_FILE") return 1 ;;
+        esac
+        command mv "$@"
+    }
+    if [ "$fault" = strategy ]; then
+        _xmg_warp_restore_stack_strategy() { return 1; }
+    fi
+    "$operation" >/dev/null 2>&1 || rc=$?
+    [ "$rc" = 1 ] && [ "$(< "$XMG_XRAY_CONFIG")" = "$cfg_before" ] &&
+        [ "$(< "$XMG_WARP_ENV_FILE")" = "$env_before" ] && [ "$(< "$XMG_STATE_FILE")" = "$state_before" ] &&
+        [ "$(xmg_state_get WARP_ENABLED)" = "$expected" ] && [ -z "${XMG_STATE_STAGE[WARP_ENABLED]+set}" ] &&
+        [ "${XMG_STATE_STAGE[PROXY_PUBLIC_HOST]:-}" = pending.example ] &&
+        ! compgen -G "$XMG_XRAY_CONFIG.tmp.*" >/dev/null
+}
+for _fault in strategy config state env; do
+    _rc=0
+    ( _tps_fail_change "$_fault" xmg_warp_disable 1 ) || _rc=$?
+    t_equals "停用失败原样保留配置、状态和原草稿：$_fault" "$_rc" 0
+    printf '%s\n' "$CFG_AFTER_PROXY" > "$XMG_XRAY_CONFIG"
+    printf '%s\n' "$STATE_AFTER_PROXY" > "$XMG_STATE_FILE"
+    printf 'WARP_ENABLED=1\nWARP_MODE=global\n' > "$XMG_WARP_ENV_FILE"
+done
+
 # 4. 停用 WARP (xmg_warp_disable) 并验证 state 与 config 联动
 t_assert "xmg_warp_disable 执行成功" xmg_warp_disable
 
@@ -114,3 +147,29 @@ t_not_contains "二次 apply 后依然不含 warp-out" "$CFG_AFTER_SECOND_PROXY"
 
 STATE_AFTER_SECOND_PROXY="$(cat "$XMG_STATE_FILE")"
 t_contains "二次 apply 后 state.env 依然为 WARP_ENABLED=0" "$STATE_AFTER_SECOND_PROXY" "WARP_ENABLED=0"
+
+for _fault in config state env; do
+    _rc=0
+    ( _tps_fail_change "$_fault" xmg_warp_enable 0 ) || _rc=$?
+    t_equals "启用失败原样保留配置、状态和原草稿：$_fault" "$_rc" 0
+    printf '%s\n' "$CFG_AFTER_SECOND_PROXY" > "$XMG_XRAY_CONFIG"
+    printf '%s\n' "$STATE_AFTER_SECOND_PROXY" > "$XMG_STATE_FILE"
+    printf 'WARP_ENABLED=0\nWARP_MODE=global\n' > "$XMG_WARP_ENV_FILE"
+done
+unset -f _tps_fail_change
+unset _rc _fault
+
+# 以原配置为准复制权限，不能以刚生成的临时文件为准。
+chmod 600 "$XMG_XRAY_CONFIG"
+_tps_mode="$(stat -c '%a' "$XMG_XRAY_CONFIG")"
+chmod() {
+    case "${2:-}" in "$XMG_XRAY_CONFIG".tmp.*.json) printf '%s\n' "$1" >> "$XMG_TMP/modes" ;; esac
+    command chmod "$@"
+}
+t_assert "权限回归：启用已有配置" xmg_warp_enable global
+t_equals "启用保留原配置权限" "$(stat -c '%a' "$XMG_XRAY_CONFIG")" "$_tps_mode"
+t_assert "权限回归：停用已有配置" xmg_warp_disable
+t_equals "停用保留原配置权限" "$(stat -c '%a' "$XMG_XRAY_CONFIG")" "$_tps_mode"
+t_equals "启用和停用均按源文件权限发布配置" "$(tail -n 2 "$XMG_TMP/modes" 2>/dev/null)" "$_tps_mode"$'\n'"$_tps_mode"
+unset -f chmod
+unset _tps_mode

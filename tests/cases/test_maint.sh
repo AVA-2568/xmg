@@ -64,18 +64,21 @@ t_equals "_xmg_uniq_pids 去重且无尾随空格" "$_uniq_dedup" "271 300"
 
 # 5. 回归测试：xmg_apt_find_lock_pids / xmg_apt_wait_lock 不误检无关进程，不自动强杀超时持锁进程
 _lock_tmp="$(mktemp -d)"
+mkdir -p "$_lock_tmp/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$_lock_tmp/bin/dpkg"
+chmod +x "$_lock_tmp/bin/dpkg"
 touch "$_lock_tmp/lock-frontend" "$_lock_tmp/lock"
-_pids_idle="$(XMG_APT_LOCK_FILES_OVERRIDE="$_lock_tmp/lock-frontend $_lock_tmp/lock" xmg_apt_find_lock_pids)"
+_pids_idle="$(PATH="$_lock_tmp/bin:$PATH" XMG_APT_LOCK_FILES_OVERRIDE="$_lock_tmp/lock-frontend $_lock_tmp/lock" xmg_apt_find_lock_pids)"
 t_equals "无锁状态下 xmg_apt_find_lock_pids 返回空串" "$_pids_idle" ""
 
 ( exec 9>"$_lock_tmp/lock-frontend"; sleep 10 ) &
 _holder_pid=$!
 sleep 0.2
-_pids_busy="$(XMG_APT_LOCK_FILES_OVERRIDE="$_lock_tmp/lock-frontend $_lock_tmp/lock" xmg_apt_find_lock_pids)"
+_pids_busy="$(PATH="$_lock_tmp/bin:$PATH" XMG_APT_LOCK_FILES_OVERRIDE="$_lock_tmp/lock-frontend $_lock_tmp/lock" xmg_apt_find_lock_pids)"
 t_equals "真实持锁进程被精准检出" "$_pids_busy" "$_holder_pid"
 
 _wait_rc=0
-_wait_out="$(XMG_APT_LOCK_FILES_OVERRIDE="$_lock_tmp/lock-frontend $_lock_tmp/lock" xmg_apt_wait_lock 1 2>&1)" || _wait_rc=$?
+_wait_out="$(PATH="$_lock_tmp/bin:$PATH" XMG_APT_LOCK_FILES_OVERRIDE="$_lock_tmp/lock-frontend $_lock_tmp/lock" xmg_apt_wait_lock 1 2>&1)" || _wait_rc=$?
 t_equals "持锁超时返回非 0" "$_wait_rc" "1"
 t_contains "持锁超时仅警告不强杀" "$_wait_out" "交由 apt 原生锁等待继续处理"
 t_assert "持锁超时后真实持锁进程未被强杀" kill -0 "$_holder_pid"

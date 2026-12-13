@@ -88,6 +88,7 @@ if [ -z "${XMG_TUNE_NOFILE:-}" ]; then
     unset _xmg_tune_mb
 fi
 XMG_TUNE_SWAPFILE="${XMG_TUNE_SWAPFILE:-/swapfile}"
+XMG_TUNE_FSTAB="${XMG_TUNE_FSTAB:-/etc/fstab}"
 XMG_BACKUP_DIR="${XMG_BACKUP_DIR:-${XMG_HOME:-/opt/xmg}/backups}"
 
 # DNS 默认预设（境外优先：本面板多部署于海外服务器，阿里 DNS 直连延迟高）
@@ -1998,7 +1999,7 @@ xmg_tune_swap_create() {
     }
     mb="$final_mb"
 
-    xmg_tune_backup_file /etc/fstab || true
+    xmg_tune_backup_file "$XMG_TUNE_FSTAB" || true
 
     xmg_info "创建 ${mb}MB Swap: $XMG_TUNE_SWAPFILE"
 
@@ -2036,8 +2037,8 @@ xmg_tune_swap_create() {
         return 0
     fi
 
-    if ! grep -q "^$XMG_TUNE_SWAPFILE " /etc/fstab; then
-        printf '%s none swap sw 0 0\n' "$XMG_TUNE_SWAPFILE" >> /etc/fstab
+    if ! grep -q "^$XMG_TUNE_SWAPFILE " "$XMG_TUNE_FSTAB"; then
+        printf '%s none swap sw 0 0\n' "$XMG_TUNE_SWAPFILE" >> "$XMG_TUNE_FSTAB"
     fi
 
     local swap_swappiness
@@ -2049,7 +2050,7 @@ vm.swappiness = $swap_swappiness
 EOF
     xmg_tune_sysctl_apply "$XMG_TUNE_SYSCTL_SWAP_CONF"
 
-    xmg_info "Swap 创建完成（已持久化到 /etc/fstab）"
+    xmg_info "Swap 创建完成（已持久化到 $XMG_TUNE_FSTAB）"
     grep -F "$XMG_TUNE_SWAPFILE" /proc/swaps 2>/dev/null || xmg_tune_swap_show
 }
 
@@ -2067,7 +2068,7 @@ xmg_tune_swap_remove() {
     fi
 
     swapoff "$XMG_TUNE_SWAPFILE" 2>/dev/null || true
-    if [ -w /etc/fstab ] && [ -r /etc/fstab ]; then
+    if [ -w "$XMG_TUNE_FSTAB" ] && [ -r "$XMG_TUNE_FSTAB" ]; then
         local _fstab_tmp="" _fl=""
         _fstab_tmp="$(mktemp)" || _fstab_tmp=""
         if [ -n "$_fstab_tmp" ]; then
@@ -2076,8 +2077,8 @@ xmg_tune_swap_remove() {
                     "$XMG_TUNE_SWAPFILE "[*]|"$XMG_TUNE_SWAPFILE	"*|"$XMG_TUNE_SWAPFILE "*) continue ;;
                 esac
                 printf '%s\n' "$_fl" >> "$_fstab_tmp"
-            done < /etc/fstab
-            cat "$_fstab_tmp" > /etc/fstab 2>/dev/null || true
+            done < "$XMG_TUNE_FSTAB"
+            cat "$_fstab_tmp" > "$XMG_TUNE_FSTAB" 2>/dev/null || true
             rm -f "$_fstab_tmp" 2>/dev/null || true
         fi
     fi

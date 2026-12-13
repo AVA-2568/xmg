@@ -1506,7 +1506,25 @@ _xmg_proxy_reality_is_gfw_blocked_domain() {
     return 1
 }
 
-# ===== 检测域名是否套了 Cloudflare / Akamai / Fastly / CloudFront 等共享 CDN（防偷流量与特征暴露） =====
+# ===== 检测域名是否属于中国大陆 .cn 域（违反 REALITY 官方「国外网站 / 禁止回国流量」最低标准） =====
+# 返回 0 = 命中 .cn / .中国 域名（禁止作为伪装目标），1 = 未命中
+_xmg_proxy_reality_is_cn_domain() {
+    local d="${1:-}"
+    d="${d%%,*}"
+    d="${d%%:*}"
+    d="${d//[[:space:]]/}"
+    d="${d,,}"
+    d="${d%.}"
+    [ -n "$d" ] || return 1
+    case "$d" in
+        cn|*.cn|xn--fiqs8s|*.xn--fiqs8s|xn--fiqz9s|*.xn--fiqz9s)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# ===== 检测域名是否套了 Cloudflare / Akamai / Fastly / CloudFront / EdgeOne 等共享 CDN（防偷流量与特征暴露） =====
 # 返回 0 = 命中共享 CDN（不符合无 CDN 要求），1 = 未检测到共享 CDN 响应头
 _xmg_proxy_reality_is_cdn_headers() {
     local hdrs="${1:-}" _hl="" _hlow=""
@@ -1515,7 +1533,7 @@ _xmg_proxy_reality_is_cdn_headers() {
         _hlow="${_hl,,}"
         _hlow="${_hlow%$'\r'}"
         case "$_hlow" in
-            cf-ray:*|cf-cache-status:*|cf-edge-cache:*|x-amz-cf-id:*|x-amz-cf-pop:*|x-fastly-request-id:*|fastly-restarts:*|x-akamai-*|akamai-*|x-cdn:*|x-sucuri-id:*|x-sucuri-cache:*|x-iinfo:*|x-vercel-id:*|x-nf-request-id:*|x-azure-ref:*|x-msedge-ref:*|cdn-pullzone:*|x-edge-location:*)
+            cf-ray:*|cf-cache-status:*|cf-edge-cache:*|cf-mitigated:*|x-amz-cf-id:*|x-amz-cf-pop:*|x-fastly-request-id:*|fastly-restarts:*|x-akamai-*|akamai-*|x-cdn:*|x-cdn-forward:*|x-sucuri-id:*|x-sucuri-cache:*|x-iinfo:*|x-vercel-id:*|x-nf-request-id:*|x-azure-ref:*|x-msedge-ref:*|cdn-pullzone:*|cdn-cache-control:*|x-edge-location:*|eo-*|x-edgeone-*|x-cache-lookup:*|x-nws-log-uuid:*|x-oss-*|x-swift-*|ali-swift-*|x-hw:*|fly-request-id:*|x-bunny-*|x-qc-pop:*)
                 return 0
                 ;;
             x-served-by:*)
@@ -1525,10 +1543,18 @@ _xmg_proxy_reality_is_cdn_headers() {
                     cache-*) return 0 ;;
                 esac
                 ;;
+            x-cache:*|x-cache-hits:*)
+                local _xc="${_hlow#*:}"
+                case "$_xc" in
+                    *cloudfront*|*fastly*|*akamai*|*cloudflare*|*bunny*|*cdn77*|*edgeone*|*aliyun*|*tencent*)
+                        return 0
+                        ;;
+                esac
+                ;;
             via:*)
                 local _via="${_hlow#via:}"
                 case "$_via" in
-                    *cloudfront*|*akamai*|*fastly*|*cloudflare*|*bunnycdn*|*keycdn*|*cdn77*|*imperva*|*incapsula*)
+                    *cloudfront*|*akamai*|*fastly*|*cloudflare*|*bunnycdn*|*keycdn*|*cdn77*|*imperva*|*incapsula*|*edgeone*|*stackpath*|*edgio*)
                         return 0
                         ;;
                 esac
@@ -1537,7 +1563,7 @@ _xmg_proxy_reality_is_cdn_headers() {
                 local _sv="${_hlow#server:}"
                 _sv="${_sv#"${_sv%%[![:space:]]*}"}"
                 case "$_sv" in
-                    cloudflare*|cloudfront*|akamaighost*|akamainetstorage*|bunnycdn*|cdn77*|keycdn*|sucuri*|gcore*|imperva*|incapsula*|netlify*|vercel*|ecacc*|ecd*)
+                    cloudflare*|cloudfront*|akamaighost*|akamainetstorage*|bunny*|cdn77*|keycdn*|sucuri*|gcore*|imperva*|incapsula*|netlify*|vercel*|ecacc*|ecd*|edgeone*|quic.cloud*|cdnetworks*|wswebcdn*|chinacache*|wangsu*|stackpath*|edgio*|fly/*)
                         return 0
                         ;;
                 esac
@@ -1547,16 +1573,146 @@ _xmg_proxy_reality_is_cdn_headers() {
     return 1
 }
 
-# 查询本机或目标 IP 的国家代码（2 位大写，如 JP / SG / HK / US）
-_xmg_proxy_ip_country() {
+# 检测 IP 所属 ASN / Org 是否为明确商业共享 CDN（不误伤独立云厂商与高校科研网）
+# 返回 0 = 命中共享 CDN ASN/Org，1 = 未命中
+_xmg_proxy_reality_is_cdn_org() {
+    local org="${1:-}"
+    [ -n "$org" ] || return 1
+    local low="${org,,}"
+    if [[ "$low" =~ (^|[^a-z0-9])as(13335|54113|20940|16625|35994|200325|60068|19551|30148|199524|15133|33438|22822)([^0-9]|$) ]]; then
+        return 0
+    fi
+    case "$low" in
+        *cloudflare*|*fastly*|*akamai*|*bunny*|*cdn77*|*imperva*|*incapsula*|*sucuri*|*gcore*|*g-core*|*stackpath*|*edgio*|*edgecast*|*highwinds*|*cloudfront*|*edgeone*|*quic.cloud*|*cdnetworks*|*chinacache*|*wangsu*|*cachefly*|*keycdn*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# 可选 DNS CNAME 共享 CDN 后缀检测（仅非 XMG_TEST_MODE 且本机存在 dig/host/nslookup 时执行）
+# 返回 0 = 命中 CDN CNAME，1 = 未命中或跳过
+_xmg_proxy_reality_is_cdn_cname() {
+    local d="${1:-}"
+    d="${d%%,*}"
+    d="${d%%:*}"
+    d="${d//[[:space:]]/}"
+    d="${d,,}"
+    d="${d%.}"
+    [ -n "$d" ] || return 1
+    [ "${XMG_TEST_MODE:-0}" = "1" ] && return 1
+
+    local cname_raw="" _line="" _targets=""
+    if command -v dig >/dev/null 2>&1; then
+        cname_raw="$(dig +short +time=2 +tries=1 CNAME "$d" 2>/dev/null || true)"
+        _targets="$cname_raw"
+    elif command -v host >/dev/null 2>&1; then
+        cname_raw="$(host -W 2 -t CNAME "$d" 2>/dev/null || true)"
+        while IFS= read -r _line; do
+            _line="${_line%$'\r'}"
+            _line="${_line%"${_line##*[![:space:]]}"}"
+            case "${_line,,}" in
+                *"is an alias for "*)
+                    _targets+="${_line##* }"$'\n'
+                    ;;
+            esac
+        done <<< "$cname_raw"
+    elif command -v nslookup >/dev/null 2>&1; then
+        if [ "$(type -t nslookup 2>/dev/null)" != "function" ] && command -v timeout >/dev/null 2>&1; then
+            cname_raw="$(timeout 2 nslookup -type=CNAME "$d" </dev/null 2>/dev/null || true)"
+        else
+            cname_raw="$(nslookup -type=CNAME "$d" </dev/null 2>/dev/null || true)"
+        fi
+        while IFS= read -r _line; do
+            _line="${_line%$'\r'}"
+            case "${_line,,}" in
+                *"canonical name ="*)
+                    _targets+="${_line##*=}"$'\n'
+                    ;;
+            esac
+        done <<< "$cname_raw"
+    else
+        return 1
+    fi
+
+    [ -n "$_targets" ] || return 1
+    local _t=""
+    while IFS= read -r _t; do
+        _t="${_t//[[:space:]]/}"
+        _t="${_t,,}"
+        _t="${_t%.}"
+        [ -n "$_t" ] || continue
+        case "$_t" in
+            *.cloudflare.net|*.cloudflare.com|*.cloudfront.net|*.fastly.net|*.fastlylb.net|*.b-cdn.net|*.cdn77.org|*.gcdn.co|*.kxcdn.com)
+                return 0
+                ;;
+            *.akamaiedge.net|*.akamai.net|*.akamaized.net|*.edgekey.net|*.edgesuite.net|*.srip.net|*.incapdns.net|*.impervadns.net|*.sucuridns.com)
+                return 0
+                ;;
+            *.azureedge.net|*.azurefd.net|*.trafficmanager.net|*.stackpathdns.com|*.edgecastcdn.net|*.quic.cloud|*.netlify.app|*.vercel-dns.com|*.fly.dev)
+                return 0
+                ;;
+            *.cdn.dnsv1.com|*.kunlun*.com|*.alikunlun.com|*.cdngslb.com|*.aliyunddos*.com|*.cdnhwc*.com|*.wswebcdn.com|*.wscdns.com|*.chinacache.net|*.edgeone*)
+                return 0
+                ;;
+        esac
+    done <<< "$_targets"
+    return 1
+}
+
+# ===== REALITY 伪装目标大流量特征评估 =====
+# 返回 0 = 命中内置精选池或高校/科研/官方开源镜像大流量特征；1 = 普通自定义域名（提示确认，不阻断合法独立源站）
+_xmg_proxy_reality_traffic_profile() {
+    local d="${1:-}"
+    d="${d%%,*}"
+    d="${d%%:*}"
+    d="${d//[[:space:]]/}"
+    d="${d,,}"
+    d="${d%.}"
+    [ -n "$d" ] || { printf '未知\n'; return 1; }
+
+    local _reg="" _cand=""
+    for _reg in JP SG HK US; do
+        while IFS= read -r _cand; do
+            [ -n "$_cand" ] || continue
+            if [ "$d" = "${_cand,,}" ]; then
+                printf '大流量特征显著 (内置精选无 CDN 开源镜像源，具备单连接大文件长连接特征)\n'
+                return 0
+            fi
+        done < <(_xmg_proxy_reality_pool_for_region "$_reg")
+    done
+
+    case "$d" in
+        *.edu|*.edu.*|*.ac.jp|*.ac.uk|*.ac.kr|*.riken.jp|*.wide.ad.jp|*.cern.ch)
+            printf '大流量特征显著 (高校/科研机构源站，符合大流量长连接特征)\n'
+            return 0
+            ;;
+        mirror.*|mirrors.*|ftp.*|archive.*|releases.*|download.*|downloads.*|pkg.*|repo.*|distfiles.*|cdimage.*)
+            printf '大流量特征显著 (软件镜像/大文件分发源站，符合大流量长连接特征)\n'
+            return 0
+            ;;
+        *.debian.org|*.ubuntu.com|*.fedoraproject.org|*.archlinux.org|*.pkgbuild.com|*.alpinelinux.org|*.gentoo.org|*.opensuse.org|*.centos.org|*.rockylinux.org|*.almalinux.org|*.gnu.org|*.apache.org|*.python.org|*.nodejs.org|*.rust-lang.org|*.golang.org|*.xtom.com|*.xtom.jp|*.xtom.hk|*.xtom.com.hk|*.xtom.de|*.xtom.nl|*.freedif.org|*.osuosl.org)
+            printf '大流量特征显著 (官方发行版或独立镜像站，符合大流量长连接特征)\n'
+            return 0
+            ;;
+    esac
+
+    printf '普通自定义域名 (未命中已知大流量镜像特征；若为合法独立企业站可正常使用，请确认源站具备长连接大带宽特征)\n'
+    return 1
+}
+
+# 单次查询本机或目标 IP 的国家代码与 ASN/Org（输出: "<CC>|<ORG>"）
+_xmg_proxy_ip_meta() {
     local ip="${1:-}"
     if [ -z "$ip" ] && [ -n "${XMG_MOCK_VPS_COUNTRY:-}" ]; then
         local _mcc="${XMG_MOCK_VPS_COUNTRY//[[:space:]]/}"
         _mcc="${_mcc^^}"
-        [[ "$_mcc" =~ ^[A-Z]{2}$ ]] && printf '%s\n' "$_mcc"
+        [[ "$_mcc" =~ ^[A-Z]{2}$ ]] && printf '%s|\n' "$_mcc"
         return 0
     fi
-    [ "${XMG_TEST_MODE:-0}" = "1" ] && return 0
+    if [ "${XMG_TEST_MODE:-0}" = "1" ] && [ "${XMG_ALLOW_TEST_PROBE:-0}" != "1" ]; then
+        return 0
+    fi
     command -v curl >/dev/null 2>&1 || return 0
 
     local -a fam_args=()
@@ -1566,25 +1722,56 @@ _xmg_proxy_ip_country() {
         fam_args=(-4)
     fi
 
-    local cc="" _t_out="" _t_line=""
-    if [ -n "$ip" ]; then
-        cc="$(curl "${fam_args[@]}" -sSL --connect-timeout 2 --max-time 3 "https://ipinfo.io/${ip}/country" 2>/dev/null || true)"
-        cc="${cc//[[:space:]]/}"
-        cc="${cc^^}"
-    else
+    local cc="" org="" _t_out="" _t_line="" _json_raw="" _trimmed=""
+    if [ -z "$ip" ]; then
         _t_out="$(curl "${fam_args[@]}" -sSL --connect-timeout 2 --max-time 3 "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null || true)"
         while IFS= read -r _t_line; do
+            _t_line="${_t_line%$'\r'}"
             case "$_t_line" in
                 loc=*) cc="${_t_line#loc=}"; cc="${cc//[[:space:]]/}"; cc="${cc^^}"; break ;;
             esac
         done <<< "$_t_out"
-        if ! [[ "$cc" =~ ^[A-Z]{2}$ ]]; then
-            cc="$(curl "${fam_args[@]}" -sSL --connect-timeout 2 --max-time 3 "https://ipinfo.io/country" 2>/dev/null || true)"
-            cc="${cc//[[:space:]]/}"
-            cc="${cc^^}"
+    fi
+    if ! [[ "$cc" =~ ^[A-Z]{2}$ ]]; then
+        local _ip_path="${ip:+${ip}/}"
+        _json_raw="$(curl "${fam_args[@]}" -sSL --connect-timeout 2 --max-time 3 "https://ipinfo.io/${_ip_path}json" 2>/dev/null || true)"
+        _json_raw="${_json_raw//$'\r'/}"
+        if [[ "$_json_raw" =~ \"country\"[[:space:]]*:[[:space:]]*\"([A-Za-z]{2})\" ]]; then
+            cc="${BASH_REMATCH[1]^^}"
+        fi
+        if [[ "$_json_raw" =~ \"org\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then
+            org="${BASH_REMATCH[1]}"
+            org="${org//$'\n'/ }"
+            org="${org//|/ }"
+        fi
+        if [ -z "$cc" ]; then
+            _trimmed="${_json_raw//[[:space:]]/}"
+            _trimmed="${_trimmed^^}"
+            if [[ "$_trimmed" =~ ^[A-Z]{2}$ ]]; then
+                cc="$_trimmed"
+            elif [[ "$_json_raw" != HTTP/* ]] && [[ "$_json_raw" != *\"error\"* ]] && [[ "$_json_raw" != *\"bogon\"* ]]; then
+                _trimmed="$(curl "${fam_args[@]}" -sSL --connect-timeout 2 --max-time 3 "https://ipinfo.io/${_ip_path}country" 2>/dev/null || true)"
+                _trimmed="${_trimmed//[[:space:]]/}"
+                _trimmed="${_trimmed^^}"
+                [[ "$_trimmed" =~ ^[A-Z]{2}$ ]] && cc="$_trimmed"
+            fi
         fi
     fi
-    [[ "$cc" =~ ^[A-Z]{2}$ ]] && printf '%s\n' "$cc"
+    if [[ "$cc" =~ ^[A-Z]{2}$ ]] || [ -n "$org" ]; then
+        [[ "$cc" =~ ^[A-Z]{2}$ ]] || cc=""
+        printf '%s|%s\n' "$cc" "$org"
+    fi
+    return 0
+}
+
+# 查询本机或目标 IP 的国家代码（2 位大写，如 JP / SG / HK / US）
+_xmg_proxy_ip_country() {
+    local ip="${1:-}" meta="" cc="" org=""
+    meta="$(_xmg_proxy_ip_meta "$ip")"
+    if [ -n "$meta" ]; then
+        IFS='|' read -r cc org <<< "$meta"
+        [[ "$cc" =~ ^[A-Z]{2}$ ]] && printf '%s\n' "$cc"
+    fi
     return 0
 }
 
@@ -1602,19 +1789,27 @@ _xmg_proxy_reality_should_sync_dest() {
 }
 
 # 校验单个候选域名是否满足 XTLS/REALITY 官方标准：
-# 1) TLSv1.3 + HTTP/2 (h2)
-# 2) HTTP 2xx 非跳转（拒绝 301/302/307/308 跳转站与 4xx/5xx 异常站）
-# 3) 无共享 CDN 响应头
-# 4) 若本机有 openssl，额外校验 X25519 密钥交换与有效短证书链（<= 3 层）
-# 合规时输出 "<appconnect_ms>|<remote_ip>" 并返回 0；否则返回 1
+# 1) 非被墙高危域且非 .cn / CN 国内域（国外网站最低标准）
+# 2) TLSv1.3 + HTTP/2 (h2)
+# 3) HTTP 2xx 非跳转（拒绝 301/302/307/308 跳转站与 4xx/5xx 异常站）
+# 4) 无共享 CDN 响应头 / ASN-Org / DNS CNAME
+# 5) 若本机有 openssl，额外校验 X25519 密钥交换、ALPN h2、有效短证书链（<= 3 层），并记录 OCSP Stapling 加分项
+# 合规时输出 "<appconnect_ms>|<remote_ip>|<has_ocsp>" 并返回 0；否则返回 1
 _xmg_proxy_reality_probe_domain() {
     local d="${1:-}"
     [ -n "$d" ] || return 1
+    _XMG_LAST_PROBE_IP=""
+    _XMG_LAST_PROBE_CC=""
+    _XMG_LAST_PROBE_ORG=""
+
     if _xmg_proxy_reality_is_gfw_blocked_domain "$d"; then
         return 1
     fi
+    if _xmg_proxy_reality_is_cn_domain "$d"; then
+        return 1
+    fi
     if [ "${XMG_TEST_MODE:-0}" = "1" ] && [ "${XMG_ALLOW_TEST_PROBE:-0}" != "1" ]; then
-        printf '20|\n'
+        printf '20||0\n'
         return 0
     fi
     command -v curl >/dev/null 2>&1 || return 1
@@ -1649,12 +1844,33 @@ _xmg_proxy_reality_probe_domain() {
     if _xmg_proxy_reality_is_cdn_headers "$hdrs"; then
         return 1
     fi
+    if _xmg_proxy_reality_is_cdn_cname "$d"; then
+        return 1
+    fi
+
+    local ip_meta="" ip_cc="" ip_org=""
+    if [ -n "$rip" ]; then
+        ip_meta="$(_xmg_proxy_ip_meta "$rip" 2>/dev/null || true)"
+        if [ -n "$ip_meta" ]; then
+            IFS='|' read -r ip_cc ip_org <<< "$ip_meta"
+        fi
+        if [ "$ip_cc" = "CN" ]; then
+            return 1
+        fi
+        if _xmg_proxy_reality_is_cdn_org "$ip_org"; then
+            return 1
+        fi
+        _XMG_LAST_PROBE_IP="$rip"
+        _XMG_LAST_PROBE_CC="$ip_cc"
+        _XMG_LAST_PROBE_ORG="$ip_org"
+    fi
 
     local ms=""
     ms="$(_xmg_proxy_sec_to_ms "$rtt")" || return 1
 
-    # 若系统存在 openssl，补齐官方要求的 X25519 曲线 + 证书有效性 + 短证书链（<= 3 层）实测
+    # 若系统存在 openssl，补齐官方要求的 X25519 曲线 + ALPN h2 + OCSP Stapling + 证书有效性 + 短证书链（<= 3 层）实测
     # 直连 curl 已解析的 remote_ip（IPv6 自动加方括号），保证与本机单栈策略 100% 一致
+    local has_ocsp=0
     if command -v openssl >/dev/null 2>&1; then
         local ssl_target="${d}:443"
         if [ -n "$rip" ]; then
@@ -1664,21 +1880,39 @@ _xmg_proxy_reality_probe_domain() {
                 ssl_target="${rip}:443"
             fi
         fi
-        local ssl_out="" has_conn=0 has_tls13=0 has_x25519=0 cert_ok=0 chain_len=0 _sl=""
-        local -a ssl_cmd=(openssl s_client -tls1_3 -groups X25519 -alpn h2 -servername "$d" -connect "$ssl_target")
-        if command -v timeout >/dev/null 2>&1; then
-            ssl_out="$(timeout 3 "${ssl_cmd[@]}" </dev/null 2>/dev/null || true)"
-        else
-            ssl_out="$("${ssl_cmd[@]}" </dev/null 2>/dev/null || true)"
+        local ssl_out="" has_conn=0 has_tls13=0 has_x25519=0 has_alpn_line=0 has_alpn_h2=0 cert_ok=0 chain_len=0 _sl=""
+        local -a _ssl_prefix=()
+        if [ "$(type -t openssl 2>/dev/null)" != "function" ] && command -v timeout >/dev/null 2>&1; then
+            _ssl_prefix=(timeout 3)
         fi
+        local _st_flag=""
+        for _st_flag in "-status" ""; do
+            local -a ssl_cmd=(openssl s_client -tls1_3 -groups X25519 -alpn h2 -verify 3 -verify_return_error -verify_hostname "$d" -showcerts)
+            [ -n "$_st_flag" ] && ssl_cmd+=("$_st_flag")
+            ssl_cmd+=(-servername "$d" -connect "$ssl_target")
+            ssl_out="$("${_ssl_prefix[@]}" "${ssl_cmd[@]}" </dev/null 2>&1 || true)"
+            if [[ "$ssl_out" != *"CONNECTED("* ]] && [[ "$ssl_out" == *"unknown option"* || "$ssl_out" == *"Unrecognized"* || "$ssl_out" == *"unrecognized"* || "$ssl_out" == *"Usage:"* ]]; then
+                continue
+            fi
+            break
+        done
+        ssl_out="${ssl_out//$'\r'/}"
         if [ -n "$ssl_out" ]; then
             while IFS= read -r _sl; do
+                _sl="${_sl%"${_sl##*[![:space:]]}"}"
                 case "$_sl" in
                     CONNECTED\(*) has_conn=1 ;;
                     *"Protocol"*"TLSv1.3"*|*"New, TLSv1.3,"*) has_tls13=1 ;;
-                    *"Temp Key:"*"X25519"*|*"X25519MLKEM768"*) has_x25519=1 ;;
+                    *"Temp Key:"*"X25519"*|*"Negotiated TLS1.3 group:"*"X25519"*|*"X25519MLKEM768"*) has_x25519=1 ;;
+                    *"ALPN protocol:"*)
+                        has_alpn_line=1
+                        case "$_sl" in
+                            *"ALPN protocol: h2") has_alpn_h2=1 ;;
+                        esac
+                        ;;
+                    *"OCSP Response Status: successful"*) has_ocsp=1 ;;
                     *"Verify return code: 0 (ok)"*) cert_ok=1 ;;
-                    [[:space:]][0-9]*[[:space:]]s:*)
+                    *"-----BEGIN CERTIFICATE-----"*)
                         chain_len=$((chain_len + 1))
                         ;;
                 esac
@@ -1686,29 +1920,41 @@ _xmg_proxy_reality_probe_domain() {
             # 仅在确实建立 TLS 连接后严格判定（避免老版本 openssl 不认 -groups 参数时误杀全部合法站）
             if [ "$has_conn" = "1" ]; then
                 [ "$has_tls13" = "1" ] && [ "$has_x25519" = "1" ] && [ "$cert_ok" = "1" ] || return 1
-                if [ "$chain_len" -gt 3 ]; then
+                if [ "$has_alpn_line" = "1" ] && [ "$has_alpn_h2" != "1" ]; then
+                    return 1
+                fi
+                if [ "$chain_len" -lt 1 ] || [ "$chain_len" -gt 3 ]; then
                     return 1
                 fi
             fi
         fi
     fi
 
-    printf '%s|%s\n' "$ms" "$rip"
+    printf '%s|%s|%s\n' "$ms" "$rip" "$has_ocsp"
     return 0
 }
 
 _xmg_proxy_reality_warn_if_cdn() {
     local domain="${1:-}"
     [ -n "$domain" ] || return 0
-    [ "${XMG_TEST_MODE:-0}" = "1" ] && return 0
+    if [ "${XMG_TEST_MODE:-0}" = "1" ] && [ "${XMG_ALLOW_TEST_PROBE:-0}" != "1" ]; then
+        return 0
+    fi
     command -v curl >/dev/null 2>&1 || return 0
 
     local d_one="${domain%%,*}"
     d_one="${d_one%%:*}"
+    d_one="${d_one#"${d_one%%[![:space:]]*}"}"
+    d_one="${d_one%"${d_one##*[![:space:]]}"}"
     if _xmg_proxy_reality_is_gfw_blocked_domain "$d_one"; then
         xmg_warn "检测到 REALITY 伪装域名 $d_one 属于中国大陆常见被墙/GFW SNI 阻断域名！"
         xmg_warn "风险提示: ClientHello SNI 为明文，使用被墙域名会导致客户端握手直接被重置断连，建议改用 --reality-sni auto"
     fi
+    if _xmg_proxy_reality_is_cn_domain "$d_one"; then
+        xmg_warn "检测到 REALITY 伪装域名 $d_one 属于中国大陆 .cn 域名，违反 REALITY 官方「国外网站 / 禁止回国流量」最低标准！"
+        xmg_warn "风险提示: 禁止使用国内域名作为伪装目标，建议改用 --reality-sni auto"
+    fi
+
     local -a fam_args=()
     if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
         fam_args=(-6)
@@ -1736,8 +1982,37 @@ _xmg_proxy_reality_warn_if_cdn() {
         return 0
     fi
 
-    if _xmg_proxy_reality_is_cdn_headers "$hdrs"; then
-        xmg_warn "检测到 REALITY 伪装域名 $d_one 套用了共享 CDN（Cloudflare/Akamai/Fastly/CloudFront 等）！"
+    local is_cdn=0
+    if _xmg_proxy_reality_is_cdn_headers "$hdrs" || _xmg_proxy_reality_is_cdn_cname "$d_one"; then
+        is_cdn=1
+    fi
+
+    if [ -n "$remote_ip" ]; then
+        local vps_cc="" dst_meta="" dst_cc="" dst_org="" vps_reg="" dst_reg=""
+        vps_cc="$(_xmg_proxy_ip_country "")"
+        dst_meta="$(_xmg_proxy_ip_meta "$remote_ip" 2>/dev/null || true)"
+        if [ -n "$dst_meta" ]; then
+            IFS='|' read -r dst_cc dst_org <<< "$dst_meta"
+        fi
+        [ -n "$dst_cc" ] || dst_cc="$(_xmg_proxy_ip_country "$remote_ip" 2>/dev/null || true)"
+        if _xmg_proxy_reality_is_cdn_org "$dst_org"; then
+            is_cdn=1
+        fi
+        if [ "$is_cdn" -eq 1 ]; then
+            xmg_warn "检测到 REALITY 伪装域名 $d_one 套用了共享 CDN（响应头/CNAME/ASN: ${dst_org:-共享边缘节点}）！"
+            xmg_warn "风险提示: 共享 CDN 域名存在被他人蹭流量或指纹异常风险，建议改用 --reality-sni auto 自动优选无 CDN 独立源站"
+        fi
+        if [ "$dst_cc" = "CN" ]; then
+            xmg_warn "检测到 REALITY 伪装目标 $d_one 解析 IP ($remote_ip) 归属中国大陆 (CN)，违反 REALITY 官方「国外网站 / 禁止回国流量」最低标准，请更换境外源站或 --reality-sni auto"
+        elif [ -n "$vps_cc" ] && [ -n "$dst_cc" ]; then
+            vps_reg="$(_xmg_proxy_reality_region_key "$vps_cc")"
+            dst_reg="$(_xmg_proxy_reality_region_key "$dst_cc")"
+            if [ "$dst_cc" != "$vps_cc" ] && [ "$dst_reg" != "$vps_reg" ]; then
+                xmg_warn "检测到伪装目标 $d_one ($dst_cc/$dst_reg) 与本机推荐地区池 ($vps_reg, VPS=$vps_cc) 不一致，建议改用 --reality-sni auto 匹配同区无 CDN 大流量源站"
+            fi
+        fi
+    elif [ "$is_cdn" -eq 1 ]; then
+        xmg_warn "检测到 REALITY 伪装域名 $d_one 套用了共享 CDN（Cloudflare/Akamai/Fastly/CloudFront/EdgeOne 等）！"
         xmg_warn "风险提示: 共享 CDN 域名存在被他人蹭流量或指纹异常风险，建议改用 --reality-sni auto 自动优选无 CDN 独立源站"
     fi
 
@@ -1749,19 +2024,14 @@ _xmg_proxy_reality_warn_if_cdn() {
         xmg_warn "检测到伪装域名 $d_one 未协商 HTTP/2 (当前: $ver)，不符合 REALITY 官方 TLSv1.3 + H2 建议"
     fi
 
-    if [ -n "$remote_ip" ]; then
-        local vps_cc="" dst_cc="" vps_reg=""
-        vps_cc="$(_xmg_proxy_ip_country "")"
-        dst_cc="$(_xmg_proxy_ip_country "$remote_ip")"
-        vps_reg="$(_xmg_proxy_reality_region_key "$vps_cc")"
-        if [ -n "$vps_cc" ] && [ -n "$dst_cc" ] && [ "$dst_cc" != "$vps_reg" ]; then
-            xmg_warn "检测到伪装目标 $d_one ($dst_cc) 与本机推荐地区池 ($vps_reg, VPS=$vps_cc) 不一致，建议改用 --reality-sni auto 匹配同区无 CDN 大流量源站"
-        fi
+    local traffic_msg=""
+    if ! traffic_msg="$(_xmg_proxy_reality_traffic_profile "$d_one" 2>/dev/null)"; then
+        xmg_warn "流量特征提示: $d_one 属于${traffic_msg}；如需内置高流量独立镜像可使用 --reality-sni auto"
     fi
 }
 
 # 细分 REALITY 域名探测失败原因：
-# 输出: gfw_blocked | cdn | redirect_or_http | no_tls13_h2 | timeout
+# 输出: gfw_blocked | cn_domestic | cdn | redirect_or_http | no_tls13_h2 | timeout
 _xmg_proxy_reality_probe_reason() {
     local d="${1:-}"
     d="${d%%,*}"
@@ -1771,6 +2041,10 @@ _xmg_proxy_reality_probe_reason() {
 
     if _xmg_proxy_reality_is_gfw_blocked_domain "$d"; then
         printf 'gfw_blocked\n'
+        return 0
+    fi
+    if _xmg_proxy_reality_is_cn_domain "$d"; then
+        printf 'cn_domestic\n'
         return 0
     fi
 
@@ -1805,9 +2079,24 @@ _xmg_proxy_reality_probe_reason() {
         meta="${meta#__XMG_META__:}"
         local ver="" code="" rtt="" rip=""
         IFS='|' read -r ver code rtt rip <<< "$meta"
-        if _xmg_proxy_reality_is_cdn_headers "$hdrs"; then
+        if _xmg_proxy_reality_is_cdn_headers "$hdrs" || _xmg_proxy_reality_is_cdn_cname "$d"; then
             printf 'cdn\n'
             return 0
+        fi
+        if [ -n "$rip" ]; then
+            local ip_meta="" ip_cc="" ip_org=""
+            ip_meta="$(_xmg_proxy_ip_meta "$rip" 2>/dev/null || true)"
+            if [ -n "$ip_meta" ]; then
+                IFS='|' read -r ip_cc ip_org <<< "$ip_meta"
+            fi
+            if [ "$ip_cc" = "CN" ]; then
+                printf 'cn_domestic\n'
+                return 0
+            fi
+            if _xmg_proxy_reality_is_cdn_org "$ip_org"; then
+                printf 'cdn\n'
+                return 0
+            fi
         fi
         if [ -n "$code" ] && [ "$code" != "000" ]; then
             if [ "$ver" != "2" ] && [ "$ver" != "2.0" ]; then
@@ -1874,17 +2163,24 @@ _xmg_proxy_reality_probe_one_line() {
     fi
 
     local probe_res="" probe_rc=0
+    _XMG_LAST_PROBE_IP=""
+    _XMG_LAST_PROBE_CC=""
+    _XMG_LAST_PROBE_ORG=""
     if probe_res="$(_xmg_proxy_reality_probe_domain "$d" 2>/dev/null)"; then
         probe_rc=0
     else
         probe_rc=$?
     fi
     if [ "$probe_rc" -eq 0 ] && [ -n "$probe_res" ]; then
-        local ms="" rip="" cc=""
-        IFS='|' read -r ms rip <<< "$probe_res"
+        local ms="" rip="" has_ocsp="" cc=""
+        IFS='|' read -r ms rip has_ocsp <<< "$probe_res"
         [[ "$ms" =~ ^[0-9]+$ ]] || ms=0
         if [ -n "$rip" ]; then
-            cc="$(_xmg_proxy_ip_country "$rip" 2>/dev/null || true)"
+            if [ "${_XMG_LAST_PROBE_IP:-}" = "$rip" ] && [ -n "${_XMG_LAST_PROBE_CC:-}" ]; then
+                cc="$_XMG_LAST_PROBE_CC"
+            else
+                cc="$(_xmg_proxy_ip_country "$rip" 2>/dev/null || true)"
+            fi
         fi
         [ -n "$cc" ] || cc="$region_key"
         printf '%s|1|%s|%s|ok\n' "$d" "$ms" "$cc"
@@ -1967,10 +2263,15 @@ xmg_proxy_reality_probe_pool() {
 }
 
 _xmg_proxy_reality_pick_from_pool_probe() {
-    local rk="$1"
-    local best_exact="" best_exact_ms=999999
+    local rk="$1" vps_cc="${2:-}"
+    vps_cc="${vps_cc//[[:space:]]/}"
+    vps_cc="${vps_cc^^}"
+    [ -n "$vps_cc" ] || vps_cc="$rk"
+
+    local best_country="" best_country_ms=999999
+    local best_region="" best_region_ms=999999
     local best_pool="" best_pool_ms=999999
-    local _line="" d="" ok="" ms="" cc="" reason="" d_low=""
+    local _line="" d="" ok="" ms="" cc="" reason="" d_low="" cc_up="" cc_reg=""
     while IFS= read -r _line; do
         [ -n "$_line" ] || continue
         IFS='|' read -r d ok ms cc reason <<< "$_line"
@@ -1979,18 +2280,30 @@ _xmg_proxy_reality_pick_from_pool_probe() {
         d_low="${d_low%.}"
         [ -z "${_excl_map[$d_low]+set}" ] || continue
         [ "$ok" = "1" ] || continue
+        cc_up="${cc//[[:space:]]/}"
+        cc_up="${cc_up^^}"
+        [ "$cc_up" = "CN" ] && continue
         [[ "$ms" =~ ^[0-9]+$ ]] || ms=999998
+
+        if [ -n "$vps_cc" ] && [ "$cc_up" = "$vps_cc" ] && [ "$ms" -lt "$best_country_ms" ]; then
+            best_country_ms="$ms"
+            best_country="$d"
+        fi
+        cc_reg="$(_xmg_proxy_reality_region_key "$cc_up")"
+        if [ "$cc_reg" = "$rk" ] && [ "$ms" -lt "$best_region_ms" ]; then
+            best_region_ms="$ms"
+            best_region="$d"
+        fi
         if [ "$ms" -lt "$best_pool_ms" ]; then
             best_pool_ms="$ms"
             best_pool="$d"
         fi
-        if [ "$cc" = "$rk" ] && [ "$ms" -lt "$best_exact_ms" ]; then
-            best_exact_ms="$ms"
-            best_exact="$d"
-        fi
     done < <(xmg_proxy_reality_probe_pool "$rk")
-    if [ -n "$best_exact" ]; then
-        printf '%s\n' "$best_exact"
+    if [ -n "$best_country" ]; then
+        printf '%s\n' "$best_country"
+        return 0
+    elif [ -n "$best_region" ]; then
+        printf '%s\n' "$best_region"
         return 0
     elif [ -n "$best_pool" ]; then
         printf '%s\n' "$best_pool"
@@ -2010,6 +2323,12 @@ xmg_proxy_reality_auto_target() {
     local vps_cc="" region_key=""
     if [ -n "$region_override" ]; then
         region_key="$(_xmg_proxy_reality_region_key "$region_override")"
+        local _rov_trim="${region_override//[[:space:]]/}"
+        if [[ "$_rov_trim" =~ ^[A-Za-z]{2}$ ]]; then
+            vps_cc="${_rov_trim^^}"
+        else
+            vps_cc="$region_key"
+        fi
     else
         if [ -z "${XMG_NET_IPV4:-}" ] || [ -z "${XMG_NET_IPV6:-}" ]; then
             if declare -F xmg_detect_network >/dev/null 2>&1; then
@@ -2071,7 +2390,7 @@ xmg_proxy_reality_auto_target() {
 
     local _picked=""
     for _r in "${region_order[@]}"; do
-        if _picked="$(_xmg_proxy_reality_pick_from_pool_probe "$_r")" && [ -n "$_picked" ]; then
+        if _picked="$(_xmg_proxy_reality_pick_from_pool_probe "$_r" "$vps_cc")" && [ -n "$_picked" ]; then
             printf '%s\n' "$_picked"
             return 0
         fi
@@ -2108,24 +2427,65 @@ xmg_proxy_reality_check_domain() {
         return 1
     fi
 
+    if _xmg_proxy_reality_is_cn_domain "$d"; then
+        printf '域名检测: %s -> 不合规 (cn_domestic)\n' "$d"
+        printf '  详情: .cn 域名违反 REALITY 官方「国外网站 / 禁止回国流量」最低标准，禁止作为伪装目标\n'
+        return 1
+    fi
+
     if [ -n "${XMG_MOCK_REALITY_CHECK_FAIL:-}" ] && [ "${XMG_MOCK_REALITY_CHECK_FAIL}" != "0" ]; then
         printf '域名检测: %s -> 不合规 (模拟验真失败: %s)\n' "$d" "$XMG_MOCK_REALITY_CHECK_FAIL"
         printf '  详情: 目标未通过 TLSv1.3 / HTTP/2 / 无共享 CDN 校验\n'
         return 1
     fi
 
+    local traffic_msg=""
+    traffic_msg="$(_xmg_proxy_reality_traffic_profile "$d" 2>/dev/null || true)"
+
     if [ "${XMG_TEST_MODE:-0}" = "1" ] && [ "${XMG_ALLOW_TEST_PROBE:-0}" != "1" ]; then
-        printf '域名检测: %s -> 合规 (测试模式跳过外网探测；格式与 GFW 黑名单校验通过)\n' "$d"
+        printf '域名检测: %s -> 合规 (测试模式跳过外网探测；格式、GFW 与 .cn 校验通过)\n' "$d"
+        printf '  流量特征: %s\n' "${traffic_msg:-未知}"
         return 0
     fi
 
     local probe_out=""
+    _XMG_LAST_PROBE_IP=""
+    _XMG_LAST_PROBE_CC=""
+    _XMG_LAST_PROBE_ORG=""
     if probe_out="$(_xmg_proxy_reality_probe_domain "$d" 2>/dev/null)" && [ -n "$probe_out" ]; then
-        local ms="" rip="" cc=""
-        IFS='|' read -r ms rip <<< "$probe_out"
-        [ -n "$rip" ] && cc="$(_xmg_proxy_ip_country "$rip" 2>/dev/null || true)"
-        printf '域名检测: %s -> 合规 (TLSv1.3 + HTTP/2 + X25519 + HTTP 2xx + 无共享 CDN)\n' "$d"
-        printf '  延迟: %sms | 解析IP: %s | 地区: %s\n' "${ms:-0}" "${rip:-unknown}" "${cc:-unknown}"
+        local ms="" rip="" has_ocsp="" cc="" vps_cc="" vps_reg="" dst_reg="" reg_match="" ocsp_txt=""
+        IFS='|' read -r ms rip has_ocsp <<< "$probe_out"
+        [ "$has_ocsp" = "1" ] || has_ocsp="0"
+        if [ -n "$rip" ]; then
+            if [ "${_XMG_LAST_PROBE_IP:-}" = "$rip" ] && [ -n "${_XMG_LAST_PROBE_CC:-}" ]; then
+                cc="$_XMG_LAST_PROBE_CC"
+            else
+                cc="$(_xmg_proxy_ip_country "$rip" 2>/dev/null || true)"
+            fi
+        fi
+        vps_cc="$(_xmg_proxy_ip_country "" 2>/dev/null || true)"
+        if [ -z "$cc" ] || [ -z "$vps_cc" ]; then
+            reg_match="未知 (本机:${vps_cc:-unknown} / 目标:${cc:-unknown})"
+        else
+            vps_reg="$(_xmg_proxy_reality_region_key "$vps_cc")"
+            dst_reg="$(_xmg_proxy_reality_region_key "$cc")"
+            if [ "$cc" = "$vps_cc" ]; then
+                reg_match="同国一致 (VPS=${vps_cc} / 目标=${cc})"
+            elif [ "$dst_reg" = "$vps_reg" ]; then
+                reg_match="同区匹配 (VPS=${vps_cc}->${vps_reg} / 目标=${cc}->${dst_reg})"
+            else
+                reg_match="跨区不一致 (VPS=${vps_cc}->${vps_reg} / 目标=${cc}->${dst_reg})"
+            fi
+        fi
+        if [ "$has_ocsp" = "1" ]; then
+            ocsp_txt="支持 OCSP Stapling (加分项)"
+        else
+            ocsp_txt="未检测到 OCSP Stapling (可选, 不影响合规)"
+        fi
+        printf '域名检测: %s -> 合规 (TLSv1.3 + HTTP/2 + X25519 + HTTP 2xx + 非 CN + 无共享 CDN)\n' "$d"
+        printf '  延迟: %sms | 解析IP: %s | 地区: %s | 地区匹配度: %s\n' "${ms:-0}" "${rip:-unknown}" "${cc:-unknown}" "$reg_match"
+        printf '  OCSP Stapling: %s\n' "$ocsp_txt"
+        printf '  流量特征: %s\n' "${traffic_msg:-未知}"
         return 0
     fi
 
@@ -2135,9 +2495,10 @@ xmg_proxy_reality_check_domain() {
     printf '域名检测: %s -> 不合规 (%s)\n' "$d" "$reason"
     case "$reason" in
         gfw_blocked)      printf '  详情: 命中被墙高危/GFW SNI 阻断黑名单\n' ;;
-        cdn)              printf '  详情: 检测到共享 CDN 响应头（Cloudflare/Akamai/Fastly/CloudFront 等），不符合无 CDN 要求\n' ;;
+        cn_domestic)      printf '  详情: 域名或解析 IP 归属中国大陆 (CN)，违反 REALITY 官方「国外网站 / 禁止回国流量」最低标准\n' ;;
+        cdn)              printf '  详情: 检测到共享 CDN 特征（响应头 / ASN-Org / DNS CNAME），不符合无 CDN 要求\n' ;;
         redirect_or_http) printf '  详情: HTTP 状态码非 2xx（存在跳转或错误响应，不符合 REALITY 官方非跳转建议）\n' ;;
-        no_tls13_h2)      printf '  详情: 未满足 TLSv1.3 + HTTP/2 + X25519 + 短证书链(<=3层) 标准\n' ;;
+        no_tls13_h2)      printf '  详情: 未满足 TLSv1.3 + HTTP/2 (h2) + X25519 + 有效短证书链(<=3层) 标准\n' ;;
         *)                printf '  详情: 连接超时或 TLS 握手不可达\n' ;;
     esac
     return 1

@@ -118,5 +118,28 @@ for _pf in "$_PROJ_ROOT/xmg" "$_PROJ_ROOT/install.sh" "$_PROJ_ROOT"/lib/*.sh; do
 done
 t_equals "生产代码网络请求超时保护全覆盖" "$_no_to_hits" ""
 
-_raw_cr_hits="$(LC_ALL=C grep -rl $'\r' "$_PROJ_ROOT/xmg" "$_PROJ_ROOT/install.sh" "$_PROJ_ROOT/lib/" "$_PROJ_ROOT/tests/cases/" 2>/dev/null || true)"
+_cr_char=$'\r'
+_raw_cr_hits=""
+_t_file_has_cr() {
+    local _cr_file="$1" _cr_line=""
+    while IFS= read -r _cr_line || [ -n "$_cr_line" ]; do
+        case "$_cr_line" in
+            *"$_cr_char"*) return 0 ;;
+        esac
+    done < "$_cr_file"
+    return 1
+}
+for _cr_file in "$_PROJ_ROOT/xmg" "$_PROJ_ROOT/install.sh"; do
+    if _t_file_has_cr "$_cr_file"; then
+        _raw_cr_hits="${_raw_cr_hits:+$_raw_cr_hits$'\n'}$_cr_file"
+    fi
+done
+while IFS= read -r -d '' _cr_file; do
+    if _t_file_has_cr "$_cr_file"; then
+        _raw_cr_hits="${_raw_cr_hits:+$_raw_cr_hits$'\n'}$_cr_file"
+    fi
+done < <(find "$_PROJ_ROOT/lib" "$_PROJ_ROOT/tests/cases" -type f -print0 2>/dev/null)
+unset -f _t_file_has_cr
+unset _cr_char _cr_file _cr_line
+
 t_equals "生产与测试脚本零裸CR控制字符" "$_raw_cr_hits" ""

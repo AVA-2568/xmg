@@ -187,6 +187,9 @@ t_equals "磁盘充裕时保持请求的 Swap 尺寸" "$_calc_ok" "1024"
 # ------------------------------------------------------------------
 SWAP_TEST_FILE="$XMG_TMP/test_swapfile"
 XMG_TUNE_SWAPFILE="$SWAP_TEST_FILE"
+XMG_TUNE_FSTAB="$XMG_TMP/fstab"
+XMG_BACKUP_DIR="$XMG_TMP/backup"
+: > "$XMG_TUNE_FSTAB"
 XMG_MOCK_DISK_AVAIL_MB=5000
 
 # 模拟容器内 swapon 被宿主机拒绝
@@ -201,6 +204,8 @@ _swap_rc=0
 printf '512M\n' | xmg_tune_swap_create >/dev/null 2>&1 || _swap_rc=$?
 t_equals "受限容器 swapon 失败平滑返回 0 不中断" "$_swap_rc" "0"
 t_assert "swapon 失败后已清理临时 swapfile" [ ! -f "$SWAP_TEST_FILE" ]
+
+t_assert "swapon 失败不写入挂载表" [ ! -s "$XMG_TUNE_FSTAB" ]
 
 # 恢复桩函数与清理
 eval "$_orig_root" 2>/dev/null || unset -f xmg_require_root

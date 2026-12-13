@@ -41,7 +41,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/AVA-2568/xmg/main/install.sh
   - 215MB 极小内存直接放行安装并自适应抑制策略；
   - 控制台「3. 内核与 Xray 服务」支持按当前机型重同步三系统运行时与自适应 `bufferSize`。
 - **代理方案配置与 REALITY 域名引擎 (`xmg proxy`)**（6 项精简面板 + 独立属性编辑器 + 幂等 CLI）：
-  - **VLESS + XHTTP + REALITY**：免证书方案，同时下发官方字段 `target` 与兼容别名 `dest`、`serverNames` / `privateKey` / `shortIds`；内置 `xmg proxy reality-sni [list|next|set|check]` 与交互式「更换 REALITY 伪装域名」面板，覆盖 JP/SG/HK/US 四区无 CDN 大流量独立源站测速池，自动拦截 GFW SNI 黑名单与共享 CDN 响应头，验真 TLSv1.3 + HTTP/2 + X25519 + 短证书链（`<=3` 层）+ HTTP 2xx，支持 `--region` / `--dest` / `--force` / `--enable` 及 `apply --exclude`；切换 SNI 时自动保护自定义 `dest`（仅在跟随旧主 SNI 时联动更新）；UUID 与 X25519 密钥对均支持自动生成，`xmg proxy link reality` 输出标准 `vless://` 链接（`security=reality` + `pbk` / `sid` / `spx`）。
+  - **VLESS + XHTTP + REALITY**：免证书方案，同时下发官方字段 `target` 与兼容别名 `dest`、`serverNames` / `privateKey` / `shortIds`；内置 `xmg proxy reality-sni [list|next|set|check]` 与交互式「更换 REALITY 伪装域名」面板，覆盖 JP/SG/HK/US 四区无 CDN 大流量独立源站测速池（同国优先 > 同区 > 跨区兜底），自动拦截 GFW SNI 黑名单、`.cn`/`CN` 国内目标（符合官方「国外网站」最低标准）与共享 CDN（响应头 + ASN/Org + DNS CNAME），验真 TLSv1.3 + HTTP/2 (`h2`) + X25519（兼容 OpenSSL 3.2+）+ 短证书链（`<=3` 层）+ HTTP 2xx，并展示 OCSP Stapling 加分项、地区匹配度与大流量特征评估；支持 `--region` / `--dest` / `--force` / `--enable` 及 `apply --exclude`；切换 SNI 时自动保护自定义 `dest`（仅在跟随旧主 SNI 时联动更新）；UUID 与 X25519 密钥对均支持自动生成，`xmg proxy link reality` 输出标准 `vless://` 链接（`security=reality` + `pbk` / `sid` / `spx`）。
   - **VLESS + XHTTP + TLS**：严格遵循最新官方规范（`"network": "xhttp"`、默认 `mode: "auto"`，可选 `auto`/`packet-up`/`stream-up`/`stream-one`）；注入 `"rejectUnknownSni": true` 防源站探测；出站显式声明 `domainStrategy` 闭环内置 DoH；UUID 留空自动生成；向导/编辑卡片将 ACME/自签证书操作延迟到最终保存时生效，并提示切勿将 Cloudflare CDN 小黄云域名填入全局 `PROXY_PUBLIC_HOST` 以免污染并行 REALITY 链接。
   - **SOCKS5**：公网或本地入口，`auth: password` 认证（密码至少 8 位且不可与用户名相同），支持 `127.0.0.1` / `0.0.0.0` 监听及 `--socks-udp on|off` UDP 转发开关；状态概览与链接摘要密码严格脱敏为 `****`（明文仅通过 `xmg proxy export` 或高级菜单导出 `state.export.env` 查看）。
   - **多协议并行与端口防冲突**：三种入站可同时启用共存，交互向导/编辑自动检测已启用端口冲突并推荐空闲端口；支持 `--buffer-size auto|<KB>` 自适应设置 `policy.levels.0.bufferSize`（`4/32/128/512` KB）；状态批处理经单一两阶段原子事务落盘；应用后如防火墙已启用但存在未放行代理端口，自动提示一键同步放行。
@@ -94,7 +94,7 @@ xmg proxy menu                        # 进入 6 项精简节点代理管理面�
 xmg proxy reality-sni list [--region JP|SG|HK|US]                        # 列出地区候选池与实时延迟/可用性
 xmg proxy reality-sni next [--region JP|SG|HK|US] [--enable]            # 自动切换至同区下一个可用源（自动排除当前 SNI）
 xmg proxy reality-sni set <domain|auto> [--dest <host:port>] [--region JP|SG|HK|US] [--force] [--enable]
-xmg proxy reality-sni check <domain>                                     # 只读验真（GFW 黑名单 / 无 CDN / TLSv1.3+H2+X25519 / HTTP 2xx）
+xmg proxy reality-sni check <domain>                                     # 只读验真（GFW/.cn 拦截 / 无 CDN / TLSv1.3+H2+X25519 / OCSP / 地区与大流量评估）
 
 # 内核与服务生命周期
 xmg core status
