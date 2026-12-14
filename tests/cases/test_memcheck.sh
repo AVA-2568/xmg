@@ -24,23 +24,23 @@ else
 fi
 
 # ------------------------------------------------------------------
-# MemAvailable 优先（用测试文件作为 seam，不依赖真机 /proc）
+# MemAvailable 优先（用测试文件作为 seam，不依赖真机 /proc 或宿主 cgroup）
 # ------------------------------------------------------------------
 printf 'MemTotal: 2048 kB\nMemAvailable: 1048576 kB\n' > "$XMG_TMP/mi_avail"
-_mb="$(XMG_MEMINFO_FILE="$XMG_TMP/mi_avail" xmg_mem_available_mb)"
+_mb="$(XMG_MEMINFO_FILE="$XMG_TMP/mi_avail" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" xmg_mem_available_mb)"
 t_equals "MemAvailable 优先并换算为 MB" "$_mb" "1024"
 
 # ------------------------------------------------------------------
 # 无 MemAvailable 时回退 MemFree+Buffers+Cached
 # ------------------------------------------------------------------
 printf 'MemTotal: 4096 kB\nMemFree: 1024 kB\nBuffers: 512 kB\nCached: 512 kB\n' > "$XMG_TMP/mi_free"
-_mb="$(XMG_MEMINFO_FILE="$XMG_TMP/mi_free" xmg_mem_available_mb)"
+_mb="$(XMG_MEMINFO_FILE="$XMG_TMP/mi_free" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" xmg_mem_available_mb)"
 t_equals "回退 MemFree+Buffers+Cached" "$_mb" "2"
 
 # ------------------------------------------------------------------
 # 无 /proc 且无 free：返回 1，绝不报错崩掉
 # ------------------------------------------------------------------
-XMG_MEMINFO_FILE="$XMG_TMP/no-such-meminfo" PATH=/nonexistent xmg_mem_available_mb >/dev/null 2>&1
+XMG_MEMINFO_FILE="$XMG_TMP/no-such-meminfo" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" PATH=/nonexistent xmg_mem_available_mb >/dev/null 2>&1
 t_equals "无 /proc 且无 free 时返回 1" "$?" "1"
 
 # ------------------------------------------------------------------
@@ -52,7 +52,7 @@ free() {
         '               total        used        free      shared  buff/cache   available' \
         'Mem:           1024         100         800           0         124         900'
 }
-_mb="$(XMG_MEMINFO_FILE="$XMG_TMP/no-such-meminfo" xmg_mem_available_mb 2>/dev/null)"
+_mb="$(XMG_MEMINFO_FILE="$XMG_TMP/no-such-meminfo" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" xmg_mem_available_mb 2>/dev/null)"
 t_equals "无 /proc 时回退到 free" "$_mb" "900"
 unset -f free
 
@@ -60,16 +60,16 @@ unset -f free
 # 阈值判定：不足告警返回 1，充足返回 0（仅告警，不阻断安装）
 # ------------------------------------------------------------------
 printf 'MemTotal: 2048 kB\nMemAvailable: 102400 kB\n' > "$XMG_TMP/mi_low"
-XMG_MEMINFO_FILE="$XMG_TMP/mi_low" XMG_MEM_CHECK_MB=999999 xmg_core_memcheck >/dev/null 2>&1
+XMG_MEMINFO_FILE="$XMG_TMP/mi_low" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" XMG_MEM_CHECK_MB=999999 xmg_core_memcheck >/dev/null 2>&1
 t_equals "内存低于阈值时返回 1" "$?" "1"
 
-XMG_MEMINFO_FILE="$XMG_TMP/mi_low" XMG_MEM_CHECK_MB=1 xmg_core_memcheck >/dev/null 2>&1
+XMG_MEMINFO_FILE="$XMG_TMP/mi_low" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" XMG_MEM_CHECK_MB=1 xmg_core_memcheck >/dev/null 2>&1
 t_equals "内存充足时返回 0" "$?" "0"
 
-XMG_MEMINFO_FILE="$XMG_TMP/mi_low" xmg_core_memcheck 999999 >/dev/null 2>&1
+XMG_MEMINFO_FILE="$XMG_TMP/mi_low" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" xmg_core_memcheck 999999 >/dev/null 2>&1
 t_equals "阈值可由参数覆盖" "$?" "1"
 
-XMG_MEMINFO_FILE="$XMG_TMP/no-such-meminfo" PATH=/nonexistent xmg_core_memcheck >/dev/null 2>&1
+XMG_MEMINFO_FILE="$XMG_TMP/no-such-meminfo" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" PATH=/nonexistent xmg_core_memcheck >/dev/null 2>&1
 t_equals "无法读取内存时不阻断（返回 0）" "$?" "0"
 
 # ------------------------------------------------------------------

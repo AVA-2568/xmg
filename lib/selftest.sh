@@ -225,26 +225,39 @@ _st_check_files() {
 _st_check_core() {
     _st_section "内核与配置"
 
-    local bin=""
+    local bin="" has_resolver=0
     if declare -F xmg_xray_get_bin >/dev/null 2>&1; then
+        has_resolver=1
         bin="$(xmg_xray_get_bin 2>/dev/null || true)"
     elif declare -F xmg_xray_binary >/dev/null 2>&1; then
+        has_resolver=1
         bin="$(xmg_xray_binary 2>/dev/null || true)"
+    elif [ -n "${XMG_XRAY_BIN_OVERRIDE:-}" ]; then
+        has_resolver=1
+        [ -x "$XMG_XRAY_BIN_OVERRIDE" ] && bin="$XMG_XRAY_BIN_OVERRIDE"
+    elif [ -n "${XMG_XRAY_BIN:-}" ] && [ "$XMG_XRAY_BIN" != "/usr/local/bin/xray" ]; then
+        has_resolver=1
+        [ -x "$XMG_XRAY_BIN" ] && bin="$XMG_XRAY_BIN"
     fi
-    # 允许返回裸命令名（走 PATH），统一解析为绝对路径
+    # 允许返回裸命令名（走 PATH），统一解析为绝对路径；若已由专用函数判定缺失则不回退宿主默认路径
     case "$bin" in
-        '') bin="/usr/local/bin/xray" ;;
+        '')
+            if [ "$has_resolver" -eq 0 ]; then
+                bin="${XMG_XRAY_BIN:-/usr/local/bin/xray}"
+            fi
+            ;;
         */*) ;;
         *) bin="$(command -v "$bin" 2>/dev/null || echo "/usr/local/bin/xray")" ;;
     esac
 
-    if [ -x "$bin" ]; then
+    if [ -n "$bin" ] && [ -x "$bin" ]; then
         _st_pass "内核已安装: $bin ($("$bin" version 2>/dev/null | head -n 1 || echo 版本未知))"
     else
+        local display_bin="${bin:-${XMG_XRAY_BIN_OVERRIDE:-${XMG_XRAY_BIN:-/usr/local/bin/xray}}}"
         # 只装框架、内核后装是受支持的中间态：install.sh 只落框架，内核走 xmg core install。
         # 这里判 FAIL 会让全新安装必然一片红，把真正的适配问题淹掉。
         XMG_SELFTEST_CORE_ABSENT=1
-        _st_warn "Xray 内核尚未安装: $bin（执行 xmg core install 后再自检）"
+        _st_warn "Xray 内核尚未安装: $display_bin（执行 xmg core install 后再自检）"
         return 0
     fi
 
@@ -283,7 +296,13 @@ _st_check_service() {
 
     if xmg_init_use_systemd_units; then
         local unit=""
-        for unit in "/etc/systemd/system/${svc}.service" "/lib/systemd/system/${svc}.service" "/usr/lib/systemd/system/${svc}.service"; do
+        local -a _st_units=()
+        if [ -n "${XMG_SYSTEMD_DIR:-}" ]; then
+            _st_units=("${XMG_SYSTEMD_DIR}/${svc}.service")
+        else
+            _st_units=("/etc/systemd/system/${svc}.service" "/lib/systemd/system/${svc}.service" "/usr/lib/systemd/system/${svc}.service")
+        fi
+        for unit in "${_st_units[@]}"; do
             [ -f "$unit" ] && break || unit=""
         done
         if [ -n "$unit" ]; then

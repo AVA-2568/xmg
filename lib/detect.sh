@@ -286,6 +286,23 @@ xmg_mem_available_mb() {
     local kb="" mb="" _k="" _v="" _rest=""
     local _avail="" _free=0 _buf=0 _cached=0 _saw_fbc=0
 
+    # 未显式指定自定义 meminfo 时，MOCK_MEM_TOTAL_* 同样代表测试注入的可用内存上限，
+    # 避免宿主 /proc/meminfo 与 /sys/fs/cgroup 将 mock 总内存打回宿主机残余值。
+    if [ "${XMG_MEMINFO_FILE:-/proc/meminfo}" = "/proc/meminfo" ]; then
+        if [ -n "${MOCK_MEM_TOTAL_KB:-}" ]; then
+            kb="${MOCK_MEM_TOTAL_KB//[!0-9]/}"
+            case "$kb" in ''|*[!0-9]*) kb=0 ;; esac
+            printf '%s' "$((kb / 1024))"
+            return 0
+        fi
+        if [ -n "${MOCK_MEM_TOTAL_MB:-}" ]; then
+            mb="${MOCK_MEM_TOTAL_MB//[!0-9]/}"
+            case "$mb" in ''|*[!0-9]*) mb=0 ;; esac
+            printf '%s' "$mb"
+            return 0
+        fi
+    fi
+
     if [ -r "$XMG_MEMINFO_FILE" ]; then
         while IFS=': ' read -r _k _v _rest; do
             case "$_k" in

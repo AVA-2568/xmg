@@ -184,7 +184,7 @@ MemAvailable:     262144 kB
 Buffers:           16384 kB
 Cached:            65536 kB
 EOF_MI
-t_equals "纯 Bash xmg_mem_available_mb 优先取 MemAvailable (256MB)"     "$(XMG_MEMINFO_FILE="$_fake_meminfo" xmg_mem_available_mb)" "256"
+t_equals "纯 Bash xmg_mem_available_mb 优先取 MemAvailable (256MB)"     "$(XMG_MEMINFO_FILE="$_fake_meminfo" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" xmg_mem_available_mb)" "256"
 
 cat > "$_fake_meminfo" <<'EOF_MI2'
 MemTotal:         524288 kB
@@ -192,7 +192,7 @@ MemFree:           65536 kB
 Buffers:           16384 kB
 Cached:            50000 kB
 EOF_MI2
-t_equals "纯 Bash xmg_mem_available_mb 无 MemAvailable 时回退 Free+Buffers+Cached (128MB)"     "$(XMG_MEMINFO_FILE="$_fake_meminfo" xmg_mem_available_mb)" "128"
+t_equals "纯 Bash xmg_mem_available_mb 无 MemAvailable 时回退 Free+Buffers+Cached (128MB)"     "$(XMG_MEMINFO_FILE="$_fake_meminfo" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" xmg_mem_available_mb)" "128"
 
 # 验证单次内存读取版 _xmg_warp_get_account_vars
 export XMG_WARP_ACCOUNT_FILE="$XMG_TMP/acc_v242.json"

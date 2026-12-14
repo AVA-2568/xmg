@@ -56,6 +56,8 @@ export XMG_HOME="$_TE_SAVED_HOME"
 export XMG_LIB_DIR="$_TE_SAVED_LIB_DIR"
 
 # --- 3. 诊断报告卡片输出格式覆盖 ---
+# 隔离宿主机现网配置/状态/cgroup（避免已有 /opt/xmg 或宿主机 cgroup 污染诊断单测）
+_DOC_ISO="$(mktemp -d)"
 # 在 mock 环境下运行 xmg_doctor_run
 _OUT="$(MOCK_VIRT="kvm" \
         MOCK_MEM_TOTAL_KB="1048576" \
@@ -70,6 +72,15 @@ _OUT="$(MOCK_VIRT="kvm" \
         MOCK_GOMEMLIMIT="100MiB" \
         MOCK_BBR_STATUS="bbr" \
         MOCK_QDISC_STATUS="fq" \
+        XMG_XRAY_CONFIG="$_DOC_ISO/no-config.json" \
+        XMG_STATE_FILE="$_DOC_ISO/no-state.env" \
+        XMG_XRAY_STATE_DIR="$_DOC_ISO/state" \
+        XMG_SYSTEMD_DIR="$_DOC_ISO/systemd" \
+        XMG_INITD_DIR="$_DOC_ISO/initd" \
+        XMG_CGROUP_ROOT="$_DOC_ISO/no_cg" \
+        XMG_PROC_CGROUP_FILE="$_DOC_ISO/no_proc_cg" \
+        XMG_CGROUP_MEMORY_MAX="$_DOC_ISO/no_cg_max" \
+        XMG_CGROUP_MEMORY_LIMIT="$_DOC_ISO/no_cg_limit" \
         xmg_doctor_run --dry-run 2>&1 || true)"
 
 # 3.1 [环境]
@@ -116,6 +127,15 @@ _DRIFT_OUT="$(MOCK_VIRT="kvm" \
         MOCK_NET_NAT64="0" \
         MOCK_GOMEMLIMIT="32MiB" \
         MOCK_GOMAXPROCS="1" \
+        XMG_XRAY_CONFIG="$_DOC_ISO/no-config.json" \
+        XMG_STATE_FILE="$_DOC_ISO/no-state.env" \
+        XMG_XRAY_STATE_DIR="$_DOC_ISO/state" \
+        XMG_SYSTEMD_DIR="$_DOC_ISO/systemd" \
+        XMG_INITD_DIR="$_DOC_ISO/initd" \
+        XMG_CGROUP_ROOT="$_DOC_ISO/no_cg" \
+        XMG_PROC_CGROUP_FILE="$_DOC_ISO/no_proc_cg" \
+        XMG_CGROUP_MEMORY_MAX="$_DOC_ISO/no_cg_max" \
+        XMG_CGROUP_MEMORY_LIMIT="$_DOC_ISO/no_cg_limit" \
         xmg_doctor_run --dry-run 2>&1 || true)"
 t_contains "Go 参数与当前机型不匹配时给出过期提示" "$_DRIFT_OUT" "Go 参数已过期"
 t_contains "过期提示包含期望参数值" "$_DRIFT_OUT" "150MiB"
@@ -137,6 +157,15 @@ _OUT_V6="$(MOCK_VIRT="lxc" \
            MOCK_NET_NAT64="1" \
            MOCK_XRAY_STATUS="stopped" \
            MOCK_XRAY_CONFIG_VALID="1" \
+           XMG_XRAY_CONFIG="$_DOC_ISO/no-config.json" \
+           XMG_STATE_FILE="$_DOC_ISO/no-state.env" \
+           XMG_XRAY_STATE_DIR="$_DOC_ISO/state" \
+           XMG_SYSTEMD_DIR="$_DOC_ISO/systemd" \
+           XMG_INITD_DIR="$_DOC_ISO/initd" \
+           XMG_CGROUP_ROOT="$_DOC_ISO/no_cg" \
+           XMG_PROC_CGROUP_FILE="$_DOC_ISO/no_proc_cg" \
+           XMG_CGROUP_MEMORY_MAX="$_DOC_ISO/no_cg_max" \
+           XMG_CGROUP_MEMORY_LIMIT="$_DOC_ISO/no_cg_limit" \
            xmg_doctor_run --dry-run 2>&1 || true)"
 t_contains "v6 单栈下内存档为 extreme_low" "$_OUT_V6" "extreme_low"
 t_contains "受限容器显示受限提示" "$_OUT_V6" "受限"
@@ -150,6 +179,15 @@ MOCK_CONTAINER_RESTRICTED="0" \
 MOCK_NET_IPV4="1" \
 MOCK_NET_IPV6="1" \
 MOCK_XRAY_CONFIG_VALID="1" \
+XMG_XRAY_CONFIG="$_DOC_ISO/no-config.json" \
+XMG_STATE_FILE="$_DOC_ISO/no-state.env" \
+XMG_XRAY_STATE_DIR="$_DOC_ISO/state" \
+XMG_SYSTEMD_DIR="$_DOC_ISO/systemd" \
+XMG_INITD_DIR="$_DOC_ISO/initd" \
+XMG_CGROUP_ROOT="$_DOC_ISO/no_cg" \
+XMG_PROC_CGROUP_FILE="$_DOC_ISO/no_proc_cg" \
+XMG_CGROUP_MEMORY_MAX="$_DOC_ISO/no_cg_max" \
+XMG_CGROUP_MEMORY_LIMIT="$_DOC_ISO/no_cg_limit" \
 t_assert "正常诊断返回码为 0" xmg_doctor_run --dry-run
 
 # 5.2 严重故障（配置校验失败或显式 MOCK 故障）退出码为 1
@@ -170,7 +208,7 @@ t_assert "严重故障显式模拟时返回码为 1" bash -c '
 '
 
 # --- 6. CLI 端到端调用验证 ---
-t_assert "xmg doctor --dry-run CLI 返回 0" env XMG_HOME="$SRC" XMG_LIB_DIR="$SRC/lib" MOCK_XRAY_CONFIG_VALID=1 MOCK_NET_IPV4=1 MOCK_NET_IPV6=1 MOCK_NET_NAT=0 MOCK_NET_NAT64=0 MOCK_DOH_LATENCY="1ms" bash "$MAIN" doctor --dry-run
+t_assert "xmg doctor --dry-run CLI 返回 0" env XMG_HOME="$SRC" XMG_LIB_DIR="$SRC/lib" XMG_XRAY_CONFIG="$_DOC_ISO/no-config.json" XMG_STATE_FILE="$_DOC_ISO/no-state.env" XMG_XRAY_STATE_DIR="$_DOC_ISO/state" XMG_SYSTEMD_DIR="$_DOC_ISO/systemd" XMG_INITD_DIR="$_DOC_ISO/initd" XMG_CGROUP_ROOT="$_DOC_ISO/no_cg" XMG_PROC_CGROUP_FILE="$_DOC_ISO/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$_DOC_ISO/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$_DOC_ISO/no_cg_limit" MOCK_XRAY_CONFIG_VALID=1 MOCK_NET_IPV4=1 MOCK_NET_IPV6=1 MOCK_NET_NAT=0 MOCK_NET_NAT64=0 MOCK_DOH_LATENCY="1ms" bash "$MAIN" doctor --dry-run
 
 # --- 7. Task 4 回归：证书检测与 DoH 延迟接口单元测试 ---
 t_assert "定义 _xmg_doctor_get_cert_status 函数" declare -F _xmg_doctor_get_cert_status
@@ -307,7 +345,7 @@ t_equals "doctor 在 /proc/net/udp 中识别监听端口" "$_DOCTOR_UDP_RC" "0"
 printf 'MemTotal: 4194304 kB\nMemAvailable: 3145728 kB\n' > "$T_DOCTOR_STATE/meminfo"
 printf '536870912\n' > "$T_DOCTOR_STATE/memory.max"
 printf '419430400\n' > "$T_DOCTOR_STATE/memory.current"
-_DOCTOR_MEM="$(XMG_MEMINFO_FILE="$T_DOCTOR_STATE/meminfo" XMG_CGROUP_MEMORY_MAX="$T_DOCTOR_STATE/memory.max" \
+_DOCTOR_MEM="$(XMG_MEMINFO_FILE="$T_DOCTOR_STATE/meminfo" XMG_CGROUP_ROOT="$T_DOCTOR_STATE/no_cg" XMG_PROC_CGROUP_FILE="$T_DOCTOR_STATE/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$T_DOCTOR_STATE/memory.max" \
     XMG_CGROUP_MEMORY_CURRENT="$T_DOCTOR_STATE/memory.current" XMG_CGROUP_MEMORY_LIMIT="$T_DOCTOR_STATE/no-v1" \
     _xmg_doctor_get_memory_summary)"
 t_contains "doctor cgroup 内存摘要扣除 memory.current" "$_DOCTOR_MEM" "可用: 112MB"
@@ -327,4 +365,4 @@ _DOCTOR_IPT_STATUS="$(bash -c '
     _xmg_doctor_get_firewall_status
 ' _ "$SRC" 2>/dev/null)"
 t_equals "普通 iptables 列表行数不代表 XMG 防火墙已启用" "$_DOCTOR_IPT_STATUS" "未启用/未配置"
-rm -rf "$T_DOCTOR_STATE"
+rm -rf "$T_DOCTOR_STATE" "$_DOC_ISO"

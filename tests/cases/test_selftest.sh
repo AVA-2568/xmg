@@ -27,6 +27,8 @@ t_equals "xmg selftest 非法参数退出码为 2" "$_BAD_RC" "2"
 # --- 3. 空环境：应报 FAIL 并返回 1 ---
 T_EMPTY="$(mktemp -d)"
 _EMPTY_OUT="$(XMG_HOME="$T_EMPTY" XMG_LIB_DIR="$SRC/lib" XMG_BIN="$T_EMPTY/bin/xmg" \
+    XMG_XRAY_BIN="$T_EMPTY/no-such-xray" XMG_XRAY_BIN_OVERRIDE="$T_EMPTY/no-such-xray" \
+    XMG_XRAY_CONFIG="$T_EMPTY/no-config.json" XMG_SYSTEMD_DIR="$T_EMPTY/systemd" XMG_INITD_DIR="$T_EMPTY/initd" \
     XMG_RESOLV_CONF_FILE="$T_EMPTY/resolv.conf" \
     bash "$SRC/xmg" selftest 2>&1)"
 _EMPTY_RC=$?
@@ -106,6 +108,8 @@ printf 'nameserver 1.1.1.1\n' > "$T_BARE/resolv.conf"
 
 _BARE_OUT="$(MOCK_OS_ID=alpine MOCK_OS_PRETTY="Alpine Linux v3.21" MOCK_OS_VER=3.21 MOCK_INIT=openrc \
     XMG_HOME="$T_BARE" XMG_LIB_DIR="$SRC/lib" XMG_BIN="$T_BARE/bin/xmg" \
+    XMG_XRAY_BIN="$T_BARE/no-such-xray" XMG_XRAY_BIN_OVERRIDE="$T_BARE/no-such-xray" \
+    XMG_XRAY_CONFIG="$T_BARE/no-config.json" XMG_SYSTEMD_DIR="$T_BARE/systemd" XMG_INITD_DIR="$T_BARE/initd" \
     XMG_RESOLV_CONF_FILE="$T_BARE/resolv.conf" \
     XMG_TUNE_SYSCTL_BBR_CONF="$T_BARE/no-bbr.conf" \
     XMG_TUNE_SYSCTL_NET_CONF="$T_BARE/no-net.conf" \

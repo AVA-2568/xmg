@@ -1021,18 +1021,28 @@ fi
 XMG_XRAY_BIN="${XMG_XRAY_BIN:-/usr/local/bin/xray}"
 
 # 定位 xray 可执行文件：成功打印路径并返回 0；未找到返回 1。
-# 查找顺序：显式 override → PATH → $XMG_XRAY_BIN → /usr/bin/xray。
+# 查找顺序：显式 override / 自定义 XMG_XRAY_BIN（存在则返回，缺失 fail-closed）→ PATH → /usr/local/bin/xray → /usr/bin/xray。
 xmg_xray_binary() {
-    if [ -n "${XMG_XRAY_BIN_OVERRIDE:-}" ] && [ -x "$XMG_XRAY_BIN_OVERRIDE" ]; then
-        printf '%s\n' "$XMG_XRAY_BIN_OVERRIDE"
-        return 0
+    if [ -n "${XMG_XRAY_BIN_OVERRIDE:-}" ]; then
+        if [ -x "$XMG_XRAY_BIN_OVERRIDE" ]; then
+            printf '%s\n' "$XMG_XRAY_BIN_OVERRIDE"
+            return 0
+        fi
+        return 1
+    fi
+    if [ -n "${XMG_XRAY_BIN:-}" ] && [ "$XMG_XRAY_BIN" != "/usr/local/bin/xray" ]; then
+        if [ -x "$XMG_XRAY_BIN" ]; then
+            printf '%s\n' "$XMG_XRAY_BIN"
+            return 0
+        fi
+        return 1
     fi
     if command -v xray >/dev/null 2>&1; then
         command -v xray
         return 0
     fi
-    if [ -x "$XMG_XRAY_BIN" ]; then
-        printf '%s\n' "$XMG_XRAY_BIN"
+    if [ -x /usr/local/bin/xray ]; then
+        printf '%s\n' "/usr/local/bin/xray"
         return 0
     fi
     if [ -x /usr/bin/xray ]; then

@@ -80,12 +80,12 @@ t_equals "2048MB (2097152 kB) 判定为 mid" "$(MOCK_MEM_TOTAL_KB=2097152 xmg_de
 t_equals "2049MB (2097153 kB) 判定为 high" "$(MOCK_MEM_TOTAL_KB=2097153 xmg_detect_mem_profile)" "high"
 t_equals "4096MB (4194304 kB) 判定为 high" "$(MOCK_MEM_TOTAL_KB=4194304 xmg_detect_mem_profile)" "high"
 
-# 3.5 通过 meminfo 文件读取
+# 3.5 通过 meminfo 文件读取（隔离宿主 cgroup，避免宿主限额压低测试 meminfo）
 printf 'MemTotal:         220160 kB\nMemFree:           32000 kB\n' > "$XMG_TMP/meminfo_215"
-t_equals "通过 meminfo 读取 215MB" "$(XMG_MEMINFO_FILE="$XMG_TMP/meminfo_215" xmg_detect_mem_profile)" "extreme_low"
+t_equals "通过 meminfo 读取 215MB" "$(XMG_MEMINFO_FILE="$XMG_TMP/meminfo_215" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" xmg_detect_mem_profile)" "extreme_low"
 
 printf 'MemTotal:        4194304 kB\nMemFree:         1048576 kB\n' > "$XMG_TMP/meminfo_4g"
-t_equals "通过 meminfo 读取 4GB" "$(XMG_MEMINFO_FILE="$XMG_TMP/meminfo_4g" xmg_detect_mem_profile)" "high"
+t_equals "通过 meminfo 读取 4GB" "$(XMG_MEMINFO_FILE="$XMG_TMP/meminfo_4g" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" xmg_detect_mem_profile)" "high"
 
 # --- 4. xmg_detect_network 测试 ---
 # 4.1 mock 环境变量直接注入
@@ -203,11 +203,11 @@ printf '100000\n' > "$XMG_TMP/cpu_period_v1"
 t_assert "定义统一内存真源函数" declare -F xmg_detect_mem_total_kb
 t_assert "定义有效核数函数" declare -F xmg_detect_cpu_cores
 t_equals "cgroup v2 512MB 限额收敛宿主 64GB 内存" \
-    "$(XMG_MEMINFO_FILE="$XMG_TMP/meminfo_big" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/cg_mem_max_v2" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/nonexistent" xmg_detect_mem_total_kb)" "524288"
+    "$(XMG_MEMINFO_FILE="$XMG_TMP/meminfo_big" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/cg_mem_max_v2" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/nonexistent" xmg_detect_mem_total_kb)" "524288"
 t_equals "容器 512MB 限额下档位为 low" \
-    "$(XMG_MEMINFO_FILE="$XMG_TMP/meminfo_big" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/cg_mem_max_v2" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/nonexistent" xmg_detect_mem_profile)" "low"
+    "$(XMG_MEMINFO_FILE="$XMG_TMP/meminfo_big" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/cg_mem_max_v2" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/nonexistent" xmg_detect_mem_profile)" "low"
 t_equals "cgroup v1 256MB 限额收敛" \
-    "$(XMG_MEMINFO_FILE="$XMG_TMP/meminfo_big" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/nonexistent" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/cg_mem_limit_v1" xmg_detect_mem_total_kb)" "262144"
+    "$(XMG_MEMINFO_FILE="$XMG_TMP/meminfo_big" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/nonexistent" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/cg_mem_limit_v1" xmg_detect_mem_total_kb)" "262144"
 t_equals "0.5C cpu.max 收敛为 1 核" \
     "$(XMG_CGROUP_CPU_MAX="$XMG_TMP/cpu_max_05c" XMG_CGROUP_CPU_QUOTA="$XMG_TMP/nonexistent" xmg_detect_cpu_cores)" "1"
 t_equals "4 核 cpu.max 识别为 4" \

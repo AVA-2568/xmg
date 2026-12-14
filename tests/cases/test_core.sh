@@ -80,7 +80,7 @@ t_equals "未安装内核时 version 返回非 0" \
 # 否则会按「可用内存探测失败 → 退回总内存」的保守分支算成 48MiB。
 # ------------------------------------------------------------------
 printf 'MemTotal: 220160 kB\nMemAvailable: 153600 kB\n' > "$XMG_TMP/mi_dropin"
-_dropin="$(MOCK_MEM_TOTAL_KB=220160 MOCK_CPU_CORES=1 XMG_MEMINFO_FILE="$XMG_TMP/mi_dropin" xmg_xray_generate_dropin_content "/custom/xray/config.json" 2>/dev/null || true)"
+_dropin="$(MOCK_MEM_TOTAL_KB=220160 MOCK_CPU_CORES=1 XMG_MEMINFO_FILE="$XMG_TMP/mi_dropin" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" xmg_xray_generate_dropin_content "/custom/xray/config.json" 2>/dev/null || true)"
 t_contains "215MB 机型 drop-in 注入 GOMEMLIMIT=40MiB" "$_dropin" 'Environment="GOMEMLIMIT=40MiB"'
 t_contains "215MB 机型 drop-in 注入 GOGC=60" "$_dropin" 'Environment="GOGC=60"'
 t_contains "drop-in 注入 GODEBUG=madvdontneed=1" "$_dropin" 'Environment="GODEBUG=madvdontneed=1"'
@@ -95,7 +95,7 @@ t_equals "4GB/16核机型并发度上限 4" "$(MOCK_MEM_TOTAL_KB=4194304 MOCK_CP
 # 215MB 极低内存机器 (extreme_low) 内存体检放行策略
 # ------------------------------------------------------------------
 printf 'MemTotal: 220160 kB\nMemAvailable: 81920 kB\n' > "$XMG_TMP/mi_215m"
-_out="$(MOCK_MEM_TOTAL_KB=220160 MOCK_CPU_CORES=1 XMG_MEMINFO_FILE="$XMG_TMP/mi_215m" xmg_core_memcheck 2>&1)"
+_out="$(MOCK_MEM_TOTAL_KB=220160 MOCK_CPU_CORES=1 XMG_MEMINFO_FILE="$XMG_TMP/mi_215m" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" xmg_core_memcheck 2>&1)"
 _rc=$?
 t_equals "215MB 机器内存体检应放行 (返回 0)" "$_rc" "0"
 t_contains "215MB 机器提示极低内存模式" "$_out" "极低内存模式"
@@ -104,7 +104,7 @@ t_not_contains "215MB 机器不强推 swap" "$_out" "建议先配置 swap"
 
 # 对比：大内存机器但可用内存不足时仍应告警返回 1 并建议 swap
 printf 'MemTotal: 1048576 kB\nMemAvailable: 81920 kB\n' > "$XMG_TMP/mi_high_low_avail"
-_out="$(MOCK_MEM_TOTAL_KB=1048576 MOCK_CPU_CORES=2 XMG_MEMINFO_FILE="$XMG_TMP/mi_high_low_avail" xmg_core_memcheck 2>&1)"
+_out="$(MOCK_MEM_TOTAL_KB=1048576 MOCK_CPU_CORES=2 XMG_MEMINFO_FILE="$XMG_TMP/mi_high_low_avail" XMG_CGROUP_ROOT="$XMG_TMP/no_cg" XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg" XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max" XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit" xmg_core_memcheck 2>&1)"
 _rc=$?
 t_equals "大内存机器可用内存不足时仍返回 1" "$_rc" "1"
 t_contains "大内存机器提示建议配置 swap" "$_out" "建议先配置 swap"
@@ -131,6 +131,10 @@ touch "$XMG_SYSTEMD_DIR/xray.service"
 export XMG_XRAY_CONFIG="$XMG_TMP/home/xray/config.json"
 export MOCK_MEM_TOTAL_KB=220160 MOCK_CPU_CORES=1
 export XMG_MEMINFO_FILE="$XMG_TMP/mi_dropin"
+export XMG_CGROUP_ROOT="$XMG_TMP/no_cg"
+export XMG_PROC_CGROUP_FILE="$XMG_TMP/no_proc_cg"
+export XMG_CGROUP_MEMORY_MAX="$XMG_TMP/no_cg_max"
+export XMG_CGROUP_MEMORY_LIMIT="$XMG_TMP/no_cg_limit"
 
 xmg_core_patch_systemd_unit >/dev/null 2>&1
 _conf_file="$XMG_SYSTEMD_DIR/xray.service.d/20-xmg.conf"
@@ -154,6 +158,7 @@ t_assert "drop-in 覆盖文件已移除" "[ ! -f '$_conf_file' ]"
 # 注意：不 unset XMG_TMP —— 文件头的 EXIT trap 会在退出时引用它，
 # 在 run.sh 的 set -u 下 unset 会让 trap 报 unbound variable。
 unset _rc _out _dropin _td _conf_file _conf_content XMG_SYSTEMD_DIR MOCK_MEM_TOTAL_KB MOCK_CPU_CORES
+unset XMG_CGROUP_ROOT XMG_PROC_CGROUP_FILE XMG_CGROUP_MEMORY_MAX XMG_CGROUP_MEMORY_LIMIT
 # 复位到默认路径：本文件后面会把它指向临时 meminfo，不能泄漏给同 shell 的后续用例
 export XMG_MEMINFO_FILE="/proc/meminfo"
 

@@ -172,7 +172,7 @@ _xmg_doctor_get_conntrack_max() {
 _xmg_doctor_get_memory_summary() {
     local total_mb=0 avail_mb=0
     total_mb="$(xmg_detect_mem_total_mb)"
-    if [ -n "${MOCK_MEM_TOTAL_KB:-}" ] && [ -z "${XMG_MEMINFO_FILE:-}" ]; then
+    if { [ -n "${MOCK_MEM_TOTAL_KB:-}" ] || [ -n "${MOCK_MEM_TOTAL_MB:-}" ]; } && [ "${XMG_MEMINFO_FILE:-/proc/meminfo}" = "/proc/meminfo" ]; then
         avail_mb=$((total_mb * 7 / 10))
     else
         avail_mb="$(xmg_mem_available_mb 2>/dev/null || printf 0)"

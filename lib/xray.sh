@@ -80,15 +80,21 @@ xmg_xray_binary_exists() {
 }
 
 xmg_xray_get_bin() {
-    # override / 显式路径优先：doctor、selftest 等只读模块都走这里，
-    # 若排在 PATH 之后，自定义安装路径与测试桩都会被判定为「内核未安装」
-    if [ -n "${XMG_XRAY_BIN_OVERRIDE:-}" ] && [ -x "$XMG_XRAY_BIN_OVERRIDE" ]; then
-        printf '%s\n' "$XMG_XRAY_BIN_OVERRIDE"
-        return 0
+    # override / 显式自定义路径优先（缺失时 fail-closed，避免穿透到宿主机 PATH）：
+    # doctor、selftest 等只读模块都走这里，确保自定义路径与测试桩不会被宿主二进制覆盖
+    if [ -n "${XMG_XRAY_BIN_OVERRIDE:-}" ]; then
+        if [ -x "$XMG_XRAY_BIN_OVERRIDE" ]; then
+            printf '%s\n' "$XMG_XRAY_BIN_OVERRIDE"
+            return 0
+        fi
+        return 1
     fi
-    if [ -n "${XMG_XRAY_BIN:-}" ] && [ -x "$XMG_XRAY_BIN" ]; then
-        printf '%s\n' "$XMG_XRAY_BIN"
-        return 0
+    if [ -n "${XMG_XRAY_BIN:-}" ] && [ "$XMG_XRAY_BIN" != "/usr/local/bin/xray" ]; then
+        if [ -x "$XMG_XRAY_BIN" ]; then
+            printf '%s\n' "$XMG_XRAY_BIN"
+            return 0
+        fi
+        return 1
     fi
     if xmg_cmd_exists xray; then
         command -v xray
@@ -392,9 +398,15 @@ _xmg_xray_patch_systemd_unit_impl() {
     local unit_found=0
     local sys_dir="${XMG_SYSTEMD_DIR:-/etc/systemd/system}"
 
-    # 查找 Xray 的 systemd unit 文件
+    # 查找 Xray 的 systemd unit 文件（显式覆盖 XMG_SYSTEMD_DIR 时只检查目标目录，避免泄漏宿主机 unit）
     local path=""
-    for path in "${sys_dir}/xray.service" "/etc/systemd/system/xray.service" "/lib/systemd/system/xray.service" "/usr/lib/systemd/system/xray.service"; do
+    local -a unit_candidates=()
+    if [ -n "${XMG_SYSTEMD_DIR:-}" ]; then
+        unit_candidates=("${sys_dir}/xray.service")
+    else
+        unit_candidates=("/etc/systemd/system/xray.service" "/lib/systemd/system/xray.service" "/usr/lib/systemd/system/xray.service")
+    fi
+    for path in "${unit_candidates[@]}"; do
         if [ -f "$path" ]; then
             xray_unit="$path"
             unit_found=1

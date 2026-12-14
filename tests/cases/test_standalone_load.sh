@@ -10,7 +10,10 @@ _RES_PROXY="$(bash -c '
     XMG_HOME="$(mktemp -d)"
     XMG_LIB_DIR="$SRC/lib"
     XMG_ETC_DIR="$XMG_HOME/etc"
-    export XMG_HOME XMG_LIB_DIR XMG_ETC_DIR
+    XMG_XRAY_BIN="$XMG_HOME/no-such-xray"
+    XMG_XRAY_BIN_OVERRIDE="$XMG_HOME/no-such-xray"
+    XMG_XRAY_CONFIG="$XMG_HOME/no-config.json"
+    export XMG_HOME XMG_LIB_DIR XMG_ETC_DIR XMG_XRAY_BIN XMG_XRAY_BIN_OVERRIDE XMG_XRAY_CONFIG
     source "$XMG_LIB_DIR/common.sh"
     source "$XMG_LIB_DIR/proxy.sh"
     
@@ -36,7 +39,9 @@ _RES_CORE="$(bash -c '
     XMG_HOME="$(mktemp -d)"
     XMG_LIB_DIR="$SRC/lib"
     XMG_ETC_DIR="$XMG_HOME/etc"
-    export XMG_HOME XMG_LIB_DIR XMG_ETC_DIR
+    XMG_XRAY_BIN="$XMG_HOME/no-such-xray"
+    XMG_XRAY_BIN_OVERRIDE="$XMG_HOME/no-such-xray"
+    export XMG_HOME XMG_LIB_DIR XMG_ETC_DIR XMG_XRAY_BIN XMG_XRAY_BIN_OVERRIDE
     source "$XMG_LIB_DIR/common.sh"
     source "$XMG_LIB_DIR/core.sh"
     
