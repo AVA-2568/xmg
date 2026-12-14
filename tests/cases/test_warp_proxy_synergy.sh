@@ -173,3 +173,92 @@ t_equals "停用保留原配置权限" "$(stat -c '%a' "$XMG_XRAY_CONFIG")" "$_t
 t_equals "启用和停用均按源文件权限发布配置" "$(tail -n 2 "$XMG_TMP/modes" 2>/dev/null)" "$_tps_mode"$'\n'"$_tps_mode"
 unset -f chmod
 unset _tps_mode
+
+# 6. _xmg_warp_read_local_summary / xmg_warp_status 对 state.env 与 warp.env 的只读对账（绝不调用 xmg_state_init）
+_tps_state_bak="$(cat "$XMG_STATE_FILE")"
+_tps_env_bak="$(cat "$XMG_WARP_ENV_FILE")"
+_tps_init_log="$XMG_TMP/state_init_calls"
+: > "$_tps_init_log"
+
+printf 'WARP_ENABLED=1\nWARP_MODE=routing\nWARP_GEO_MODE=lite\n' > "$XMG_STATE_FILE"
+rm -f "$XMG_WARP_ENV_FILE"
+_tps_sum_state="$(
+    xmg_state_init() { printf 'CALLED\n' >> "$_tps_init_log"; }
+    _xmg_warp_read_local_summary
+)"
+t_contains "无 warp.env 时本地摘要按 state.env 显示智能分流与 GEO" "$_tps_sum_state" "智能分流, GEO: lite"
+t_equals "_xmg_warp_read_local_summary 不调用 xmg_state_init" "$(cat "$_tps_init_log")" ""
+
+printf 'WARP_ENABLED=0\nWARP_MODE=\nWARP_GEO_MODE=\n' > "$XMG_WARP_ENV_FILE"
+_tps_sum_off="$(_xmg_warp_read_local_summary)"
+t_contains "warp.env 显式 WARP_ENABLED=0 覆盖 state.env=1" "$_tps_sum_off" "未启用 (直连出站)"
+
+printf 'WARP_ENABLED=1\nWARP_MODE=global\n' > "$XMG_WARP_ENV_FILE"
+_tps_sum_over="$(_xmg_warp_read_local_summary)"
+t_contains "warp.env 非空 WARP_MODE=global 覆盖 state.env=routing" "$_tps_sum_over" "全局清洁接管"
+_tps_status_over="$(
+    XMG_TEST_MODE=0
+    XMG_NET_IPV4=1
+    XMG_NET_IPV6=0
+    curl() { printf 'warp=off\n'; }
+    xmg_state_init() { printf 'CALLED\n' >> "$_tps_init_log"; }
+    xmg_warp_status 2>/dev/null
+)"
+t_contains "xmg_warp_status 对账后展示模式 global" "$_tps_status_over" "模式: global"
+t_equals "xmg_warp_status 不调用 xmg_state_init" "$(cat "$_tps_init_log")" ""
+
+printf '%s\n' "$_tps_state_bak" > "$XMG_STATE_FILE"
+printf '%s\n' "$_tps_env_bak" > "$XMG_WARP_ENV_FILE"
+unset _tps_state_bak _tps_env_bak _tps_init_log _tps_sum_state _tps_sum_off _tps_sum_over _tps_status_over
+
+# 7. 回归：routing 模式在 state.env 生效时 xmg_warp_status 显示正确 WARP_GEO_MODE，
+#    且双栈宿主机下 _xmg_warp_tunnel_only_cidr 返回 1 时在 set -Eeuo pipefail 下不中断
+_tps_r7_state_bak="$(cat "$XMG_STATE_FILE")"
+_tps_r7_env_bak="$(cat "$XMG_WARP_ENV_FILE")"
+printf 'WARP_ENABLED=1\nWARP_MODE=routing\nWARP_GEO_MODE=slim\nWARP_PRIVATE_KEY=yAn0MockPrivateKeyBase64ForTestOnly12345678=\nWARP_IPV4=172.16.0.2/32\nWARP_IPV6=2606:4700:110::2/128\n' > "$XMG_STATE_FILE"
+rm -f "$XMG_WARP_ENV_FILE"
+
+_tps_r7_st_rc=0
+_tps_r7_st_out="$(
+    set -Eeuo pipefail
+    XMG_TEST_MODE=0
+    XMG_NET_IPV4=1
+    XMG_NET_IPV6=1
+    curl() { printf 'warp=off\n'; }
+    xmg_warp_status 2>/dev/null
+)" || _tps_r7_st_rc=$?
+t_equals "dual-stack routing 模式 xmg_warp_status 在 set -Eeuo pipefail 下返回 0" "$_tps_r7_st_rc" "0"
+t_contains "xmg_warp_status 从 state.env 读取 WARP_GEO_MODE=slim 并展示 设置: slim" "$_tps_r7_st_out" "设置: slim"
+
+_tps_r7_ren_rc=0
+_tps_r7_ren_out="$(
+    set -Eeuo pipefail
+    XMG_NET_IPV4=1
+    XMG_NET_IPV6=1
+    xmg_state_load >/dev/null 2>&1 || true
+    xmg_render_config 1 0
+)" || _tps_r7_ren_rc=$?
+t_equals "dual-stack routing 模式 xmg_render_config 在 set -Eeuo pipefail 下返回 0" "$_tps_r7_ren_rc" "0"
+t_contains "dual-stack routing 模式渲染包含 warp-out" "$_tps_r7_ren_out" '"tag": "warp-out"'
+
+_tps_r7_bash_rc=0
+_tps_r7_bash_out="$(
+    set -Eeuo pipefail
+    XMG_NET_IPV4=1
+    XMG_NET_IPV6=1
+    xmg_state_load >/dev/null 2>&1 || true
+    command() {
+        if [ "${1:-}" = "-v" ] && [ "${2:-}" = "jq" ]; then
+            return 1
+        fi
+        builtin command "$@"
+    }
+    xmg_render_config 1 0
+)" || _tps_r7_bash_rc=$?
+t_equals "dual-stack routing 模式纯 Bash 渲染在 set -Eeuo pipefail 下返回 0" "$_tps_r7_bash_rc" "0"
+t_contains "dual-stack routing 模式纯 Bash 渲染包含 warp-out" "$_tps_r7_bash_out" '"tag": "warp-out"'
+
+printf '%s\n' "$_tps_r7_state_bak" > "$XMG_STATE_FILE"
+printf '%s\n' "$_tps_r7_env_bak" > "$XMG_WARP_ENV_FILE"
+xmg_state_load >/dev/null 2>&1 || true
+unset _tps_r7_state_bak _tps_r7_env_bak _tps_r7_st_rc _tps_r7_st_out _tps_r7_ren_rc _tps_r7_ren_out _tps_r7_bash_rc _tps_r7_bash_out

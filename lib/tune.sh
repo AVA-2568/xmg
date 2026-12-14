@@ -239,7 +239,8 @@ xmg_tune_backup_file() {
 
     mkdir -p "$dir" || return 1
     local bname="${file##*/}"
-    local base_bak="$dir/${bname}.$(xmg_timestamp).$$"
+    local base_bak=""
+    base_bak="$dir/${bname}.$(xmg_timestamp).$$"
     local _seq=0
     local bak_file="${base_bak}_0.bak"
     while [ -e "$bak_file" ]; do
@@ -285,7 +286,8 @@ xmg_tune_sysctl_persist() {
         return 0
     fi
 
-    local tag="xmg:$(basename "$conf")"
+    local tag=""
+    tag="xmg:$(basename "$conf")"
     local begin="# >>> $tag >>>"
     local end="# <<< $tag <<<"
     local base="" merged="" clear_legacy=0

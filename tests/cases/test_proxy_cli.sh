@@ -210,6 +210,108 @@ LINK_IPV6="$(xmg_proxy_vless_link 2>&1)"
 t_contains "IPv6 字面量地址直连自动包裹方括号" "$LINK_IPV6" "vless://test-uuid-1111-2222@[2001:db8::1]:8443"
 t_contains "IPv6 字面量 sni 保持原始地址" "$LINK_IPV6" "sni=2001:db8::1"
 
+# ------------------------------------------------------------------
+# status --json：空值 / 非数字 / 前导零数字归一为合法十进制整数
+# ------------------------------------------------------------------
+_TP_SNAP_JSON="$XMG_TMP/state.before_json"
+cp -f "$XMG_STATE_FILE" "$_TP_SNAP_JSON"
+
+xmg_state_set PROXY_SOCKS_ENABLED ""
+xmg_state_set PROXY_VLESS_ENABLED "bogus"
+xmg_state_set PROXY_SOCKS_PORT "notaport"
+xmg_state_set PROXY_VLESS_PORT ""
+xmg_state_set XMG_BUFFER_SIZE "nan"
+JBAD="$(xmg_proxy_status --json 2>/dev/null)"
+t_contains "status --json 空/非数字 socks_enabled 归一为 0" "$JBAD" '"socks_enabled": 0,'
+t_contains "status --json 空/非数字 socks_port 归一为 0" "$JBAD" '"socks_port": 0,'
+t_contains "status --json 空/非数字 vless_enabled 归一为 0" "$JBAD" '"vless_enabled": 0,'
+t_contains "status --json 空/非数字 vless_port 归一为 0" "$JBAD" '"vless_port": 0,'
+t_contains "status --json 空/非数字 buffer_size 归一为 0" "$JBAD" '"buffer_size": 0,'
+if command -v jq >/dev/null 2>&1; then
+    printf '%s\n' "$JBAD" > "$XMG_TMP/jbad.json"
+    t_assert "status --json 异常字段仍输出合法 JSON" jq -e . "$XMG_TMP/jbad.json"
+fi
+
+xmg_state_set PROXY_SOCKS_ENABLED "01"
+xmg_state_set PROXY_VLESS_ENABLED "1"
+xmg_state_set PROXY_SOCKS_PORT "0080"
+xmg_state_set PROXY_VLESS_PORT "0443"
+xmg_state_set XMG_BUFFER_SIZE "08"
+JLEAD="$(xmg_proxy_status --json 2>/dev/null)"
+t_contains "status --json 前导零 socks_enabled 归一为 1" "$JLEAD" '"socks_enabled": 1,'
+t_contains "status --json 前导零 socks_port 归一为 80" "$JLEAD" '"socks_port": 80,'
+t_contains "status --json 前导零 vless_port 归一为 443" "$JLEAD" '"vless_port": 443,'
+t_contains "status --json 前导零 buffer_size 归一为 8" "$JLEAD" '"buffer_size": 8,'
+if command -v jq >/dev/null 2>&1; then
+    printf '%s\n' "$JLEAD" > "$XMG_TMP/jlead.json"
+    t_assert "status --json 前导零字段仍输出合法 JSON" jq -e . "$XMG_TMP/jlead.json"
+fi
+
+cp -f "$_TP_SNAP_JSON" "$XMG_STATE_FILE"
+xmg_state_load >/dev/null 2>&1 || true
+
+# ------------------------------------------------------------------
+# edit_vless：7/8 选项取消隔离与 _tmp_venc/_tmp_vdec 不泄漏
+# ------------------------------------------------------------------
+xmg_proxy_apply --vless on --vless-encryption orig-enc --vless-decryption orig-dec \
+                --vless-port 8443 --vless-domain example.com \
+                --vless-uuid test-uuid-1111-2222 --vless-cert-source user \
+                --vless-cert-file "$CERT" --vless-key-file "$KEY" >/dev/null 2>&1
+unset _tmp_venc _tmp_vdec
+xmg_proxy_edit_vless <<< $'7\ntemp-enc\n7\nq\n8\ntemp-dec\n8\nq\nq\n' >/dev/null 2>&1
+t_assert "edit_vless 取消后 _tmp_venc 不泄漏到外部作用域" test -z "${_tmp_venc+x}"
+t_assert "edit_vless 取消后 _tmp_vdec 不泄漏到外部作用域" test -z "${_tmp_vdec+x}"
+t_equals "edit_vless q 取消后保留原 encryption" "$(xmg_state_get PROXY_VLESS_ENCRYPTION)" "orig-enc"
+t_equals "edit_vless q 取消后保留原 decryption" "$(xmg_state_get PROXY_VLESS_DECRYPTION)" "orig-dec"
+
+_tmp_venc="stale-enc"
+_tmp_vdec="stale-dec"
+xmg_proxy_edit_vless <<< $'7\nq\n8\nq\ns\n' >/dev/null 2>&1
+t_equals "edit_vless 取消 7 不读取外部残留 _tmp_venc" "$(xmg_state_get PROXY_VLESS_ENCRYPTION)" "orig-enc"
+t_equals "edit_vless 取消 8 不读取外部残留 _tmp_vdec" "$(xmg_state_get PROXY_VLESS_DECRYPTION)" "orig-dec"
+
+unset _tmp_venc _tmp_vdec
+xmg_proxy_edit_vless <<< $'7\nupdated-enc\n7\nq\n8\nq\ns\n' >/dev/null 2>&1
+t_equals "edit_vless 同轮先改后取消仍保留本轮新 encryption" "$(xmg_state_get PROXY_VLESS_ENCRYPTION)" "updated-enc"
+t_equals "edit_vless 未改并取消 8 时保留原 decryption" "$(xmg_state_get PROXY_VLESS_DECRYPTION)" "orig-dec"
+t_assert "edit_vless 保存后 _tmp_venc 不泄漏到外部作用域" test -z "${_tmp_venc+x}"
+t_assert "edit_vless 保存后 _tmp_vdec 不泄漏到外部作用域" test -z "${_tmp_vdec+x}"
+
+cp -f "$_TP_SNAP_JSON" "$XMG_STATE_FILE"
+xmg_state_load >/dev/null 2>&1 || true
+
+# ------------------------------------------------------------------
+# xmg_proxy_acme_issue：未探测网络时自动调用 xmg_detect_network 并传递 --listen-v6
+# ------------------------------------------------------------------
+_TP_ACME_LOG="$XMG_TMP/acme_args.log"
+: > "$_TP_ACME_LOG"
+_TP_ACME_RC=0
+(
+    export XMG_ACME_DIR="$XMG_TMP/acme_home"
+    export XMG_ACME_CERT_FILE="$XMG_TMP/acme_out/fullchain.crt"
+    export XMG_ACME_KEY_FILE="$XMG_TMP/acme_out/priv.key"
+    mkdir -p "$XMG_ACME_DIR" "$XMG_TMP/acme_out"
+    cat > "$XMG_ACME_DIR/acme.sh" <<EOF_ACME
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$_TP_ACME_LOG"
+while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+        --fullchain-file) printf 'cert\n' > "\$2"; shift 2 ;;
+        --key-file) printf 'key\n' > "\$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+EOF_ACME
+    chmod +x "$XMG_ACME_DIR/acme.sh"
+    unset XMG_NET_IPV4 XMG_NET_IPV6 XMG_ACME_TESTCMD
+    _xmg_proxy_http80_busy() { return 1; }
+    xmg_proxy_acme_install() { return 0; }
+    xmg_detect_network() { XMG_NET_IPV4=0; XMG_NET_IPV6=1; return 0; }
+    XMG_PROXY_TXN=1 xmg_proxy_acme_issue "v6only.example.com" >/dev/null 2>&1
+) || _TP_ACME_RC=$?
+t_equals "xmg_proxy_acme_issue 自动探测纯 IPv6 后签发成功" "$_TP_ACME_RC" "0"
+t_contains "xmg_proxy_acme_issue 自动探测纯 IPv6 后携带 --listen-v6" "$(cat "$_TP_ACME_LOG")" "--listen-v6"
+
 # 恢复环境
 # ------------------------------------------------------------------
 XMG_ETC_DIR="$_TP_SAVED_ETC"
@@ -237,4 +339,4 @@ unset _TP_SAVED_TEST_MODE _TP_SAVED_NO_RELOAD
 # XMG_STATE 是 state.sh 的全局关联数组，本用例改过它；清空让下一个用例重新填充。
 XMG_STATE=()
 # 不 unset XMG_TMP：文件头 EXIT trap 会在退出时引用它（set -u 下会报错）。
-unset BEFORE SBEFORE CFG GOOD SGOOD CFG2 OUT JOUT EOUT CERT KEY
+unset BEFORE SBEFORE CFG GOOD SGOOD CFG2 OUT JOUT EOUT CERT KEY _TP_SNAP_JSON JBAD JLEAD _TP_ACME_LOG _TP_ACME_RC

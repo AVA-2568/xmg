@@ -334,7 +334,8 @@ xmg_xray_install_openrc_service() {
     # 非 XMG 生成的同名脚本先备份，避免覆盖发行版/用户自己的服务定义
     if [ -f "$XMG_XRAY_OPENRC_SCRIPT" ] && \
        ! grep -q "XMG 管理的 Xray OpenRC 服务脚本" "$XMG_XRAY_OPENRC_SCRIPT" 2>/dev/null; then
-        local bak="${XMG_XRAY_OPENRC_SCRIPT}.xmg-backup.$(date +%Y%m%d_%H%M%S)"
+        local bak=""
+        bak="${XMG_XRAY_OPENRC_SCRIPT}.xmg-backup.$(date +%Y%m%d_%H%M%S)"
         cp -a "$XMG_XRAY_OPENRC_SCRIPT" "$bak" 2>/dev/null && \
             xmg_info "已备份现有 OpenRC 脚本: $bak" || true
     fi
@@ -471,7 +472,8 @@ EOF_UNIT
 
     # 备份现有 drop-in（如果存在）
     if [ -f "$dropin_file" ]; then
-        local backup_dropin="${dropin_file}.xmg-backup.$(date +%Y%m%d_%H%M%S)"
+        local backup_dropin=""
+        backup_dropin="${dropin_file}.xmg-backup.$(date +%Y%m%d_%H%M%S)"
         cp "$dropin_file" "$backup_dropin" 2>/dev/null && \
             xmg_info "已备份现有 drop-in 到: $backup_dropin" || true
     fi

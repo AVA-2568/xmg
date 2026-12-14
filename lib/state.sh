@@ -267,21 +267,33 @@ _xmg_is_ipv6() {
 #===== 基础读写 =====
 
 xmg_state_init() {
-    if [ ! -d "$XMG_XRAY_STATE_DIR" ]; then
-        mkdir -p "$XMG_XRAY_STATE_DIR" || {
-            xmg_error "无法创建状态目录: $XMG_XRAY_STATE_DIR"
+    local state_dir=""
+    state_dir="$(dirname "$XMG_STATE_FILE")"
+    if [ ! -d "$state_dir" ]; then
+        mkdir -p "$state_dir" || {
+            xmg_error "无法创建状态目录: $state_dir"
             return 1
         }
     fi
-    # 无条件收紧，不只在目录刚创建时。
-    # 目录里放着 SOCKS5 密码文件：若目录已存在且是 755（历史遗留、手工建过、
-    # 或被别的工具改过），跳过后密码文件就落在 755 目录里，同机其他用户可读。
-    # chmod 幂等，多一次 fork 换掉这个窗口。
-    chmod 700 "$XMG_XRAY_STATE_DIR" 2>/dev/null || return 1
+    chmod 700 "$state_dir" 2>/dev/null || return 1
+
+    if [ -n "${XMG_XRAY_STATE_DIR:-}" ] && [ "$XMG_XRAY_STATE_DIR" != "$state_dir" ]; then
+        if [ ! -d "$XMG_XRAY_STATE_DIR" ]; then
+            mkdir -p "$XMG_XRAY_STATE_DIR" || {
+                xmg_error "无法创建状态目录: $XMG_XRAY_STATE_DIR"
+                return 1
+            }
+        fi
+        # 无条件收紧，不只在目录刚创建时。
+        # 目录里放着 SOCKS5 密码文件：若目录已存在且是 755（历史遗留、手工建过、
+        # 或被别的工具改过），跳过后密码文件就落在 755 目录里，同机其他用户可读。
+        # chmod 幂等，多一次 fork 换掉这个窗口。
+        chmod 700 "$XMG_XRAY_STATE_DIR" 2>/dev/null || return 1
+    fi
 
     if [ ! -f "$XMG_STATE_FILE" ]; then
         local initial=""
-        initial="$(umask 077; mktemp "$XMG_XRAY_STATE_DIR/.state.XXXXXX")" || return 1
+        initial="$(umask 077; mktemp "$state_dir/.state.XXXXXX")" || return 1
         if ! xmg_state_defaults > "$initial" || ! chmod 600 "$initial" || ! mv -f "$initial" "$XMG_STATE_FILE"; then
             rm -f "$initial"
             xmg_error "无法写入初始状态: $XMG_STATE_FILE"
@@ -474,17 +486,29 @@ _xmg_state_render_merged() {
 xmg_state_commit_draft() {
     [ "${#XMG_STATE_STAGE[@]}" -gt 0 ] || return 0
 
-    if [ ! -d "$XMG_XRAY_STATE_DIR" ]; then
-        mkdir -p "$XMG_XRAY_STATE_DIR" || {
-            xmg_error "无法创建状态目录: $XMG_XRAY_STATE_DIR"
+    local state_dir=""
+    state_dir="$(dirname "$XMG_STATE_FILE")"
+    if [ ! -d "$state_dir" ]; then
+        mkdir -p "$state_dir" || {
+            xmg_error "无法创建状态目录: $state_dir"
             return 1
         }
     fi
-    chmod 700 "$XMG_XRAY_STATE_DIR" 2>/dev/null || return 1
+    chmod 700 "$state_dir" 2>/dev/null || return 1
+
+    if [ -n "${XMG_XRAY_STATE_DIR:-}" ] && [ "$XMG_XRAY_STATE_DIR" != "$state_dir" ]; then
+        if [ ! -d "$XMG_XRAY_STATE_DIR" ]; then
+            mkdir -p "$XMG_XRAY_STATE_DIR" || {
+                xmg_error "无法创建状态目录: $XMG_XRAY_STATE_DIR"
+                return 1
+            }
+        fi
+        chmod 700 "$XMG_XRAY_STATE_DIR" 2>/dev/null || return 1
+    fi
 
     local tmp=""
-    tmp="$(umask 077; mktemp "$XMG_XRAY_STATE_DIR/.state.XXXXXX")" || {
-        xmg_error "无法在 $XMG_XRAY_STATE_DIR 创建临时文件"
+    tmp="$(umask 077; mktemp "$state_dir/.state.XXXXXX")" || {
+        xmg_error "无法在 $state_dir 创建临时文件"
         return 1
     }
 
@@ -1077,7 +1101,8 @@ xmg_state_validate_config() {
 # 清理失败仅告警，不阻断主流程，恒返回 0。
 xmg_backup_prune() {
     local dir="${1:-$XMG_BACKUP_DIR}"
-    local keep="${2:-$(xmg_state_get XMG_BACKUP_KEEP)}"
+    local keep=""
+    keep="${2:-$(xmg_state_get XMG_BACKUP_KEEP)}"
     local prefix="${3:-config.json.}"
 
     [ -d "$dir" ] || return 0

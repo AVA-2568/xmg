@@ -112,3 +112,93 @@ t_not_contains "无可用 WARP 私钥时安全降级不注入 warp-out" "$_rende
 # 5. lib/update.sh 与 install.sh 均包含空入站保护（state.env 全 0 时不跑 proxy apply 清空现网 config.json）
 t_contains "update.sh 检查托管入站开关再决定是否重渲染" "$(cat "$XMG_LIB_DIR/update.sh")" "_has_managed_inbound"
 t_contains "install.sh 检查托管入站开关再决定是否重渲染" "$(cat "$TESTS_DIR/../install.sh")" "has_managed_inbound"
+
+# 6. VLESS+TLS 有效密钥对（含末尾 = 填充）允许升级同步与重启；legacy (none/空/相同) 仍阻断
+_tup_vless_dir="$_TUP_TMP/vless_upgrade"
+mkdir -p "$_tup_vless_dir/bin" "$_tup_vless_dir/etc/xray" "$_tup_vless_dir/warp" "$_tup_vless_dir/xray"
+_tup_fake_xmg="$_tup_vless_dir/bin/xmg"
+_tup_call_log="$_tup_vless_dir/xmg_calls.log"
+cat > "$_tup_fake_xmg" <<'FAKE_XMG'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${_TUP_CALL_LOG:?}"
+exit 0
+FAKE_XMG
+chmod +x "$_tup_fake_xmg"
+
+# 6a. 有效且不同、含末尾 = 的 encryption/decryption 应放行 proxy apply 与 xray restart
+cat > "$_tup_vless_dir/etc/xray/state.env" <<'EOF'
+PROXY_VLESS_ENABLED=1
+PROXY_VLESS_ENCRYPTION=mlkem768x25519plus.native.0rtt.ENCKEYBASE64=
+PROXY_VLESS_DECRYPTION=mlkem768x25519plus.native.0rtt.DECKEYBASE64=
+WARP_ENABLED=0
+EOF
+: > "$_tup_call_log"
+_tup_upd_valid_out="$(
+    export XMG_HOME="$_tup_vless_dir" XMG_BIN="$_tup_fake_xmg" XMG_ETC_DIR="$_tup_vless_dir/etc"
+    export XMG_STATE_FILE="$_tup_vless_dir/etc/xray/state.env" XMG_WARP_ENV_FILE="$_tup_vless_dir/warp/warp.env"
+    export XMG_XRAY_CONFIG="$_tup_vless_dir/xray/config.json" _TUP_CALL_LOG="$_tup_call_log"
+    source "$XMG_LIB_DIR/update.sh"
+    xmg_require_root() { return 0; }
+    xmg_update_pull() { return 0; }
+    xmg_update_run main 1 1 2>&1
+)"
+_tup_upd_valid_rc=$?
+t_equals "VLESS 有效密钥对升级同步返回 0" "$_tup_upd_valid_rc" "0"
+t_contains "VLESS 有效密钥对升级触发 proxy apply" "$(cat "$_tup_call_log")" "proxy apply"
+t_contains "VLESS 有效密钥对升级触发 xray restart" "$(cat "$_tup_call_log")" "xray restart"
+t_not_contains "VLESS 有效密钥对升级不报旧节点阻断警告" "$_tup_upd_valid_out" "检测到缺少有效密钥的旧 VLESS+TLS 节点"
+
+# 6b. 仅末尾 = 不同的键值不得因 IFS='=' 截断而误判为相同
+cat > "$_tup_vless_dir/etc/xray/state.env" <<'EOF'
+PROXY_VLESS_ENABLED=1
+PROXY_VLESS_ENCRYPTION=mlkem768x25519plus.native.0rtt.PADKEY=
+PROXY_VLESS_DECRYPTION=mlkem768x25519plus.native.0rtt.PADKEY
+WARP_ENABLED=0
+EOF
+: > "$_tup_call_log"
+(
+    export XMG_TEST_MODE=0 XMG_HOME="$_tup_vless_dir" XMG_BIN="$_tup_fake_xmg" XMG_ETC_DIR="$_tup_vless_dir/etc"
+    export XMG_XRAY_CONFIG="$_tup_vless_dir/xray/config.json" _TUP_CALL_LOG="$_tup_call_log"
+    source "$TESTS_DIR/../install.sh"
+    auto_refresh_on_upgrade >/dev/null 2>&1
+)
+t_contains "install.sh 保留末尾 = 且允许有效密钥对执行 proxy apply" "$(cat "$_tup_call_log")" "proxy apply"
+t_contains "install.sh 保留末尾 = 且允许有效密钥对执行 xray restart" "$(cat "$_tup_call_log")" "xray restart"
+
+# 6c. legacy VLESS (none / 空 / 相同) 必须仍被阻断，不触发 proxy apply 或 xray restart
+for _tup_case_desc in "decryption=none" "decryption_empty" "identical_keys"; do
+    case "$_tup_case_desc" in
+        decryption=none)
+            printf 'PROXY_VLESS_ENABLED=1\nPROXY_VLESS_ENCRYPTION=none\nPROXY_VLESS_DECRYPTION=none\n' > "$_tup_vless_dir/etc/xray/state.env"
+            ;;
+        decryption_empty)
+            printf 'PROXY_VLESS_ENABLED=1\nPROXY_VLESS_ENCRYPTION=mlkem_enc=\nPROXY_VLESS_DECRYPTION=\n' > "$_tup_vless_dir/etc/xray/state.env"
+            ;;
+        identical_keys)
+            printf 'PROXY_VLESS_ENABLED=1\nPROXY_VLESS_ENCRYPTION=same_key=\nPROXY_VLESS_DECRYPTION=same_key=\n' > "$_tup_vless_dir/etc/xray/state.env"
+            ;;
+    esac
+    : > "$_tup_call_log"
+    _tup_blk_out="$(
+        export XMG_HOME="$_tup_vless_dir" XMG_BIN="$_tup_fake_xmg" XMG_ETC_DIR="$_tup_vless_dir/etc"
+        export XMG_STATE_FILE="$_tup_vless_dir/etc/xray/state.env" XMG_WARP_ENV_FILE="$_tup_vless_dir/warp/warp.env"
+        export XMG_XRAY_CONFIG="$_tup_vless_dir/xray/config.json" _TUP_CALL_LOG="$_tup_call_log"
+        source "$XMG_LIB_DIR/update.sh"
+        xmg_require_root() { return 0; }
+        xmg_update_pull() { return 0; }
+        xmg_update_run main 1 1 2>&1
+    )"
+    t_equals "update.sh 阻断旧 VLESS 场景 ($_tup_case_desc) 不调用 proxy/xray" "$(cat "$_tup_call_log")" ""
+    t_contains "update.sh 阻断旧 VLESS 场景 ($_tup_case_desc) 输出提示" "$_tup_blk_out" "VLESS+TLS"
+
+    : > "$_tup_call_log"
+    _tup_inst_blk_out="$(
+        export XMG_TEST_MODE=0 XMG_HOME="$_tup_vless_dir" XMG_BIN="$_tup_fake_xmg" XMG_ETC_DIR="$_tup_vless_dir/etc"
+        export XMG_XRAY_CONFIG="$_tup_vless_dir/xray/config.json" _TUP_CALL_LOG="$_tup_call_log"
+        source "$TESTS_DIR/../install.sh"
+        auto_refresh_on_upgrade 2>&1
+    )"
+    t_equals "install.sh 阻断旧 VLESS 场景 ($_tup_case_desc) 不调用 proxy/xray" "$(cat "$_tup_call_log")" ""
+    t_contains "install.sh 阻断旧 VLESS 场景 ($_tup_case_desc) 输出提示" "$_tup_inst_blk_out" "VLESS+TLS"
+done
+unset _tup_vless_dir _tup_fake_xmg _tup_call_log _tup_upd_valid_out _tup_upd_valid_rc _tup_case_desc _tup_blk_out _tup_inst_blk_out

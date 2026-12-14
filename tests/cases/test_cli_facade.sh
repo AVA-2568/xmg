@@ -101,6 +101,10 @@ EOF
 cat > "$MOCK_LIB/proxy.sh" <<'EOF'
 xmg_proxy_apply() { echo "MOCK_PROXY_APPLY:$*"; }
 xmg_proxy_status() { echo "MOCK_PROXY_STATUS:$*"; }
+xmg_proxy_vless_link() { echo "MOCK_PROXY_VLESS_LINK:$*"; }
+xmg_proxy_reality_link() { echo "MOCK_PROXY_REALITY_LINK:$*"; }
+xmg_proxy_ss2022_link() { echo "MOCK_PROXY_SS2022_LINK:$*"; }
+xmg_proxy_links_summary() { echo "MOCK_PROXY_LINKS_SUMMARY:$*"; }
 xmg_proxy_reality_sni_cli() { echo "MOCK_PROXY_REALITY_SNI:$*"; }
 xmg_proxy_menu() { echo "MOCK_PROXY_MENU:$*"; }
 EOF
@@ -118,6 +122,7 @@ EOF
 
 cat > "$MOCK_LIB/firewall.sh" <<'EOF'
 xmg_firewall_status() { echo "MOCK_FW_STATUS:$*"; }
+xmg_firewall_install() { echo "MOCK_FW_INSTALL:$*"; }
 xmg_firewall_allow() { echo "MOCK_FW_ALLOW:$*"; }
 xmg_firewall_allow_basic() { echo "MOCK_FW_ALLOW_BASIC:$*"; }
 xmg_firewall_enable() { echo "MOCK_FW_ENABLE:$*"; }
@@ -183,6 +188,9 @@ t_equals "tune 非法子命令返回 2" "$rc_tune_invalid" "2"
 # 4.2 firewall 子命令分发
 out_fw_status="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" firewall status)"
 t_equals "firewall status 路由" "$out_fw_status" "MOCK_FW_STATUS:"
+out_fw_install="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" firewall install)"
+t_equals "firewall install 路由" "$out_fw_install" "MOCK_FW_INSTALL:"
+t_contains "帮助含 firewall install" "$out_help" "install"
 out_fw_allow="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" firewall allow 8080/tcp)"
 t_equals "firewall allow 路由" "$out_fw_allow" "MOCK_FW_ALLOW:8080/tcp"
 out_fw_enable="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" firewall enable)"
@@ -232,6 +240,23 @@ out_det_mem="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" detect mem)"
 t_equals "detect mem 路由" "$out_det_mem" "MOCK_DETECT_MEM:"
 out_det_status="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" detect status)"
 t_equals "detect status 路由" "$out_det_status" "MOCK_DETECT_STATUS:"
+out_det_zero="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" detect)"
+t_equals "detect 无参默认路由到 status" "$out_det_zero" "MOCK_DETECT_STATUS:"
+
+# detect fallback 路径（未定义 xmg_detect_status / xmg_detect_container_restricted / xmg_os_summary 且未设置 XMG_NET_*）
+MOCK_LIB_DET_FB="$(mktemp -d)"
+cp "$MOCK_LIB"/*.sh "$MOCK_LIB_DET_FB/"
+cat > "$MOCK_LIB_DET_FB/detect.sh" <<'EOF'
+xmg_detect_virt() { echo "kvm"; }
+xmg_detect_mem_profile() { echo "low"; }
+xmg_detect_network() { :; }
+EOF
+out_det_fb="$(XMG_LIB_DIR="$MOCK_LIB_DET_FB" bash "$MAIN" detect 2>&1)"
+t_equals "detect fallback 无参退出码为 0" "$?" "0"
+t_contains "detect fallback 输出包含虚拟化" "$out_det_fb" "虚拟化: kvm"
+t_contains "detect fallback 输出包含网络拓扑默认值" "$out_det_fb" "IPv4=unknown"
+rm -rf "$MOCK_LIB_DET_FB"
+
 rc_det_invalid=0
 bash "$MAIN" detect not_exist_action >/dev/null 2>&1 || rc_det_invalid=$?
 t_equals "detect 非法子命令返回 2" "$rc_det_invalid" "2"
@@ -276,5 +301,15 @@ out_proxy_st="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" proxy status --json)"
 t_equals "proxy status 路由" "$out_proxy_st" "MOCK_PROXY_STATUS:--json"
 out_proxy_sni="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" proxy reality-sni list --region JP)"
 t_equals "proxy reality-sni 路由" "$out_proxy_sni" "MOCK_PROXY_REALITY_SNI:list --region JP"
+out_proxy_link_0="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" proxy link)"
+t_equals "proxy link 无参默认路由到 vless" "$out_proxy_link_0" "MOCK_PROXY_VLESS_LINK:"
+out_proxy_link_socks="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" proxy link socks)"
+t_equals "proxy link socks 路由" "$out_proxy_link_socks" "MOCK_PROXY_LINKS_SUMMARY:socks"
+out_proxy_link_all="$(XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" proxy link all)"
+t_equals "proxy link all 路由" "$out_proxy_link_all" "MOCK_PROXY_LINKS_SUMMARY:all"
+rc_proxy_link_bad=0
+XMG_LIB_DIR="$MOCK_LIB" bash "$MAIN" proxy link unknown >/dev/null 2>&1 || rc_proxy_link_bad=$?
+t_equals "proxy link 非法类型返回 2" "$rc_proxy_link_bad" "2"
+t_contains "帮助含 proxy link socks|all" "$out_help" "vless|reality|ss2022|socks|all"
 
 rm -rf "$MOCK_LIB"

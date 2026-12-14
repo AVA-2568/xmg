@@ -177,6 +177,43 @@ xmg_monitor_draw() {
         "$XMG_MONITOR_INTERVAL" "$XMG_CACHE_TTL" "$XMG_SERVICE_TTL"
 }
 
+_xmg_monitor_restore_trap() {
+    local sig="$1"
+    local saved="${2:-}"
+
+    if [ -z "$saved" ]; then
+        trap - "$sig"
+        return 0
+    fi
+
+    local cmd="$saved"
+    case "$cmd" in
+        "trap -- "*) cmd="${cmd#trap -- }" ;;
+        "trap "*)    cmd="${cmd#trap }" ;;
+        *)           return 1 ;;
+    esac
+
+    # 剥离尾部信号名（如 " SIGINT" / " EXIT"）
+    cmd="${cmd%"${cmd##*[![:space:]]}"}"
+    cmd="${cmd%[[:space:]][^[:space:]]*}"
+
+    if [ "$cmd" = "''" ] || [ -z "$cmd" ]; then
+        trap -- '' "$sig"
+        return 0
+    fi
+
+    if [ "$cmd" = "\\'" ]; then
+        cmd="'"
+    elif [[ "$cmd" == \'*\' ]]; then
+        cmd="${cmd#\'}"
+        cmd="${cmd%\'}"
+        local _sq="'\''" _q="'"
+        cmd="${cmd//"$_sq"/"$_q"}"
+    fi
+
+    trap -- "$cmd" "$sig"
+}
+
 xmg_monitor_loop() {
     local key="" saved_int="" saved_term="" saved_exit=""
     saved_int="$(trap -p INT)"; saved_term="$(trap -p TERM)"; saved_exit="$(trap -p EXIT)"
@@ -219,9 +256,9 @@ xmg_monitor_loop() {
                     xmg_monitor_show_cursor
                     xmg_monitor_clear
                     trap - INT TERM EXIT
-                    eval "$saved_int"
-                    eval "$saved_term"
-                    eval "$saved_exit"
+                    _xmg_monitor_restore_trap INT "$saved_int"
+                    _xmg_monitor_restore_trap TERM "$saved_term"
+                    _xmg_monitor_restore_trap EXIT "$saved_exit"
                     return 0
                     ;;
                 *)
@@ -236,9 +273,9 @@ xmg_monitor_loop() {
                 xmg_monitor_show_cursor
                 xmg_monitor_clear
                 trap - INT TERM EXIT
-                    eval "$saved_int"
-                    eval "$saved_term"
-                    eval "$saved_exit"
+                _xmg_monitor_restore_trap INT "$saved_int"
+                _xmg_monitor_restore_trap TERM "$saved_term"
+                _xmg_monitor_restore_trap EXIT "$saved_exit"
                 return 0
             fi
         fi

@@ -291,4 +291,21 @@ t_contains "native 安装失败回滚旧二进制" "$_core_geo_out" 'BIN=old-ker
 t_contains "native 安装失败回滚旧 geoip" "$_core_geo_out" 'GEOIP=old-geoip'
 t_contains "回滚移除首次新增 geosite 文件" "$_core_geo_out" 'GEOSITE=ABSENT'
 unset _core_geo_out
+
+_core_args_gate_rc=0
+_core_args_gate_out="$(
+    _groot="$_core_reg_dir/args-gate"
+    mkdir -p "$_groot/tmp" "$_groot/live"
+    export XMG_CORE_BIN_TARGET="$_groot/live/xray" XMG_CORE_GEODATA=0 XMG_XRAY_CONFIG="$_groot/no-config.json"
+    xmg_require_root() { return 0; }
+    xmg_core_memcheck() { return 0; }
+    xmg_core_resolve_tmpdir() { printf '%s\n' "$_groot/tmp"; }
+    xmg_state_load() { return 0; }
+    xmg_state_get() { case "${1:-}" in XRAY_CHANNEL) printf pinned ;; XRAY_PINNED_VERSION) printf '' ;; *) printf '%s' "${2:-}" ;; esac; }
+    xmg_core_install_native() { printf 'NATIVE_CALLED\n'; return 0; }
+    xmg_core_install
+)" || _core_args_gate_rc=$?
+t_equals "pinned 缺版本号时 xmg_core_install 拦截返回 4" "$_core_args_gate_rc" "4"
+t_not_contains "pinned 缺版本号时不调用 xmg_core_install_native" "$_core_args_gate_out" "NATIVE_CALLED"
+unset _core_args_gate_rc _core_args_gate_out
 unset _core_reg_dir _core_reg_hash _core_reg_rc _core_native_out

@@ -392,7 +392,7 @@ else
                 --vless-key-file /opt/xmg/etc/xray/acceptance/vless.key || true
             chk 'VLESS 内核配置验证' xmg xray validate
             chk 'VLESS Encryption/Vision/TLS 字段' jq -e --arg dec "$v_decryption" \
-                '.inbounds[] | select(.tag == "inbound-vless") | .settings.decryption == $dec and .settings.clients[0].flow == "xtls-rprx-vision" and .streamSettings.network == "xhttp" and .streamSettings.security == "tls"' /opt/xmg/xray/config.json
+                '.inbounds[] | select(.tag == "inbound-vless") | .settings.decryption == $dec and (.settings.users // .settings.clients)[0].flow == "xtls-rprx-vision" and .streamSettings.network == "xhttp" and .streamSettings.security == "tls"' /opt/xmg/xray/config.json
             chk '18443 VLESS TCP LISTEN' socket_bound tcp 18443
             chk 'VLESS 链接导出' xmg proxy link vless
         else

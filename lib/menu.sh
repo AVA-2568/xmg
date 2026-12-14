@@ -1015,8 +1015,7 @@ xmg_menu_vps_ops() {
 
         case "$choice" in
             1)
-                _xmg_menu_ensure_func doctor.sh xmg_doctor_run && { xmg_doctor_run || true; }
-                _xmg_menu_pause
+                _xmg_menu_ensure_func doctor.sh xmg_doctor_menu && { xmg_doctor_menu || true; }
                 ;;
             2)
                 _xmg_menu_ensure_func selftest.sh xmg_selftest_run && { xmg_selftest_run || true; }
@@ -1273,7 +1272,7 @@ xmg_menu_show() {
 
     cat <<'EOF'
 【代理配置与出站】
-  1. 节点代理管理        (REALITY / VLESS+TLS / SOCKS5 / 换域名 / 链接)
+  1. 节点代理管理        (REALITY / VLESS+TLS / SS2022 / SOCKS5 / 链接)
   2. WARP 出站与分流     (全局清洁出口 / AI流媒体分流 / GEO 管理)
   3. 内核与 Xray 服务    (安装切换版本 / 启停日志 / 机型同步)
 

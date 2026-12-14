@@ -39,7 +39,7 @@ XMG $XMG_VERSION
   xmg proxy disable <socks|vless|reality|ss2022>  停用某方案
   xmg proxy export         导出当前状态（含明文，勿贴终端）
   xmg proxy acme <域名>    申请并写入证书
-  xmg proxy link [vless|reality|ss2022]  查看客户端节点分享链接
+  xmg proxy link [vless|reality|ss2022|socks|all]  查看客户端节点分享链接
   xmg proxy keygen         生成 REALITY 密钥对（privateKey / pbk）
   xmg proxy reality-sni <list|next|set|check> [选项]  REALITY 伪装域名测速、验真与切换
   xmg proxy menu           代理方案交互向导
@@ -50,7 +50,7 @@ XMG $XMG_VERSION
   xmg warp [apply|auto|enable|disable|status|optimize|test|export|import|geo|uninstall|menu] WARP 原生出站管理
             enable routing --geo auto|off|slim|std|full  指定分流地理数据档位
   xmg tune [auto|bbr|net|dns|dot|swap|time|ntp|status|menu] 系统与内核网络调优
-  xmg firewall [status|allow|enable|disable|reload|flush|menu] 防火墙端口管理
+  xmg firewall [status|install|allow|enable|disable|reload|flush|menu] 防火墙端口管理
   xmg ssh [status|port|disable-pwd|enable-pwd|fail2ban|menu] SSH 安全与防爆破
   xmg xray [start|stop|restart|reload|status|validate|test|diag|menu] Xray 服务生命周期与配置校验
   xmg maint [update|clean|vnstat|disk|ps|inspect|drop-caches|journal-limit|menu] 系统日常维护与清理
@@ -252,10 +252,12 @@ xmg_main() {
                 acme)        shift; xmg_state_init; xmg_proxy_acme_issue "$@" ;;
                 link)        shift; xmg_state_init
                              case "${1:-vless}" in
-                                 reality) shift; xmg_proxy_reality_link "$@" ;;
-                                 ss2022)  shift; xmg_proxy_ss2022_link "$@" ;;
-                                 vless)   shift; xmg_proxy_vless_link "$@" ;;
-                                 *)       xmg_error "未知的 link 类型: $1（可选 vless|reality|ss2022）"; exit 2 ;;
+                                 reality) [ "$#" -gt 0 ] && shift || true; xmg_proxy_reality_link "$@" ;;
+                                 ss2022)  [ "$#" -gt 0 ] && shift || true; xmg_proxy_ss2022_link "$@" ;;
+                                 vless)   [ "$#" -gt 0 ] && shift || true; xmg_proxy_vless_link "$@" ;;
+                                 socks)   [ "$#" -gt 0 ] && shift || true; xmg_proxy_links_summary socks "$@" ;;
+                                 all)     [ "$#" -gt 0 ] && shift || true; xmg_proxy_links_summary all "$@" ;;
+                                 *)       xmg_error "未知的 link 类型: $1（可选 vless|reality|ss2022|socks|all）"; exit 2 ;;
                              esac
                              ;;
                 keygen)      shift; xmg_state_init; xmg_proxy_reality_keygen "$@" ;;
@@ -327,6 +329,7 @@ xmg_main() {
             source "$XMG_LIB_DIR/firewall.sh"
             case "${1:-menu}" in
                 status)  shift; xmg_firewall_status "$@" ;;
+                install) shift; xmg_firewall_install "$@" ;;
                 allow)
                     shift
                     if [ $# -gt 0 ] && declare -F xmg_firewall_allow >/dev/null 2>&1; then
@@ -385,30 +388,51 @@ xmg_main() {
                 net)
                     shift
                     xmg_detect_network "$@"
-                    echo "IPv4=$XMG_NET_IPV4 IPv6=$XMG_NET_IPV6 NAT=$XMG_NET_NAT NAT64=$XMG_NET_NAT64"
+                    echo "IPv4=${XMG_NET_IPV4:-unknown} IPv6=${XMG_NET_IPV6:-unknown} NAT=${XMG_NET_NAT:-unknown} NAT64=${XMG_NET_NAT64:-unknown}"
                     ;;
                 os)
                     shift
-                    xmg_os_detect force
-                    echo "发行版: $XMG_OS_PRETTY"
-                    echo "家族: $XMG_OS_FAMILY (id=$XMG_OS_ID ver=${XMG_OS_VER:-unknown})"
-                    echo "init: $XMG_INIT_SYSTEM"
-                    echo "包管理器: $(xmg_pkg_mgr)"
+                    if declare -F xmg_os_detect >/dev/null 2>&1; then
+                        xmg_os_detect force
+                    fi
+                    echo "发行版: ${XMG_OS_PRETTY:-unknown}"
+                    echo "家族: ${XMG_OS_FAMILY:-unknown} (id=${XMG_OS_ID:-unknown} ver=${XMG_OS_VER:-unknown})"
+                    echo "init: ${XMG_INIT_SYSTEM:-unknown}"
+                    if declare -F xmg_pkg_mgr >/dev/null 2>&1; then
+                        echo "包管理器: $(xmg_pkg_mgr)"
+                    else
+                        echo "包管理器: unknown"
+                    fi
                     ;;
                 status)
-                    shift
-                        _v="$(xmg_detect_virt)"
-                        _m="$(xmg_detect_mem_profile)"
-                        _r="normal"
-                        if ! xmg_detect_container_restricted; then
-                            _r="restricted"
+                    [ "$#" -gt 0 ] && shift || true
+                    if declare -F xmg_detect_status >/dev/null 2>&1; then
+                        xmg_detect_status "$@"
+                    else
+                        local _v="unknown" _m="unknown" _r="normal" _os="unknown"
+                        if declare -F xmg_detect_virt >/dev/null 2>&1; then
+                            _v="$(xmg_detect_virt)"
                         fi
-                        xmg_detect_network
-                        echo "系统: $(xmg_os_summary)"
+                        if declare -F xmg_detect_mem_profile >/dev/null 2>&1; then
+                            _m="$(xmg_detect_mem_profile)"
+                        fi
+                        if declare -F xmg_detect_container_restricted >/dev/null 2>&1; then
+                            if ! xmg_detect_container_restricted; then
+                                _r="restricted"
+                            fi
+                        fi
+                        if declare -F xmg_detect_network >/dev/null 2>&1; then
+                            xmg_detect_network
+                        fi
+                        if declare -F xmg_os_summary >/dev/null 2>&1; then
+                            _os="$(xmg_os_summary)"
+                        fi
+                        echo "系统: $_os"
                         echo "虚拟化: $_v"
                         echo "内存分档: $_m"
                         echo "容器特权: $_r"
-                        echo "网络拓扑: IPv4=$XMG_NET_IPV4 IPv6=$XMG_NET_IPV6 NAT=$XMG_NET_NAT NAT64=$XMG_NET_NAT64"
+                        echo "网络拓扑: IPv4=${XMG_NET_IPV4:-unknown} IPv6=${XMG_NET_IPV6:-unknown} NAT=${XMG_NET_NAT:-unknown} NAT64=${XMG_NET_NAT64:-unknown}"
+                    fi
                     ;;
                 *)      xmg_error "未知的 detect 子命令: $1"; exit 2 ;;
             esac
@@ -441,9 +465,9 @@ xmg_main() {
             ;;
         os)
             xmg_os_detect force
-            echo "发行版 : $XMG_OS_PRETTY"
-            echo "ID     : $XMG_OS_ID (family=$XMG_OS_FAMILY, ver=${XMG_OS_VER:-unknown})"
-            echo "Init   : $XMG_INIT_SYSTEM"
+            echo "发行版 : ${XMG_OS_PRETTY:-unknown}"
+            echo "ID     : ${XMG_OS_ID:-unknown} (family=${XMG_OS_FAMILY:-unknown}, ver=${XMG_OS_VER:-unknown})"
+            echo "Init   : ${XMG_INIT_SYSTEM:-unknown}"
             echo "包管理 : $(xmg_pkg_mgr)"
             if command -v ufw >/dev/null 2>&1; then
                 echo "防火墙 : ufw"

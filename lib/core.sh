@@ -226,18 +226,14 @@ _xmg_core_snapshot_geodata() {
     [ ! -L "$data_dir" ] || return 1
     [ ! -e "$data_dir" ] || [ -d "$data_dir" ] || return 1
     mkdir -p -- "$backup_dir/geodata" || return 1
-    if [ -d "$data_dir" ]; then printf '1
-' > "$backup_dir/geodata/dir-present"; else printf '0
-' > "$backup_dir/geodata/dir-present"; fi
+    if [ -d "$data_dir" ]; then printf '1\n' > "$backup_dir/geodata/dir-present"; else printf '0\n' > "$backup_dir/geodata/dir-present"; fi
     for file in geoip.dat geosite.dat; do
         if [ -e "$data_dir/$file" ] || [ -L "$data_dir/$file" ]; then
             [ -f "$data_dir/$file" ] && [ ! -L "$data_dir/$file" ] || return 1
             cp -p -- "$data_dir/$file" "$backup_dir/geodata/$file" || return 1
-            printf '1
-' > "$backup_dir/geodata/$file.present" || return 1
+            printf '1\n' > "$backup_dir/geodata/$file.present" || return 1
         else
-            printf '0
-' > "$backup_dir/geodata/$file.present" || return 1
+            printf '0\n' > "$backup_dir/geodata/$file.present" || return 1
         fi
     done
 }
@@ -271,7 +267,7 @@ _xmg_core_restore_geodata() {
 }
 
 _xmg_core_rollback_install() {
-    local backup_dir="${1:-}" target="${2:-}" had_binary="${3:-0}" data_dir="${4:-/usr/local/share/xray}" rc=0
+    local backup_dir="${1:-}" target="${2:-}" had_binary="${3:-0}" data_dir="${4:-${XMG_CORE_GEODATA_DIR:-/usr/local/share/xray}}" rc=0
     if [ "$had_binary" = 1 ]; then
         _xmg_core_restore_binary "$backup_dir/xray.previous" "$target" || rc=1
     else
@@ -309,21 +305,22 @@ xmg_core_install() {
     if [ "${XMG_CORE_GEODATA:-0}" = 1 ]; then
         _xmg_core_snapshot_geodata "$backup_dir" || { rm -rf -- "$backup_dir"; xmg_error "无法快照 Xray geodata，取消安装"; return 4; }
     fi
+    args="$(xmg_core_install_args)" || { rm -rf -- "$backup_dir"; return 4; }
     channel="$(xmg_state_get XRAY_CHANNEL stable)" || { rm -rf -- "$backup_dir"; return 4; }
     xmg_core_install_native "$channel" || install_rc=$?
     if [ "$install_rc" -ne 0 ]; then
         rollback_rc=0
-        _xmg_core_rollback_install "$backup_dir" "$target" "$had_binary" || rollback_rc=$?
+        _xmg_core_rollback_install "$backup_dir" "$target" "$had_binary" "$XMG_CORE_GEODATA_DIR" || rollback_rc=$?
         if [ "$rollback_rc" -eq 0 ]; then rm -rf -- "$backup_dir"; else xmg_error "安装失败且回滚不完整；保留备份: $backup_dir"; fi
         xmg_error "Xray 官方内核安装失败"; return 4
     fi
     if xmg_core_patch_systemd_unit "$cfg_path"; then :; else
-        rollback_rc=0; _xmg_core_rollback_install "$backup_dir" "$target" "$had_binary" || rollback_rc=$?
+        rollback_rc=0; _xmg_core_rollback_install "$backup_dir" "$target" "$had_binary" "$XMG_CORE_GEODATA_DIR" || rollback_rc=$?
         if [ "$rollback_rc" -eq 0 ]; then rm -rf -- "$backup_dir"; else xmg_error "服务注册失败且回滚不完整；保留备份: $backup_dir"; fi
         xmg_error "Xray 服务注册失败，已恢复安装前文件状态"; return 4
     fi
     if xmg_svc_reload_manager; then :; else
-        rollback_rc=0; _xmg_core_rollback_install "$backup_dir" "$target" "$had_binary" || rollback_rc=$?
+        rollback_rc=0; _xmg_core_rollback_install "$backup_dir" "$target" "$had_binary" "$XMG_CORE_GEODATA_DIR" || rollback_rc=$?
         if [ "$rollback_rc" -eq 0 ]; then rm -rf -- "$backup_dir"; else xmg_error "管理器重载失败且回滚不完整；保留备份: $backup_dir"; fi
         xmg_error "Xray 服务管理器重载失败"; return 4
     fi
@@ -336,7 +333,7 @@ xmg_core_install() {
             if [ "$restart_rc" -ne 0 ]; then
                 xmg_error "新内核重启验证失败，正在回滚内核与 geodata"
                 rollback_rc=0
-                _xmg_core_rollback_install "$backup_dir" "$target" "$had_binary" || rollback_rc=$?
+                _xmg_core_rollback_install "$backup_dir" "$target" "$had_binary" "$XMG_CORE_GEODATA_DIR" || rollback_rc=$?
                 if [ "$rollback_rc" -eq 0 ] && [ "$had_binary" = 1 ]; then
                     if declare -F xmg_xray_restart_hard >/dev/null 2>&1; then xmg_xray_restart_hard >/dev/null 2>&1 || rollback_rc=$?
                     else xmg_svc_restart_verified "${XMG_XRAY_SERVICE:-xray}" 8 >/dev/null 2>&1 || rollback_rc=$?; fi
@@ -517,7 +514,8 @@ xmg_core_install_native() {
 # ===== systemd/OpenRC 服务注册桥接 =====
 _xmg_core_ensure_xray_module() {
     if ! declare -F xmg_xray_patch_systemd_unit >/dev/null 2>&1; then
-        local xray_file="${XMG_LIB_DIR:-$(dirname "${BASH_SOURCE[0]}")}/xray.sh"
+        local xray_file=""
+        xray_file="${XMG_LIB_DIR:-$(dirname "${BASH_SOURCE[0]}")}/xray.sh"
         if [ -r "$xray_file" ]; then
             # shellcheck source=/dev/null
             source "$xray_file"

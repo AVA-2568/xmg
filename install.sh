@@ -472,10 +472,17 @@ auto_refresh_on_upgrade() {
     [ -x "$XMG_BIN" ] || return 0
     [ -f "$state_f" ] || [ -f "$warp_env" ] || return 0
 
-    local w_on="" w_mode="" w_geo="" vless_on=0 has_managed_inbound=0 _k="" _v=""
+    local w_on="" w_mode="" w_geo="" vless_on=0 vless_enc="" vless_dec="" vless_legacy_block=0 has_managed_inbound=0 _line="" _k="" _v=""
     if [ -f "$state_f" ]; then
-        while IFS='=' read -r _k _v || [ -n "$_k" ]; do
-            _v="${_v%$'\r'}"
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            _line="${_line%$'\r'}"
+            case "$_line" in
+                ''|'#'*) continue ;;
+                *=*) ;;
+                *) continue ;;
+            esac
+            _k="${_line%%=*}"
+            _v="${_line#*=}"
             _v="${_v//\"/}"
             _v="${_v//[[:space:]]/}"
             case "$_k" in
@@ -485,6 +492,8 @@ auto_refresh_on_upgrade() {
                 PROXY_VLESS_ENABLED)
                     [ "$_v" = "1" ] && { has_managed_inbound=1; vless_on=1; }
                     ;;
+                PROXY_VLESS_ENCRYPTION) vless_enc="$_v" ;;
+                PROXY_VLESS_DECRYPTION) vless_dec="$_v" ;;
                 PROXY_SOCKS_ENABLED|PROXY_REALITY_ENABLED|PROXY_SS2022_ENABLED)
                     [ "$_v" = "1" ] && has_managed_inbound=1
                     ;;
@@ -492,8 +501,15 @@ auto_refresh_on_upgrade() {
         done < "$state_f"
     fi
     if [ -f "$warp_env" ]; then
-        while IFS='=' read -r _k _v || [ -n "$_k" ]; do
-            _v="${_v%$'\r'}"
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            _line="${_line%$'\r'}"
+            case "$_line" in
+                ''|'#'*) continue ;;
+                *=*) ;;
+                *) continue ;;
+            esac
+            _k="${_line%%=*}"
+            _v="${_line#*=}"
             _v="${_v//\"/}"
             _v="${_v//[[:space:]]/}"
             case "$_k" in
@@ -509,7 +525,13 @@ auto_refresh_on_upgrade() {
     esac
 
     if [ "$vless_on" = "1" ]; then
-        yellow "检测到已有 VLESS+TLS 节点；升级不会自动迁移、重渲染或重启。请先重新配置节点，再手动执行 xmg xray restart。"
+        if [ -z "$vless_enc" ] || [ "$vless_enc" = "none" ] || [ -z "$vless_dec" ] || [ "$vless_dec" = "none" ] || [ "$vless_enc" = "$vless_dec" ]; then
+            vless_legacy_block=1
+        fi
+    fi
+
+    if [ "$vless_legacy_block" = "1" ]; then
+        yellow "检测到缺少有效密钥的旧 VLESS+TLS 节点；升级不会自动迁移、重渲染或重启。请先重新配置节点，再手动执行 xmg xray restart。"
         return 0
     fi
 

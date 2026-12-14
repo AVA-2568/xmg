@@ -1756,7 +1756,7 @@ xmg_warp_enable() {
                 fi
                 # 宿主缺失、隧道能承载的那一族全量走 WARP（纯 v4 宿主 + 双栈隧道 → ::/0）
                 local _wonly=""
-                _wonly="$(_xmg_warp_tunnel_only_cidr "$_wtun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}")"
+                _wonly="$(_xmg_warp_tunnel_only_cidr "$_wtun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}" || true)"
                 if [ -n "$_wonly" ]; then
                     # 全量网段前必须先放行私有/保留段，否则回环与内网目标会被吞进隧道
                     v6_fallback_rule="$(printf ', { "type": "field", "outboundTag": "direct", "ip": %s }, { "type": "field", "outboundTag": "warp-out", "ip": [ "%s" ] }' "$(_xmg_warp_private_cidrs_json)" "$_wonly")"
@@ -2340,7 +2340,7 @@ xmg_warp_disable() {
         bak="$(_xmg_warp_backup_config "$xray_cfg")"
         [ -n "$bak" ] && xmg_info "已安全备份当前原始 Xray 配置至: $bak"
         local tmp_cfg="" jq_file=""
-        tmp_cfg="$(umask 077; mktemp "$(dirname "$xray_cfg")/.xray.warp.XXXXXX")" || {
+        tmp_cfg="$(umask 077; mktemp "${xray_cfg}.tmp.XXXXXX.json")" || {
             _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
             return 1
         }
@@ -2545,20 +2545,67 @@ xmg_warp_uninstall() {
 
 # ===== 运行状态与出口诊断 =====
 
+_xmg_warp_read_local_state() {
+    local _out_en="$1" _out_mode="$2" _out_geo="$3"
+    local _l_en=0 _l_mode="global" _l_geo="auto"
+    local _state_file="${XMG_STATE_FILE:-${XMG_XRAY_STATE_DIR:-${XMG_ETC_DIR:-${XMG_HOME:-/opt/xmg}/etc}/xray}/state.env}"
+    local _sk="" _sv=""
+    if [ -r "$_state_file" ]; then
+        while IFS='=' read -r _sk _sv || [ -n "$_sk" ]; do
+            case "$_sk" in
+                ''|'#'*) continue ;;
+            esac
+            _sv="${_sv%$'\r'}"
+            _sv="${_sv#\"}"
+            _sv="${_sv%\"}"
+            _sv="${_sv//[[:space:]]/}"
+            case "$_sk" in
+                WARP_ENABLED)
+                    [ "$_sv" = "1" ] && _l_en=1
+                    [ "$_sv" = "0" ] && _l_en=0
+                    ;;
+                WARP_MODE)     [ -n "$_sv" ] && _l_mode="$_sv" ;;
+                WARP_GEO_MODE) [ -n "$_sv" ] && _l_geo="$_sv" ;;
+            esac
+        done < "$_state_file"
+    fi
+
+    if [ -r "$XMG_WARP_ENV_FILE" ]; then
+        local _wk="" _wv=""
+        while IFS='=' read -r _wk _wv || [ -n "$_wk" ]; do
+            case "$_wk" in
+                ''|'#'*) continue ;;
+            esac
+            _wv="${_wv%$'\r'}"
+            _wv="${_wv#\"}"
+            _wv="${_wv%\"}"
+            _wv="${_wv//[[:space:]]/}"
+            case "$_wk" in
+                WARP_ENABLED)
+                    [ "$_wv" = "1" ] && _l_en=1
+                    [ "$_wv" = "0" ] && _l_en=0
+                    ;;
+                WARP_MODE)     [ -n "$_wv" ] && _l_mode="$_wv" ;;
+                WARP_GEO_MODE) [ -n "$_wv" ] && _l_geo="$_wv" ;;
+            esac
+        done < "$XMG_WARP_ENV_FILE"
+    elif [ -f "$XMG_WARP_XRAY_OUTBOUND" ]; then
+        _l_en=1
+    fi
+
+    printf -v "$_out_en" '%s' "$_l_en"
+    printf -v "$_out_mode" '%s' "$_l_mode"
+    printf -v "$_out_geo" '%s' "$_l_geo"
+}
+
 xmg_warp_status() {
     _xmg_warp_ensure_net_detected
     echo "==================== WARP 运行状态与出口诊断 ===================="
     printf "架构模式        : Xray 原生 WireGuard 进程内出站 (方案 A)\n"
     printf "防失联保护      : 宿主机 100%% 零网卡/零路由接管，SSH 物理级绝对不失联\n"
 
-    local is_enabled=0
-    local cur_mode="global"
-    if [ -f "$XMG_WARP_ENV_FILE" ]; then
-        grep -q '^WARP_ENABLED=1' "$XMG_WARP_ENV_FILE" 2>/dev/null && is_enabled=1
-        cur_mode="$(grep -E '^WARP_MODE=' "$XMG_WARP_ENV_FILE" 2>/dev/null | cut -d= -f2 || echo "global")"
-    elif [ -f "$XMG_WARP_XRAY_OUTBOUND" ]; then
-        is_enabled=1
-    fi
+    local is_enabled=0 cur_mode="global" _geo_mode="auto"
+    _xmg_warp_read_local_state is_enabled cur_mode _geo_mode
 
     printf "服务状态        : "
     if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
@@ -2638,8 +2685,7 @@ xmg_warp_status() {
     printf "接管模式        : %s\n" "$([ "$cur_mode" = "routing" ] && echo "流媒体/AI 智能分流" || echo "全局清洁接管 (默认出站走 WARP，隐藏高污染本机 IP)")"
     if [ "$cur_mode" = "routing" ]; then
         local geo_set="" geo_eff="" geo_note=""
-        geo_set="$(grep -E '^WARP_GEO_MODE=' "$XMG_WARP_ENV_FILE" 2>/dev/null | cut -d= -f2 || true)"
-        [ -n "$geo_set" ] || geo_set="auto"
+        geo_set="${_geo_mode:-auto}"
         geo_eff="$(xmg_warp_geo_mode_resolve "$geo_set")"
         if xmg_warp_geo_available; then
             geo_note="$(xmg_warp_geo_dir)/geosite.dat $(( $(_xmg_warp_geo_size "$XMG_WARP_GEOSITE_FILE") / 1024 ))KB"
@@ -2656,7 +2702,7 @@ xmg_warp_status() {
         _tv6="$(_xmg_warp_json_val "$_st_acc_raw" "address_v6")"
         _tfam="$(_xmg_warp_tunnel_family "$_tv4" "$_tv6")"
         local _sonly=""
-        _sonly="$(_xmg_warp_tunnel_only_cidr "$_tfam" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}")"
+        _sonly="$(_xmg_warp_tunnel_only_cidr "$_tfam" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}" || true)"
         if [ -n "$_sonly" ]; then
             _sfb="已开启 (宿主机缺失的 $_sonly 全量走 WARP)"
         elif _xmg_warp_family_fallback "$_tfam" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}"; then
@@ -3150,19 +3196,7 @@ _xmg_warp_last_probe_summary() {
 
 _xmg_warp_read_local_summary() {
     local is_enabled=0 cur_mode="global" geo_mode="auto"
-    local _ek="" _ev=""
-    if [ -f "$XMG_WARP_ENV_FILE" ]; then
-        while IFS='=' read -r _ek _ev || [ -n "$_ek" ]; do
-            _ev="${_ev%$'\r'}"; _ev="${_ev//\"/}"; _ev="${_ev//[[:space:]]/}"
-            case "$_ek" in
-                WARP_ENABLED) [ "$_ev" = "1" ] && is_enabled=1 ;;
-                WARP_MODE)    [ -n "$_ev" ] && cur_mode="$_ev" ;;
-                WARP_GEO_MODE) [ -n "$_ev" ] && geo_mode="$_ev" ;;
-            esac
-        done < "$XMG_WARP_ENV_FILE"
-    elif [ -f "$XMG_WARP_XRAY_OUTBOUND" ]; then
-        is_enabled=1
-    fi
+    _xmg_warp_read_local_state is_enabled cur_mode geo_mode
 
     local status_str="未启用 (直连出站)"
     if [ "$is_enabled" -eq 1 ]; then

@@ -602,11 +602,11 @@ _xmg_warp_tunnel_only_cidr() {
         return 1
     fi
     if [ "$hv4" = "0" ] && { [ "$tun" = "v4" ] || [ "$tun" = "dual" ]; }; then
-        printf '0.0.0.0/0'
+        _xmg_warp_tunnel_cidr v4
         return 0
     fi
     if [ "$hv6" = "0" ] && { [ "$tun" = "v6" ] || [ "$tun" = "dual" ]; }; then
-        printf '::/0'
+        _xmg_warp_tunnel_cidr v6
         return 0
     fi
     return 1
@@ -782,14 +782,16 @@ _xmg_render_config_bash() {
     local socks_listen="$6" socks_port="$7" socks_user="$8" socks_pass="$9" socks_udp_bool="${10}"
     local vless_listen="${11}" vless_port="${12}" vless_domain="${13}" vless_uuid="${14}"
     local vless_path="${15}" vless_mode="${16}" vless_cert_file="${17}" vless_key_file="${18}"
-    local warp_on="${19:-$(_xmg_render_get_val WARP_ENABLED 0)}"
-    local warp_mode="${20:-$(_xmg_render_get_val WARP_MODE global)}"
-    local warp_endpoint="${21:-$(_xmg_render_get_val WARP_ENDPOINT "")}"
-    local warp_privkey="${22:-$(_xmg_render_get_val WARP_PRIVATE_KEY "")}"
-    local warp_pubkey="${23:-$(_xmg_render_get_val WARP_PUBLIC_KEY "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=")}"
-    local warp_v4="${24:-$(_xmg_render_get_val WARP_IPV4 "")}"
-    local warp_v6="${25:-$(_xmg_render_get_val WARP_IPV6 "")}"
-    local warp_reserved="${26:-$(_xmg_render_get_val WARP_RESERVED "[0,0,0]")}"
+    local warp_on="" warp_mode="" warp_endpoint="" warp_privkey=""
+    local warp_pubkey="" warp_v4="" warp_v6="" warp_reserved=""
+    warp_on="${19:-$(_xmg_render_get_val WARP_ENABLED 0)}"
+    warp_mode="${20:-$(_xmg_render_get_val WARP_MODE global)}"
+    warp_endpoint="${21:-$(_xmg_render_get_val WARP_ENDPOINT "")}"
+    warp_privkey="${22:-$(_xmg_render_get_val WARP_PRIVATE_KEY "")}"
+    warp_pubkey="${23:-$(_xmg_render_get_val WARP_PUBLIC_KEY "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=")}"
+    warp_v4="${24:-$(_xmg_render_get_val WARP_IPV4 "")}"
+    warp_v6="${25:-$(_xmg_render_get_val WARP_IPV6 "")}"
+    warp_reserved="${26:-$(_xmg_render_get_val WARP_RESERVED "[0,0,0]")}"
 
     # 数字保底
     bufsz="$(_xmg_render_norm_int "$bufsz" 4 1 4096)"
@@ -1198,7 +1200,7 @@ _xmg_render_config_bash() {
         # 宿主缺失的那一族，只要隧道能承载就全量交给 WARP：
         # 纯 IPv4 宿主 + 双栈隧道时，IPv6 目标只有隧道这一条路能走。
         local _wonly=""
-        _wonly="$(_xmg_warp_tunnel_only_cidr "$_wtun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}")"
+        _wonly="$(_xmg_warp_tunnel_only_cidr "$_wtun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}" || true)"
         if [ -n "$_wonly" ]; then
             # 先放行私有/保留段：全量网段字面上包含回环与内网，塞进隧道只会失败
             printf ',\n'
@@ -1664,7 +1666,7 @@ xmg_render_config() {
         local _warp_tun="" _warp_strategy="AsIs" _warp_ip_cond="[]" _warp_only="[]"
         _warp_tun="$(_xmg_warp_tunnel_family "$warp_v4" "$warp_v6")"
         local _wo=""
-        _wo="$(_xmg_warp_tunnel_only_cidr "$_warp_tun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}")"
+        _wo="$(_xmg_warp_tunnel_only_cidr "$_warp_tun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}" || true)"
         if [ -n "$_wo" ]; then _warp_only="[\"$_wo\"]"; fi
         if _xmg_warp_need_ip_match "$_warp_tun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}"; then
             _warp_strategy="IPIfNonMatch"

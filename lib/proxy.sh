@@ -1102,6 +1102,17 @@ _xmg_proxy_kernel_version() {
     fi
 }
 
+_xmg_proxy_json_int() {
+    local val="${1:-}"
+    case "$val" in
+        ''|*[!0-9]*) printf '0'; return 0 ;;
+    esac
+    while [ "${#val}" -gt 1 ] && [ "${val#0}" != "$val" ]; do
+        val="${val#0}"
+    done
+    printf '%s' "$val"
+}
+
 xmg_proxy_status() {
     declare -F xmg_state_init >/dev/null 2>&1 && xmg_state_init
     local json=0
@@ -1118,8 +1129,14 @@ xmg_proxy_status() {
 
     # JSON 分支：绝不输出任何密码/私钥字段
     if [ "$json" -eq 1 ]; then
+        local json_socks_on json_vless_on json_socks_port json_vless_port json_bufsz
         local reality_on reality_port reality_sni ext_port ext_json="null"
         local vless_ext_json="null" reality_ext_json="null" tmp_ext=""
+        json_socks_on="$(_xmg_proxy_json_int "$socks_on")"
+        json_vless_on="$(_xmg_proxy_json_int "$vless_on")"
+        json_socks_port="$(_xmg_proxy_json_int "$socks_port")"
+        json_vless_port="$(_xmg_proxy_json_int "$vless_port")"
+        json_bufsz="$(_xmg_proxy_json_int "$(xmg_state_get XMG_BUFFER_SIZE)")"
         reality_on="$(xmg_state_get PROXY_REALITY_ENABLED 0)"
         reality_port="$(xmg_state_get PROXY_REALITY_PORT 8443)"
         reality_sni="$(xmg_state_get PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
@@ -1127,25 +1144,26 @@ xmg_proxy_status() {
         [ "$reality_on" = "1" ] || reality_on=0
         case "$reality_port" in
             ''|*[!0-9]*) reality_port=8443 ;;
+            *) reality_port="$(_xmg_proxy_json_int "$reality_port")" ;;
         esac
         ext_port="$(xmg_state_get PROXY_EXTERNAL_PORT "")"
         tmp_ext="$(xmg_state_get PROXY_VLESS_EXTERNAL_PORT "")"
-        case "$tmp_ext" in ''|*[!0-9]*) ;; *) vless_ext_json="$tmp_ext" ;; esac
+        case "$tmp_ext" in ''|*[!0-9]*) ;; *) vless_ext_json="$(_xmg_proxy_json_int "$tmp_ext")" ;; esac
         tmp_ext="$(xmg_state_get PROXY_REALITY_EXTERNAL_PORT "")"
-        case "$tmp_ext" in ''|*[!0-9]*) ;; *) reality_ext_json="$tmp_ext" ;; esac
+        case "$tmp_ext" in ''|*[!0-9]*) ;; *) reality_ext_json="$(_xmg_proxy_json_int "$tmp_ext")" ;; esac
         case "$ext_port" in
             ''|*[!0-9]*) ;;
-            *) ext_json="$ext_port" ;;
+            *) ext_json="$(_xmg_proxy_json_int "$ext_port")" ;;
         esac
 
         printf '{\n'
-        printf '  "socks_enabled": %s,\n' "$socks_on"
+        printf '  "socks_enabled": %s,\n' "$json_socks_on"
         printf '  "socks_listen": "%s",\n' "$(xmg_json_escape "$(xmg_state_get PROXY_SOCKS_LISTEN)")"
-        printf '  "socks_port": %s,\n' "$socks_port"
+        printf '  "socks_port": %s,\n' "$json_socks_port"
         printf '  "socks_user": "%s",\n' "$(xmg_json_escape "$(xmg_state_get PROXY_SOCKS_USER)")"
-        printf '  "vless_enabled": %s,\n' "$vless_on"
+        printf '  "vless_enabled": %s,\n' "$json_vless_on"
         printf '  "vless_listen": "%s",\n' "$(xmg_json_escape "$(xmg_state_get PROXY_VLESS_LISTEN)")"
-        printf '  "vless_port": %s,\n' "$vless_port"
+        printf '  "vless_port": %s,\n' "$json_vless_port"
         printf '  "vless_domain": "%s",\n' "$(xmg_json_escape "$vless_domain")"
         printf '  "vless_path": "%s",\n' "$(xmg_json_escape "$vless_path")"
         printf '  "vless_mode": "%s",\n' "$(xmg_json_escape "$vless_mode")"
@@ -1154,8 +1172,8 @@ xmg_proxy_status() {
         ss_port="$(xmg_state_get PROXY_SS2022_PORT 8388)"
         ss_external="$(xmg_state_get PROXY_SS2022_EXTERNAL_PORT "")"
         [ "$ss_enabled" = "1" ] || ss_enabled=0
-        case "$ss_port" in ''|*[!0-9]*) ss_port=8388 ;; esac
-        case "$ss_external" in ''|*[!0-9]*) ss_external=null ;; esac
+        case "$ss_port" in ''|*[!0-9]*) ss_port=8388 ;; *) ss_port="$(_xmg_proxy_json_int "$ss_port")" ;; esac
+        case "$ss_external" in ''|*[!0-9]*) ss_external=null ;; *) ss_external="$(_xmg_proxy_json_int "$ss_external")" ;; esac
         printf '  "ss2022_enabled": %s,\n' "$ss_enabled"
         printf '  "ss2022_port": %s,\n' "$ss_port"
         printf '  "ss2022_external_port": %s,\n' "$ss_external"
@@ -1166,7 +1184,7 @@ xmg_proxy_status() {
         printf '  "vless_external_port": %s,\n' "$vless_ext_json"
         printf '  "reality_external_port": %s,\n' "$reality_ext_json"
         printf '  "public_host": "%s",\n' "$(xmg_json_escape "$(xmg_state_get PROXY_PUBLIC_HOST "")")"
-        printf '  "buffer_size": %s,\n' "$(xmg_state_get XMG_BUFFER_SIZE)"
+        printf '  "buffer_size": %s,\n' "$json_bufsz"
         printf '  "kernel_channel": "%s"\n' "$(xmg_json_escape "$(xmg_state_get XRAY_CHANNEL)")"
         printf '}\n'
         return 0
@@ -1357,6 +1375,9 @@ xmg_proxy_acme_issue() {
         if ! xmg_proxy_acme_install; then rm -rf "$tmpdir"; return 4; fi
         local -a home_args=(--home "$XMG_ACME_DIR" --config-home "$XMG_ACME_DIR/config" --cert-home "$XMG_ACME_DIR/certs")
         local -a issue_args=(--issue --server letsencrypt --standalone -d "$domain" --keylength ec-256)
+        if { [ -z "${XMG_NET_IPV4:-}" ] || [ -z "${XMG_NET_IPV6:-}" ]; } && declare -F xmg_detect_network >/dev/null 2>&1; then
+            xmg_detect_network >/dev/null 2>&1 || true
+        fi
         if [ "${XMG_NET_IPV4:-}" = 0 ] && [ "${XMG_NET_IPV6:-}" = 1 ]; then issue_args+=(--listen-v6); fi
         (umask 077; "$XMG_ACME_DIR/acme.sh" "${home_args[@]}" "${issue_args[@]}") || rc=$?
         if [ "$rc" = 0 ] || [ "$rc" = 2 ]; then
@@ -1380,7 +1401,8 @@ xmg_proxy_acme_issue() {
 
 # 用户明确选择自签时生成，包含 SAN；失败不覆盖原证书。
 xmg_proxy_self_sign_cert() {
-    local domain="${1:-$(xmg_state_get PROXY_VLESS_DOMAIN example.com)}"
+    local domain=""
+    domain="${1:-$(xmg_state_get PROXY_VLESS_DOMAIN example.com)}"
     local cert="${2:-$XMG_ACME_CERT_FILE}" key="${3:-$XMG_ACME_KEY_FILE}" tmpdir=""
     [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 2
     command -v openssl >/dev/null 2>&1 || { xmg_error "未安装 openssl"; return 4; }
@@ -1424,19 +1446,6 @@ _xmg_proxy_cf_port_hint() {
     fi
     echo "3. 路径匹配：客户端 path 必须与服务端一致，alpn 建议填 h2,http/1.1。"
     echo "============================================================"
-}
-
-# ===== 交互向导 =====
-_xmg_read() {
-    local prompt="$1" def="${2:-}" ans=""
-    if [ -n "$def" ]; then
-        printf '%s [%s]: ' "$prompt" "$def" >&2
-    else
-        printf '%s: ' "$prompt" >&2
-    fi
-    read -r ans || return 1
-    [ -z "$ans" ] && ans="$def"
-    printf '%s' "$ans"
 }
 
 # ===== REALITY 目标域名模块（符合 XTLS/REALITY 官方建议，JP/SG/HK/US 四区独立无 CDN 大流量源站） =====
@@ -3963,7 +3972,7 @@ xmg_proxy_edit_vless() {
     _xmg_proxy_ensure_state_loaded
 
     local v_port="" v_listen="" v_domain="" v_path="" v_mode="" v_uuid="" v_src="" v_cert="" v_key="" v_ext=""
-    local v_encryption="" v_decryption="" choice="" pending_cert_action=""
+    local v_encryption="" v_decryption="" _tmp_venc="" _tmp_vdec="" choice="" pending_cert_action=""
     v_port="$(xmg_state_get PROXY_VLESS_PORT "443")"
     v_listen="$(xmg_state_get PROXY_VLESS_LISTEN "0.0.0.0")"
     v_domain="$(xmg_state_get PROXY_VLESS_DOMAIN "")"
@@ -4021,12 +4030,16 @@ xmg_proxy_edit_vless() {
                 fi
                 ;;
             7)
-                xmg_ui_prompt_secret _tmp_venc "客户端 encryption（xray vlessenc 输出；留空保持不变）" 1 || true
-                [ -n "${_tmp_venc:-}" ] && v_encryption="$_tmp_venc"
+                _tmp_venc=""
+                if xmg_ui_prompt_secret _tmp_venc "客户端 encryption（xray vlessenc 输出；留空保持不变）" 1; then
+                    [ -n "$_tmp_venc" ] && v_encryption="$_tmp_venc"
+                fi
                 ;;
             8)
-                xmg_ui_prompt_secret _tmp_vdec "服务端 decryption（xray vlessenc 输出；留空保持不变）" 1 || true
-                [ -n "${_tmp_vdec:-}" ] && v_decryption="$_tmp_vdec"
+                _tmp_vdec=""
+                if xmg_ui_prompt_secret _tmp_vdec "服务端 decryption（xray vlessenc 输出；留空保持不变）" 1; then
+                    [ -n "$_tmp_vdec" ] && v_decryption="$_tmp_vdec"
+                fi
                 ;;
             9)
                 local tmp_src=""

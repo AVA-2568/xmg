@@ -1216,7 +1216,16 @@ EOF
 }
 
 xmg_doctor_menu() {
-    clear
+    if [ "${XMG_NO_CLEAR:-0}" != "1" ] && [ -t 1 ]; then
+        clear 2>/dev/null || true
+    fi
     xmg_doctor_run || true
-    xmg_pause
+    if declare -F xmg_ui_has_interactive_tty >/dev/null 2>&1; then
+        xmg_ui_has_interactive_tty || return 0
+    elif [ ! -t 0 ] || [ ! -t 1 ]; then
+        return 0
+    fi
+    if declare -F xmg_pause >/dev/null 2>&1; then
+        xmg_pause
+    fi
 }

@@ -6,7 +6,7 @@
 #
 # 说明：
 #   - 提供 SSH 端口修改、禁用密码登录、fail2ban 防爆破
-#   - OpenSSH >= 8.2（支持 Include）时写入 /etc/ssh/sshd_config.d/00-xmg.conf
+#   - OpenSSH >= 8.2（支持 Include）时写入 /etc/ssh/sshd_config.d/00-xmg-security.conf
 #     使用 00- 前缀：sshd 取第一个出现的值，需排在 cloud-init 的 50-*.conf 之前
 #   - 旧版 OpenSSH 直接备份并 sed 修改主配置
 #   - 所有变更先 sshd -t 校验，失败自动回滚，不 restart
@@ -123,7 +123,8 @@ xmg_ssh_backup_file() {
 
     mkdir -p "$dir" 2>/dev/null || return 1
     local bname="${file##*/}"
-    local base_bak="$dir/${bname}.$(date '+%Y%m%d-%H%M%S').$$"
+    local base_bak=""
+    base_bak="$dir/${bname}.$(date '+%Y%m%d-%H%M%S').$$"
     local _seq=0
     local bak_file="${base_bak}_0.bak"
     while [ -e "$bak_file" ]; do
@@ -216,7 +217,7 @@ xmg_ssh_effective() {
 
     if sshd_bin="$(xmg_sshd_bin)"; then
         out="$("$sshd_bin" -T 2>/dev/null)" || out=""
-        val="$(awk -v k="$key" '$1 == k {print $2; exit}' <<< "$out")"
+        val="$(awk -v k="$key" 'tolower($1) == tolower(k) {print $2; exit}' <<< "$out")"
         [ -n "$val" ] && { printf '%s\n' "$val"; return 0; }
     fi
 

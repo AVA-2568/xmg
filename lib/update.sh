@@ -184,25 +184,6 @@ _xmg_update_restore_components() {
     done
     return 0
 }
-# Refresh an inventory through a same-directory atomic rename.
-xmg_update_refresh_manifest() {
-    local target_root="${1:-$XMG_HOME}" manifest="" tmp_manifest="" f=""
-    mkdir -p -- "$target_root" || return 1
-    manifest="$target_root/xmg.files"
-    tmp_manifest="$(mktemp "$target_root/.xmg.files.XXXXXX")" || return 1
-    {
-        printf 'xmg\n'
-        if [ -d "$target_root/lib" ]; then
-            for f in "$target_root/lib"/*.sh; do [ -f "$f" ] && printf 'lib/%s\n' "${f##*/}"; done
-        fi
-        if [ -d "$target_root/templates" ]; then
-            for f in "$target_root/templates"/*.json; do [ -f "$f" ] && printf 'templates/%s\n' "${f##*/}"; done
-        fi
-        printf 'xmg.files\n'
-    } > "$tmp_manifest" || { rm -f -- "$tmp_manifest"; return 1; }
-    chmod 0644 "$tmp_manifest" && mv -f -- "$tmp_manifest" "$manifest" || { rm -f -- "$tmp_manifest"; return 1; }
-    return 0
-}
 
 _xmg_update_transaction_target_allowed() {
     local target="${1:-}" name=""
@@ -507,7 +488,7 @@ xmg_update_verify() {
 xmg_update_run() {
     local branch="${1:-$XMG_UPDATE_BRANCH}" force="${2:-$XMG_UPDATE_FORCE}" skip_verify="${3:-$XMG_UPDATE_SKIP_VERIFY}"
     local state_file="${XMG_STATE_FILE:-${XMG_ETC_DIR:-$XMG_HOME/etc}/xray/state.env}" warp_env="${XMG_WARP_ENV_FILE:-$XMG_HOME/warp/warp.env}"
-    local warp_on="" warp_mode="" warp_geo="" has_managed_inbound=0 vless_on=0 key="" value="" post_rc=0 render_ok=1 restart_rc=0
+    local warp_on="" warp_mode="" warp_geo="" _has_managed_inbound=0 vless_on=0 vless_enc="" vless_dec="" vless_legacy_block=0 key="" value="" line="" post_rc=0 render_ok=1 restart_rc=0
     xmg_require_root || return $?
 
     xmg_info "开始更新 XMG"
@@ -526,20 +507,38 @@ xmg_update_run() {
     if [ "$skip_verify" != "1" ]; then xmg_update_verify || return $?; fi
 
     if [ -f "$state_file" ]; then
-        while IFS='=' read -r key value || [ -n "$key" ]; do
-            value="${value%$'\r'}"; value="${value//\"/}"; value="${value//[[:space:]]/}"
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            case "$line" in
+                ''|'#'*) continue ;;
+                *=*) ;;
+                *) continue ;;
+            esac
+            key="${line%%=*}"
+            value="${line#*=}"
+            value="${value//\"/}"; value="${value//[[:space:]]/}"
             case "$key" in
                 WARP_ENABLED) warp_on="$value" ;;
                 WARP_MODE) warp_mode="$value" ;;
                 WARP_GEO_MODE) warp_geo="$value" ;;
-                PROXY_VLESS_ENABLED) [ "$value" = "1" ] && { vless_on=1; has_managed_inbound=1; } ;;
-                PROXY_SOCKS_ENABLED|PROXY_REALITY_ENABLED|PROXY_SS2022_ENABLED) [ "$value" = "1" ] && has_managed_inbound=1 ;;
+                PROXY_VLESS_ENABLED) [ "$value" = "1" ] && { vless_on=1; _has_managed_inbound=1; } ;;
+                PROXY_VLESS_ENCRYPTION) vless_enc="$value" ;;
+                PROXY_VLESS_DECRYPTION) vless_dec="$value" ;;
+                PROXY_SOCKS_ENABLED|PROXY_REALITY_ENABLED|PROXY_SS2022_ENABLED) [ "$value" = "1" ] && _has_managed_inbound=1 ;;
             esac
         done < "$state_file"
     fi
     if [ -f "$warp_env" ]; then
-        while IFS='=' read -r key value || [ -n "$key" ]; do
-            value="${value%$'\r'}"; value="${value//\"/}"; value="${value//[[:space:]]/}"
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            case "$line" in
+                ''|'#'*) continue ;;
+                *=*) ;;
+                *) continue ;;
+            esac
+            key="${line%%=*}"
+            value="${line#*=}"
+            value="${value//\"/}"; value="${value//[[:space:]]/}"
             case "$key" in
                 WARP_ENABLED) [ -n "$warp_on" ] || warp_on="$value" ;;
                 WARP_MODE) [ -n "$warp_mode" ] || warp_mode="$value" ;;
@@ -550,7 +549,13 @@ xmg_update_run() {
     case "$warp_mode" in global|routing) ;; *) warp_mode="global" ;; esac
 
     if [ "$vless_on" = "1" ]; then
-        xmg_warn "检测到已有 VLESS+TLS 节点；升级不会自动迁移、重渲染或重启。请先重新配置节点，再手动执行 xmg xray restart。"
+        if [ -z "$vless_enc" ] || [ "$vless_enc" = "none" ] || [ -z "$vless_dec" ] || [ "$vless_dec" = "none" ] || [ "$vless_enc" = "$vless_dec" ]; then
+            vless_legacy_block=1
+        fi
+    fi
+
+    if [ "$vless_legacy_block" = "1" ]; then
+        xmg_warn "检测到缺少有效密钥的旧 VLESS+TLS 节点；升级不会自动迁移、重渲染或重启。请先重新配置节点，再手动执行 xmg xray restart。"
     else
         if [ "$warp_on" = "1" ] && [ -x "$XMG_BIN" ]; then
             local -a warp_args=(warp enable "$warp_mode")
@@ -563,7 +568,7 @@ xmg_update_run() {
             fi
         fi
         if [ -x "$XMG_BIN" ] && [ -f "$state_file" ]; then
-            if [ "$has_managed_inbound" = "1" ]; then
+            if [ "$_has_managed_inbound" = "1" ]; then
                 xmg_info "检测到托管 SOCKS/VLESS/REALITY/SS2022 入站，使用更新版同步配置..."
                 if XMG_PROXY_NO_RELOAD=1 "$XMG_BIN" proxy apply; then
                     xmg_info "托管代理配置同步完成"
@@ -615,7 +620,7 @@ _xmg_update_validate_backup_dir() {
 }
 
 xmg_update_rollback() {
-    local backup_dir="${1:-}" backups=() dir="" i=0 choice="" rc=0 state_file="${XMG_STATE_FILE:-${XMG_ETC_DIR:-$XMG_HOME/etc}/xray/state.env}" vless_on=0 link_tmp=""
+    local backup_dir="${1:-}" backups=() dir="" i=0 choice="" rc=0 state_file="${XMG_STATE_FILE:-${XMG_ETC_DIR:-$XMG_HOME/etc}/xray/state.env}" vless_on=0 vless_enc="" vless_dec="" vless_legacy_block=0 key="" value="" line="" link_tmp=""
     xmg_require_root || return $?
 
     if [ -z "$backup_dir" ]; then
@@ -655,13 +660,30 @@ xmg_update_rollback() {
     hash -r 2>/dev/null || true
 
     if [ -f "$state_file" ]; then
-        while IFS='=' read -r key value || [ -n "$key" ]; do
-            value="${value%$'\r'}"; value="${value//\"/}"; value="${value//[[:space:]]/}"
-            case "$key" in PROXY_VLESS_ENABLED) [ "$value" = "1" ] && vless_on=1 ;; esac
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            case "$line" in
+                ''|'#'*) continue ;;
+                *=*) ;;
+                *) continue ;;
+            esac
+            key="${line%%=*}"
+            value="${line#*=}"
+            value="${value//\"/}"; value="${value//[[:space:]]/}"
+            case "$key" in
+                PROXY_VLESS_ENABLED) [ "$value" = "1" ] && vless_on=1 ;;
+                PROXY_VLESS_ENCRYPTION) vless_enc="$value" ;;
+                PROXY_VLESS_DECRYPTION) vless_dec="$value" ;;
+            esac
         done < "$state_file"
     fi
     if [ "$vless_on" = "1" ]; then
-        xmg_warn "检测到已有 VLESS+TLS 节点；回滚不自动迁移配置或重启服务。请重新配置节点后手动执行 xmg xray restart。"
+        if [ -z "$vless_enc" ] || [ "$vless_enc" = "none" ] || [ -z "$vless_dec" ] || [ "$vless_dec" = "none" ] || [ "$vless_enc" = "$vless_dec" ]; then
+            vless_legacy_block=1
+        fi
+    fi
+    if [ "$vless_legacy_block" = "1" ]; then
+        xmg_warn "检测到缺少有效密钥的旧 VLESS+TLS 节点；回滚不自动迁移配置或重启服务。请重新配置节点后手动执行 xmg xray restart。"
     elif [ "${XMG_TEST_MODE:-0}" != "1" ] && [ -x "$XMG_BIN" ] && { [ -s "${XMG_XRAY_CONFIG:-$XMG_HOME/xray/config.json}" ] || [ -f "$state_file" ]; }; then
         "$XMG_BIN" xray restart || { rc=$?; xmg_error "回滚文件已恢复，但 Xray 重启失败"; return "$rc"; }
     fi
