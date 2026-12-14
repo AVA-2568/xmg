@@ -52,10 +52,53 @@ _out_v6_dot="$(printf "
 " | xmg_tune_dot_pick 2>/dev/null)"
 t_equals "纯 IPv6 环境 DoT 空输入默认 Cloudflare IPv6" "$_out_v6_dot" "2606:4700:4700::1111 2606:4700:4700::1001"
 
-unset MOCK_NET_IPV4 MOCK_NET_IPV6 MOCK_NET_NAT64 _out_v6 _out_v6_dot
+# NAT64 DNS transport still requires native IPv6 resolver addresses.
+export MOCK_NET_IPV4=0
+export MOCK_NET_IPV6=1
+export MOCK_NET_NAT64=1
+_out_nat64="$(printf "\n" | xmg_tune_dns_pick 2>/dev/null)"
+t_equals "NAT64 环境空输入默认 IPv6 DNS" "$_out_nat64" "2606:4700:4700::1111 2606:4700:4700::1001"
+unset MOCK_NET_IPV4 MOCK_NET_IPV6 MOCK_NET_NAT64 _out_v6 _out_v6_dot _out_nat64
 
 # --- 安全与防断网策略断言 ---
 t_not_contains "resolved 配置不含强制根域强占 Domains=~." "$TUNE" "Domains=~."
 t_not_contains "resolv.conf 不含高风险 rotate" "$TUNE" "options timeout:2 attempts:2 rotate"
 
 unset _out TUNE TUNE_FILE
+
+# Unbound 失败路径完全在临时目录和函数桩内运行。
+_DOT_TMP="$(mktemp -d)"
+printf 'original unbound\n' > "$_DOT_TMP/unbound.conf"
+printf 'nameserver 192.0.2.53\n' > "$_DOT_TMP/resolv.original"
+ln -s "$_DOT_TMP/resolv.original" "$_DOT_TMP/resolv.conf"
+_DOT_RC=0
+if [[ "$(declare -f xmg_tune_dns_dot_openrc)" == *'cp -a /etc/resolv.conf'* || "$(declare -f xmg_tune_dns_dot_openrc)" == *'> /etc/resolv.conf'* ]]; then
+    t_assert "Unbound 所有 resolver 写入支持注入路径" false
+else
+    XMG_TUNE_UNBOUND_CONF="$_DOT_TMP/unbound.conf" XMG_TUNE_RESOLV_CONF="$_DOT_TMP/resolv.conf" MOCK_DOT_LOG="$_DOT_TMP/calls" bash -c '
+        source "$1/lib/tune.sh"
+        xmg_confirm() { return 0; }
+        xmg_tune_dot_prepare() { printf "1.1.1.1 1.0.0.1"; }
+        xmg_tune_dot_tls_name() { printf "dns.example.test"; }
+        xmg_cmd_exists() { [ "$1" = unbound ] || command -v "$1" >/dev/null 2>&1; }
+        xmg_tune_has_ipv6() { return 1; }
+        xmg_tune_is_ipv6_only() { return 1; }
+        xmg_svc_is_active() { return 1; }
+        xmg_svc_is_enabled() { return 1; }
+        xmg_svc_enable() { return 0; }
+        xmg_svc_restart() { printf "restart\n" >> "$MOCK_DOT_LOG"; return 1; }
+        xmg_svc_logs() { return 0; }
+        xmg_svc_stop() { return 0; }
+        xmg_svc_disable() { return 0; }
+        xmg_tune_dns_verify() { printf "verify\n" >> "$MOCK_DOT_LOG"; return 0; }
+        nslookup() { printf "verify\n" >> "$MOCK_DOT_LOG"; return 0; }
+        sleep() { printf "sleep\n" >> "$MOCK_DOT_LOG"; }
+        xmg_tune_dns_dot_openrc
+    ' _ "$TESTS_DIR/.." >/dev/null 2>&1 || _DOT_RC=$?
+    t_equals "Unbound 重启失败返回非零" "$_DOT_RC" 1
+    t_equals "重启失败不进入验证或等待" "$(cat "$_DOT_TMP/calls")" restart
+    t_equals "Unbound 失败恢复原配置" "$(cat "$_DOT_TMP/unbound.conf")" "original unbound"
+    t_assert "Unbound 失败恢复 resolver 软链接" test -L "$_DOT_TMP/resolv.conf"
+    t_equals "resolver 链接目标未被覆盖" "$(cat "$_DOT_TMP/resolv.original")" "nameserver 192.0.2.53"
+fi
+rm -rf "$_DOT_TMP"

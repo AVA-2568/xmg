@@ -133,3 +133,91 @@ t_equals "common.sh 解耦：不反向加载 detect.sh" "$_leak_det" ""
 # 恢复 shell 状态，避免对后续用例造成影响
 set +e
 IFS=$' \t\n'
+
+# --- 审查回归：先完整校验清单与 Bash 语法，失败不得触碰现有安装 ---
+_INSTALL_TMP="$(mktemp -d)"
+_install_good="$_INSTALL_TMP/good"
+mkdir -p "$_install_good/lib"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$_install_good/xmg"
+printf '# valid module\n' > "$_install_good/lib/common.sh"
+printf 'xmg\nlib/common.sh\nxmg.files\n' > "$_install_good/xmg.files"
+t_assert "完整且无重复项的安装清单通过校验" _xmg_install_manifest_load "$_install_good/xmg.files"
+t_equals "安装清单包含 3 个条目" "${#XMG_INSTALL_MANIFEST_ENTRIES[@]}" "3"
+t_assert "清单文件对应源码均存在且 Bash 语法通过" "_xmg_install_manifest_sources_validate '$_install_good/xmg.files' '$_install_good'"
+
+printf 'xmg\nlib/common.sh\nlib/common.sh\nxmg.files\n' > "$_install_good/duplicate.files"
+t_assert "清单重复项被拒绝" "! _xmg_install_manifest_load '$_install_good/duplicate.files'"
+printf 'xmg\nlib/common.sh\n' > "$_install_good/incomplete.files"
+t_assert "缺少 xmg.files 自包含项的清单被拒绝" "! _xmg_install_manifest_load '$_install_good/incomplete.files'"
+printf '#!/usr/bin/env bash\nif then\n' > "$_install_good/lib/common.sh"
+t_assert "语法损坏的远程模块在安装前被拒绝" "! _xmg_install_manifest_sources_validate '$_install_good/xmg.files' '$_install_good'"
+
+_install_dst="$_INSTALL_TMP/live.sh"
+_install_src="$_INSTALL_TMP/new.sh"
+printf 'OLD CONTENT\n' > "$_install_dst"
+printf 'NEW CONTENT\n' > "$_install_src"
+install() { return 1; }
+cp() { return 1; }
+_install_copy_rc=0
+install_one_file "$_install_src" "$_install_dst" 0644 >/dev/null 2>&1 || _install_copy_rc=$?
+unset -f install cp
+t_assert "暂存复制失败时原文件保持不变" "[ $_install_copy_rc -ne 0 ] && grep -qx 'OLD CONTENT' '$_install_dst'"
+
+_install_url_log="$_INSTALL_TMP/urls"
+: > "$_install_url_log"
+curl() {
+    local arg=""
+    for arg in "$@"; do case "$arg" in https://*) printf '%s\n' "$arg" >> "$_install_url_log" ;; esac; done
+    return 22
+}
+_download_rc=0
+download_to_temp 'https://raw.githubusercontent.com/AVA-2568/xmg/main/xmg.files' >/dev/null 2>&1 || _download_rc=$?
+unset -f curl
+t_assert "安装官方源下载失败返回非零" test "$_download_rc" -ne 0
+t_equals "安装官方源失败时不访问第三方镜像" "$(cat "$_install_url_log")" "https://raw.githubusercontent.com/AVA-2568/xmg/main/xmg.files"
+_install_source="$(cat "$SRC/install.sh")"
+t_not_contains "install.sh 不包含第三方镜像域名" "$_install_source" "ghfast.top"
+t_not_contains "install.sh 不包含备用镜像域名" "$_install_source" "ghproxy"
+t_contains "安装升级流程识别 SS2022 托管入站" "$_install_source" "PROXY_SS2022_ENABLED"
+rm -rf -- "$_INSTALL_TMP"
+unset _INSTALL_TMP _install_good _install_dst _install_src _install_copy_rc _install_url_log _download_rc _install_source
+
+# 整体安装事务必须在中途失败时恢复所有已替换文件与入口。
+_install_txn_out="$(
+    _txn_root="$(mktemp -d)"
+    trap 'rm -rf -- "$_txn_root"' EXIT
+    SCRIPT_DIR="$_txn_root/source"
+    XMG_HOME="$_txn_root/home"
+    XMG_BIN_DIR="$XMG_HOME/bin"; XMG_BIN="$XMG_BIN_DIR/xmg"
+    XMG_LIB_DIR="$XMG_HOME/lib"; XMG_ETC_DIR="$XMG_HOME/etc"
+    XMG_RUN_DIR="$XMG_HOME/run"; XMG_LOG_DIR="$XMG_HOME/log"
+    XMG_BACKUP_DIR="$XMG_HOME/backups"; XMG_XRAY_DIR="$XMG_HOME/xray"
+    XMG_LINK="$_txn_root/command/xmg"
+    ensure_jq() { :; }
+    mkdir -p "$SCRIPT_DIR/lib" "$XMG_BIN_DIR" "$XMG_LIB_DIR" "$(dirname "$XMG_LINK")"
+    printf '#!/bin/sh\necho NEW\n' > "$SCRIPT_DIR/xmg"
+    printf '# NEW COMMON\n' > "$SCRIPT_DIR/lib/common.sh"
+    printf 'xmg\nlib/common.sh\nxmg.files\n' > "$SCRIPT_DIR/xmg.files"
+    printf '#!/bin/sh\necho OLD\n' > "$XMG_BIN"
+    printf '# OLD COMMON\n' > "$XMG_LIB_DIR/common.sh"
+    cp "$SCRIPT_DIR/xmg.files" "$XMG_HOME/xmg.files"
+    chmod 0755 "$XMG_BIN"
+    ln -s "$XMG_BIN" "$XMG_LINK"
+    _failed=0
+    mv() {
+        if [ "${*: -1}" = "$XMG_LIB_DIR/common.sh" ] && [ "$_failed" = 0 ]; then _failed=1; return 29; fi
+        command mv "$@"
+    }
+    _txn_rc=0
+    install_local >/dev/null 2>&1 || _txn_rc=$?
+    unset -f mv
+    printf 'RC=%s\n' "$_txn_rc"
+    cat "$XMG_BIN" "$XMG_LIB_DIR/common.sh"
+    printf 'LINK=%s\n' "$(readlink "$XMG_LINK")"
+)"
+t_not_contains "本地安装中途失败不能返回成功" "$_install_txn_out" 'RC=0'
+t_contains "本地安装中途失败恢复旧入口内容" "$_install_txn_out" 'echo OLD'
+t_contains "本地安装中途失败保留旧模块" "$_install_txn_out" '# OLD COMMON'
+t_not_contains "本地安装中途失败不遗留混合版本" "$_install_txn_out" 'echo NEW'
+t_assert "安装清单不允许子目录折叠到同一目标" "! manifest_entry_validate 'lib/sub/common.sh'"
+unset _install_txn_out

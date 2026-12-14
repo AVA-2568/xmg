@@ -1,34 +1,133 @@
 #!/usr/bin/env bash
-# XMG 工程质量 100 分自动化评分器（5 维度 × 20 分 = 100 分，纯 Bash 零外部依赖）
-# 用法: bash tests/score.sh [--skip-tests]
+# XMG 工程质量评分器；依赖 Bash 与常见 grep/awk/sed 等工具。
+# 用法: bash tests/score.sh [--skip-tests]；source 仅加载扫描 helper。
 # shellcheck shell=bash
-unset BASH_ENV ENV 2>/dev/null || true
-set -uo pipefail
-
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR" || exit 1
-
-SKIP_TESTS=0
-[ "${1:-}" = "--skip-tests" ] && SKIP_TESTS=1
-
-PROD_FILES=("xmg" "install.sh" lib/*.sh)
-
-# 辅助：过滤注释行并计数匹配
-_count_prod_grep() {
-    local pattern="$1"
-    local hits=""
-    hits="$(grep -rnE "$pattern" "${PROD_FILES[@]}" 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
-    if [ -z "$hits" ]; then
-        printf '0'
-        return 0
-    fi
-    local c=0 _l=""
-    while IFS= read -r _l; do
-        [ -n "$_l" ] && c=$((c + 1))
-    done <<< "$hits"
-    printf '%d' "$c"
+# 扫描器只使用项目已有的 Bash/grep/awk；属于静态启发式，不替代 ShellCheck。
+_score_code_lines() {
+    # 删除整行及行尾注释；引号内的 # 保留（URL fragment/参数不能被截断）。
+    awk '
+    {
+        sub(/\r$/, "")
+        out=""; quote=""; escaped=0
+        for (i=1; i<=length($0); i++) {
+            c=substr($0,i,1)
+            if (escaped) { out=out c; escaped=0; continue }
+            if (c=="\\" && quote!="\047") { out=out c; escaped=1; continue }
+            if (quote!="") { if (c==quote) quote=""; out=out c; continue }
+            if (c=="\047" || c=="\042") { quote=c; out=out c; continue }
+            if (c=="#" && (i==1 || substr($0,i-1,1) ~ /[[:space:];]/)) break
+            out=out c
+        }
+        print out
+    }' "$@"
 }
 
+_count_prod_grep() {
+    local hits=""
+    hits="$(_score_code_lines "${PROD_FILES[@]}" | grep -Ec "$1" || true)"
+    printf '%s' "${hits:-0}"
+}
+
+_score_count_sc2155() {
+    _count_prod_grep '(^|[;[:space:]])local[[:space:]]+[^;]*=[^;]*\$\([^(]'
+}
+
+_score_count_eval() {
+    _count_prod_grep '(^[[:space:]]*|[;&|($`][[:space:]]*|[[:space:]](if|then|elif|do|!|command)[[:space:]]+)eval([[:space:];]|$)'
+}
+
+_score_count_read_without_r() {
+    local line="" args="" token="" option="" flag="" count=0 safe=0
+    local pattern='(^[[:space:]]*|[;&|($][[:space:]]*|[[:space:]](if|then|do|while|!)[[:space:]]+|=[^[:space:]]*[[:space:]]+)read[[:space:]]+'
+    local quoted="'[^']*'|\"([^\"\\\\]|\\\\.)*\"|\\\\."
+    local word="^[[:space:]]*(([^[:space:]'\"\\\\]|$quoted)+)([[:space:]]|$)"
+    while IFS= read -r line; do
+        [[ "$line" =~ $pattern ]] || continue
+        args="${line#*"${BASH_REMATCH[0]}"}"
+        safe=0
+        while [[ "$args" =~ $word ]]; do
+            token="${BASH_REMATCH[1]}"
+            args="${args#*"$token"}"
+            [[ "$token" == -?* && "$token" != -- ]] || break
+            option="${token#-}"
+            while [ -n "$option" ]; do
+                flag="${option:0:1}"; option="${option:1}"
+                [ "$flag" != r ] || safe=1
+                # 带值选项消费余下内容或下一个 shell word；提示中的 -r 不算选项。
+                case "$flag" in
+                    p|a|d|n|N|t|u)
+                        if [ -z "$option" ] && [[ "$args" =~ $word ]]; then
+                            token="${BASH_REMATCH[1]}"
+                            args="${args#*"$token"}"
+                        fi
+                        option="" ;;
+                esac
+            done
+        done
+        [ "$safe" -eq 1 ] || count=$((count + 1))
+    done < <(_score_code_lines "${PROD_FILES[@]}")
+    printf '%d' "$count"
+}
+
+_score_count_network_without_timeout() {
+    local line="" block="" rest="" args="" tool="" count=0
+    local pattern='(^[[:space:]]*|[;&|($`][[:space:]]*|[[:space:]](if|then|elif|do|!|command|exec)[[:space:]]+)(curl|wget)[[:space:]]+'
+    local quoted="'[^']*'|\"([^\"\\\\]|\\\\.)*\"|\\\\."
+    # 分隔符仅在引号外截断命令；如 curl -w "%{http_code}|%{remote_ip}"。
+    local arg_pattern="^([^;&|()'\"\\\\]|[<>]&[0-9-]+|$quoted)*"
+    while IFS= read -r line; do
+        block+="$line"
+        if [[ "$line" == *\\ ]]; then
+            block="${block%\\} "
+            continue
+        fi
+        rest="$block"; block=""
+        while [[ "$rest" =~ $pattern ]]; do
+            tool="${BASH_REMATCH[3]}"
+            rest="${rest#*"${BASH_REMATCH[0]}"}"
+            [[ "$rest" =~ $arg_pattern ]]
+            args="${BASH_REMATCH[0]}"
+            rest="${rest#"$args"}"
+            # 普通引号内的 URL、格式串等不能充当参数选项。
+            while [[ "$args" =~ $quoted ]]; do args="${args/"${BASH_REMATCH[0]}"/_}"; done
+            if [ "$tool" = curl ]; then
+                [[ "$args" =~ (^|[[:space:]])(--max-time([=[:space:]])|-m([[:space:]]|[0-9])) ]] || count=$((count + 1))
+            else
+                [[ "$args" =~ (^|[[:space:]])(--timeout([=[:space:]])|-T([[:space:]]|[0-9])) ]] || count=$((count + 1))
+            fi
+        done
+    done < <(_score_code_lines "${PROD_FILES[@]}")
+    printf '%d' "$count"
+}
+
+_score_count_dead_functions() {
+    local -a files=("${PROD_FILES[@]}")
+    [ "$#" -eq 0 ] || files=("$@")
+    local code="" fn="" refs=0 count=0
+    # 测试引用、注释、unset -f 清理名单均不构成生产调用。
+    code="$(_score_code_lines "${files[@]}" | grep -vE '^[[:space:]]*unset[[:space:]]+-f([[:space:]]|$)' || true)"
+    while IFS= read -r fn; do
+        [ -n "$fn" ] || continue
+        refs="$(grep -ow "$fn" <<< "$code" | wc -l)"
+        if [ "$refs" -le 1 ]; then count=$((count + 1)); fi
+    done < <(grep -oE '^[[:space:]]*_?xmg_[a-zA-Z0-9_]+[[:space:]]*\(\)' <<< "$code" | sed 's/^[[:space:]]*//; s/[[:space:]]*()$//' | sort -u)
+    printf '%d' "$count"
+}
+
+_score_main() {
+    unset BASH_ENV ENV 2>/dev/null || true
+    set -uo pipefail
+    local ROOT_DIR=""
+    ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    cd "$ROOT_DIR" || return 1
+    local SKIP_TESTS=0
+    case "${1:-}" in
+        '') ;;
+        --skip-tests) SKIP_TESTS=1 ;;
+        *) printf '用法: bash tests/score.sh [--skip-tests]\n' >&2; return 2 ;;
+    esac
+    [ "$#" -le 1 ] || return 2
+    PROD_FILES=("xmg" "install.sh" lib/*.sh)
 # ==============================================================================
 # 维度 1: 语法与静态安全门禁 (20 分)
 # ==============================================================================
@@ -37,7 +136,7 @@ d1_notes=()
 
 # 1.1 bash -n 全量语法检查 (5 分)
 syntax_err=0
-for f in "${PROD_FILES[@]}" tests/run.sh tests/lib.sh tests/score.sh tests/cases/test_*.sh; do
+for f in "${PROD_FILES[@]}" tests/*.sh tests/cases/test_*.sh; do
     [ -f "$f" ] || continue
     if ! bash -n "$f" 2>/dev/null; then
         syntax_err=$((syntax_err + 1))
@@ -52,7 +151,6 @@ fi
 for pair in \
     'sed_i:\bsed[[:space:]]+-i\b' \
     'echo_e:\becho[[:space:]]+-e\b' \
-    'eval:(^|[;&|][[:space:]]*)eval[[:space:]]+' \
     'grep_P:\bgrep[[:space:]][^|]*-[a-zA-Z]*P' \
     'curl_k:\bcurl[[:space:]][^|]*([[:space:]]-k\b|--insecure)'; do
     label="${pair%%:*}"
@@ -64,8 +162,14 @@ for pair in \
     fi
 done
 
+eval_count="$(_score_count_eval)"
+if [ "$eval_count" -gt 0 ]; then
+    s1=$((s1 - 1))
+    d1_notes+=("eval=${eval_count}(-1)")
+fi
+
 # 1.3 read 缺 -r / 硬编码 /tmp/xmg 路径 (5 分)
-read_no_r="$(_count_prod_grep '\bread[[:space:]]+[^-][^|]*[a-zA-Z_]')"
+read_no_r="$(_score_count_read_without_r)"
 hard_tmp="$(_count_prod_grep '/tmp/xmg[a-zA-Z0-9_.-]*')"
 if [ "$read_no_r" -gt 0 ] || [ "$hard_tmp" -gt 0 ]; then
     s1=$((s1 - 5))
@@ -73,25 +177,7 @@ if [ "$read_no_r" -gt 0 ] || [ "$hard_tmp" -gt 0 ]; then
 fi
 
 # 1.4 curl / wget 网络请求超时保护 (5 分，每处 -2，最多扣 5)
-no_to=0
-for f in "${PROD_FILES[@]}"; do
-    mapfile -t _lines < "$f"
-    total_l="${#_lines[@]}"
-    for (( idx=0; idx<total_l; idx++ )); do
-        line="${_lines[$idx]}"
-        [[ "$line" =~ ^[[:space:]]*# ]] && continue
-        if [[ "$line" =~ (^|[[:space:]\;\&\|\(])(curl|wget)[[:space:]]+ ]]; then
-            # 排除提示文案/命令检测/循环列表
-            [[ "$line" == *"command -v"* || "$line" == *"--version"* || "$line" == *"for "* || "$line" == *"xmg_error"* || "$line" == *"xmg_warn"* || "$line" == *"die "* ]] && continue
-            block="$line"
-            [ $((idx + 1)) -lt "$total_l" ] && block+=$'\n'"${_lines[$((idx + 1))]}"
-            [ $((idx + 2)) -lt "$total_l" ] && block+=$'\n'"${_lines[$((idx + 2))]}"
-            if [[ "$block" != *"--max-time"* && "$block" != *" -m "* && "$block" != *"--timeout"* && "$block" != *" -T "* && "$block" != *"--connect-timeout"* ]]; then
-                no_to=$((no_to + 1))
-            fi
-        fi
-    done
-done
+no_to="$(_score_count_network_without_timeout)"
 if [ "$no_to" -gt 0 ]; then
     ded=$((no_to * 2))
     [ "$ded" -gt 5 ] && ded=5
@@ -142,7 +228,7 @@ s3=20
 d3_notes=()
 
 # 3.1 零 SC2155 (local x=$(...)) (5 分)
-sc2155="$(_count_prod_grep '^[[:space:]]*local[[:space:]]+[a-zA-Z_][a-zA-Z0-9_]*=\$\([^\(]')"
+sc2155="$(_score_count_sc2155)"
 if [ "$sc2155" -gt 0 ]; then
     s3=$((s3 - 5))
     d3_notes+=("SC2155=${sc2155}(-5)")
@@ -173,16 +259,8 @@ if [ -n "$rel_src" ] || ! grep -q 'unset BASH_ENV' tests/run.sh; then
     d3_notes+=("测试隔离不完整(-5)")
 fi
 
-# 3.4 零孤立死函数（全仓库生产+测试仅出现 1 次即定义本身的 xmg_* 函数）(5 分，每个 -2)
-dead_cnt=0
-all_search_files=("${PROD_FILES[@]}" tests/run.sh tests/lib.sh tests/cases/test_*.sh)
-while IFS= read -r fn; do
-    [ -z "$fn" ] && continue
-    refs="$(grep -ow "$fn" "${all_search_files[@]}" 2>/dev/null | wc -l | tr -d ' ')"
-    if [ "${refs:-0}" -le 1 ]; then
-        dead_cnt=$((dead_cnt + 1))
-    fi
-done < <(grep -hoE '^[[:space:]]*_?xmg_[a-zA-Z0-9_]+\(\)' "${PROD_FILES[@]}" 2>/dev/null | sed 's/^[[:space:]]*//; s/()$//' | sort -u)
+# 3.4 仅检查生产代码中的孤立函数；测试/注释不算生产使用。
+dead_cnt="$(_score_count_dead_functions)"
 if [ "$dead_cnt" -gt 0 ]; then
     ded=$((dead_cnt * 2))
     [ "$ded" -gt 5 ] && ded=5
@@ -198,7 +276,7 @@ s4=20
 d4_notes=()
 
 # 4.1 全量测试套件执行 (10 分)
-test_summary="SKIPPED"
+test_summary="SKIPPED（测试执行未验证）"
 if [ "$SKIP_TESTS" -eq 0 ]; then
     test_out="$(BASH_ENV= bash tests/run.sh 2>&1)"
     test_rc=$?
@@ -269,4 +347,13 @@ printf -- '------------------------------------------------------------\n'
 printf ' 综合总分                : %3d / 100\n' "$total"
 printf '============================================================\n'
 
+if [ "$SKIP_TESTS" -eq 1 ]; then
+    printf '注：跳过了全量测试，分数不代表测试通过。\n'
+fi
 [ "$total" -eq 100 ]
+
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    _score_main "$@"
+fi

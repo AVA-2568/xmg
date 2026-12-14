@@ -76,7 +76,7 @@ t_equals "state 幂等不变" "$(cat "$XMG_STATE_FILE")" "$SBEFORE"
 # ------------------------------------------------------------------
 # apply：追加 VLESS 实现共存
 # ------------------------------------------------------------------
-xmg_proxy_apply --vless on --vless-port 443 --vless-domain example.com \
+xmg_proxy_apply --vless on --vless-encryption client-encryption-pair --vless-decryption server-decryption-pair --vless-port 443 --vless-domain example.com \
                 --vless-uuid uuid-abc --vless-mode auto \
                 --vless-cert-source user \
                 --vless-cert-file "$CERT" --vless-key-file "$KEY" 2>/dev/null
@@ -84,6 +84,21 @@ t_equals "apply vless 应返回 0" "$?" "0"
 CFG="$(cat "$XMG_XRAY_CONFIG")"
 t_contains "共存含 socks" "$CFG" '"tag": "inbound-socks"'
 t_contains "共存含 vless" "$CFG" '"tag": "inbound-vless"'
+# 旧 state.env 上 VLESS+TLS 缺少密钥对时，其他协议仍可更新；旧 VLESS 暂不输出，明确要求用户重新配置。
+xmg_state_set PROXY_VLESS_ENCRYPTION ""
+xmg_state_set PROXY_VLESS_DECRYPTION ""
+_legacy_apply_out="$(xmg_proxy_apply --ss2022 on --ss2022-port 8388 --ss2022-password MDEyMzQ1Njc4OWFiY2RlZg== 2>&1)"
+_legacy_apply_rc=$?
+t_equals "旧 VLESS 未重配时其他协议 apply 仍成功" "$_legacy_apply_rc" "0"
+t_contains "旧 VLESS apply 明确提示重新配置" "$_legacy_apply_out" "重新配置"
+xmg_state_load
+t_equals "旧 VLESS 升级时被明确停用等待重配" "$(xmg_state_get PROXY_VLESS_ENABLED)" "0"
+t_equals "旧 VLESS 停用后磁盘保留本次新增的 SS 2022" "$(xmg_state_get PROXY_SS2022_ENABLED)" "1"
+t_not_contains "旧 VLESS 缺少密钥对时 config 不含其入站" "$(cat "$XMG_XRAY_CONFIG")" '"tag": "inbound-vless"'
+xmg_proxy_apply --vless on --vless-encryption client-encryption-pair --vless-decryption server-decryption-pair 2>/dev/null
+t_equals "用户重新配置密钥对后 apply 成功" "$?" "0"
+t_contains "重新配置后 VLESS 入站恢复" "$(cat "$XMG_XRAY_CONFIG")" '"tag": "inbound-vless"'
+
 
 # NAT 端口映射：外部端口显式声明后用于客户端链接
 xmg_proxy_apply --external-port 20000 2>/dev/null
@@ -167,7 +182,7 @@ t_equals "非法方案名应返回 2" "$?" "2"
 # ------------------------------------------------------------------
 # acme 来源防损坏与证书文件不存在时的防御性处理
 # ------------------------------------------------------------------
-xmg_proxy_apply --vless on --vless-port 8443 --vless-domain acme.test \
+xmg_proxy_apply --vless on --vless-encryption client-encryption-pair --vless-decryption server-decryption-pair --vless-port 8443 --vless-domain acme.test \
                 --vless-uuid acme-uuid-123 --vless-cert-source acme 2>/dev/null
 t_equals "acme apply 应返回 0" "$?" "0"
 CFG_ACME="$(cat "$XMG_XRAY_CONFIG")"

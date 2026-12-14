@@ -89,6 +89,10 @@ if [ -z "${XMG_TUNE_NOFILE:-}" ]; then
 fi
 XMG_TUNE_SWAPFILE="${XMG_TUNE_SWAPFILE:-/swapfile}"
 XMG_TUNE_FSTAB="${XMG_TUNE_FSTAB:-/etc/fstab}"
+XMG_TUNE_ZONEINFO_DIR="${XMG_TUNE_ZONEINFO_DIR:-/usr/share/zoneinfo}"
+XMG_TUNE_TIMEZONE_FILE="${XMG_TUNE_TIMEZONE_FILE:-/etc/timezone}"
+XMG_TUNE_LOCALTIME_FILE="${XMG_TUNE_LOCALTIME_FILE:-/etc/localtime}"
+XMG_TUNE_RESOLV_CONF="${XMG_TUNE_RESOLV_CONF:-/etc/resolv.conf}"
 XMG_BACKUP_DIR="${XMG_BACKUP_DIR:-${XMG_HOME:-/opt/xmg}/backups}"
 
 # DNS 默认预设（境外优先：本面板多部署于海外服务器，阿里 DNS 直连延迟高）
@@ -284,13 +288,17 @@ xmg_tune_sysctl_persist() {
     local tag="xmg:$(basename "$conf")"
     local begin="# >>> $tag >>>"
     local end="# <<< $tag <<<"
-    local base="" merged=""
+    local base="" merged="" clear_legacy=0
+    [ "$conf" != "$XMG_TUNE_SYSCTL_SWAP_CONF" ] || clear_legacy=1
 
     base="$(mktemp)" || return 1
     merged="$(mktemp)" || { rm -f "$base"; return 1; }
 
     if [ -r "$main" ]; then
-        awk -v b="$begin" -v e="$end" '
+        awk -v b="$begin" -v e="$end" -v clear="$clear_legacy" '
+            clear && $0 == "# >>> xmg:99-xmg-tune.conf >>>" { old=1; print; next }
+            clear && $0 == "# <<< xmg:99-xmg-tune.conf <<<" { old=0; print; next }
+            clear && old && $0 ~ /^[[:space:]]*vm[.]swappiness[[:space:]]*=/ { next }
             $0 == b { skip = 1; next }
             $0 == e { skip = 0; next }
             !skip { print }
@@ -315,12 +323,7 @@ xmg_tune_sysctl_persist() {
     return 0
 }
 
-# 逐行应用 sysctl 配置文件，失败的 key 警告但不中断
-# 在受限容器环境下（如 OpenVZ/LXC/Docker 只读 sysctl），对不可写参数静默跳过并友情提示，平滑熔断返回 0
-# 单条 sysctl 写入：BusyBox 的 sysctl 只认 key=value，
-# 原实现把 "key = value" 整行原样交给 -w，空格留在键名里，
-# 于是 Alpine 上每一条都报失败（连 vm.swappiness 都写不进去）。
-# 返回 0 成功 / 1 失败 / 3 跳过（本内核没有这个键）
+# 单条参数返回 0 成功、1 失败、3 本内核不支持；BusyBox 需要 key=value。
 _xmg_tune_sysctl_one() {
     local raw="$1"
     local key="" val="" proc=""
@@ -351,12 +354,26 @@ _xmg_tune_sysctl_one() {
     return 0
 }
 
+# 应用 Swap 参数前清理旧 XMG 网络配置中的重复 swappiness。
+_xmg_tune_clear_legacy_swappiness() {
+    local conf="$XMG_TUNE_SYSCTL_NET_CONF" tmp=""
+    [ -f "$conf" ] || return 0
+    tmp="$(mktemp)" || return 1
+    awk '!/^[[:space:]]*vm[.]swappiness[[:space:]]*=/' "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
+    cat "$tmp" > "$conf" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+}
+
 xmg_tune_sysctl_apply() {
     local file="$1"
     local line=""
     local ok=0 failed=0 skipped=0 rc=0
     local first_err=""
     local is_restricted=0
+
+    if [ "$file" = "$XMG_TUNE_SYSCTL_SWAP_CONF" ]; then
+        _xmg_tune_clear_legacy_swappiness || return 1
+    fi
 
     if [ ! -r "$file" ]; then
         xmg_error "sysctl 配置不可读: $file"
@@ -376,8 +393,8 @@ xmg_tune_sysctl_apply() {
                 ;;
         esac
 
-        _xmg_tune_sysctl_one "$line"
-        rc=$?
+        rc=0
+        _xmg_tune_sysctl_one "$line" || rc=$?
         case "$rc" in
             0) ok=$((ok + 1)) ;;
             3) skipped=$((skipped + 1)) ;;
@@ -616,7 +633,7 @@ xmg_tune_net_optimize() {
         echo "# 内存档位: $profile (${mem_mb}MB)"
         echo
         echo "# --- 文件描述符 ---"
-        echo "fs.file-max = $XMG_TUNE_NOFILE"
+        echo "# nofile is configured per-process; preserve the system-wide fs.file-max"
         echo
         echo "# --- 连接队列与缓冲区 ---"
         echo "net.core.somaxconn = $backlog"
@@ -658,11 +675,15 @@ xmg_tune_net_optimize() {
             echo "net.ipv6.conf.default.accept_ra = 2"
             echo
         fi
-        local swappiness_val
-        swappiness_val="$(xmg_tune_calc_swappiness "$mem_mb")"
-        echo "# --- 虚拟内存 ---"
-        echo "vm.swappiness = $swappiness_val"
     } > "$XMG_TUNE_SYSCTL_NET_CONF"
+
+    # swappiness 只由单一配置文件持有，防止 tune/swap 文件互相覆盖。
+    local swappiness_val
+    swappiness_val="$(xmg_tune_calc_swappiness "$mem_mb")"
+    xmg_tune_backup_file "$XMG_TUNE_SYSCTL_SWAP_CONF" || true
+    mkdir -p "$(dirname "$XMG_TUNE_SYSCTL_SWAP_CONF")" 2>/dev/null || return 1
+    printf '# XMG: 虚拟内存参数（由 xmg tune 生成）\nvm.swappiness = %s\n' "$swappiness_val" > "$XMG_TUNE_SYSCTL_SWAP_CONF" || return 1
+    xmg_tune_sysctl_apply "$XMG_TUNE_SYSCTL_SWAP_CONF" || xmg_warn "swappiness 已落盘但当前内核未能应用"
 
     # 个别 key 在容器/精简内核上不可写属正常现象：警告后继续，保证 limits 仍然落盘
     if ! xmg_tune_sysctl_apply "$XMG_TUNE_SYSCTL_NET_CONF"; then
@@ -686,7 +707,7 @@ xmg_tune_net_optimize() {
 xmg_tune_is_ipv6_only() {
     if declare -F xmg_detect_network >/dev/null 2>&1; then
         xmg_detect_network
-        if [ "${XMG_NET_IPV4:-0}" -eq 0 ] && [ "${XMG_NET_IPV6:-0}" -eq 1 ] && [ "${XMG_NET_NAT64:-0}" -eq 0 ]; then
+        if [ "${XMG_NET_IPV4:-0}" -eq 0 ] && [ "${XMG_NET_IPV6:-0}" -eq 1 ]; then
             return 0
         fi
     fi
@@ -1052,7 +1073,11 @@ xmg_tune_dot_pick() {
 
     {
         echo
-        echo "请选择 DoT 上游 (DNSOverTLS=opportunistic，失败自动回退明文):"
+        if xmg_init_is_systemd; then
+            echo "请选择 DoT 上游 (DNSOverTLS=opportunistic，失败自动回退明文):"
+        else
+            echo "请选择严格 DoT 上游 (Unbound 仅加密转发；失败会回滚，不回退明文):"
+        fi
         echo "  1. Cloudflare   (1.1.1.1 / 1.0.0.1)            [境外推荐·默认]"
         echo "  2. Google       (8.8.8.8 / 8.8.4.4)"
         echo "  3. Quad9        (9.9.9.9 / 149.112.112.112)"
@@ -1465,16 +1490,19 @@ xmg_tune_dns_dot_openrc() {
     fi
 
     local conf="${XMG_TUNE_UNBOUND_CONF:-/etc/unbound/unbound.conf}"
+    local resolv="${XMG_TUNE_RESOLV_CONF:-/etc/resolv.conf}"
     local snapshot_conf="" snapshot_resolv=""
     local had_conf=0 had_resolv=0
 
     if [ -f "$conf" ]; then
-        snapshot_conf="$(mktemp)" || snapshot_conf=""
-        [ -n "$snapshot_conf" ] && cp -a "$conf" "$snapshot_conf" 2>/dev/null && had_conf=1
+        snapshot_conf="$(mktemp)" || return 1
+        cp -a "$conf" "$snapshot_conf" 2>/dev/null || { rm -f "$snapshot_conf"; return 1; }
+        had_conf=1
     fi
-    if [ -e /etc/resolv.conf ]; then
-        snapshot_resolv="$(mktemp)" || snapshot_resolv=""
-        [ -n "$snapshot_resolv" ] && cp -a /etc/resolv.conf "$snapshot_resolv" 2>/dev/null && had_resolv=1
+    if [ -e "$resolv" ] || [ -L "$resolv" ]; then
+        snapshot_resolv="$(mktemp)" || { rm -f "$snapshot_conf"; return 1; }
+        cp -a "$resolv" "$snapshot_resolv" 2>/dev/null || { rm -f "$snapshot_conf" "$snapshot_resolv"; return 1; }
+        had_resolv=1
     fi
 
     # 单栈自适应：纯 IPv4 主机不写 ::1 上游，避免解析器指向不可用地址
@@ -1483,29 +1511,39 @@ xmg_tune_dns_dot_openrc() {
         resolv_v6="nameserver ::1"
     fi
 
-    mkdir -p "$(dirname "$conf")"
+    mkdir -p "$(dirname "$conf")" || { rm -f "$snapshot_conf" "$snapshot_resolv"; return 1; }
     if ! xmg_tune_unbound_write_conf "$conf" "$dns1" "$dns2" "$name1" "$name2"; then
-        [ -n "$snapshot_conf" ] && rm -f "$snapshot_conf" 2>/dev/null || true
-        [ -n "$snapshot_resolv" ] && rm -f "$snapshot_resolv" 2>/dev/null || true
+        if [ "$had_conf" -eq 1 ]; then cp -a "$snapshot_conf" "$conf" 2>/dev/null || true; else rm -f "$conf"; fi
+        if [ "$had_resolv" -eq 1 ]; then rm -f "$resolv"; cp -a "$snapshot_resolv" "$resolv" 2>/dev/null || true; fi
+        rm -f "$snapshot_conf" "$snapshot_resolv" 2>/dev/null || true
         return 1
     fi
 
     # 指向本机 unbound
-    if [ -L /etc/resolv.conf ]; then
-        rm -f /etc/resolv.conf
+    if [ -L "$resolv" ]; then
+        rm -f "$resolv"
     fi
-    cat > /etc/resolv.conf <<EOF
+    cat > "$resolv" <<EOF
 # XMG: 由 unbound 接管（127.0.0.1）
 nameserver 127.0.0.1
 ${resolv_v6}
 options timeout:2 attempts:2
 EOF
-    chmod 644 /etc/resolv.conf 2>/dev/null || true
+    chmod 644 "$resolv" 2>/dev/null || {
+        if [ "$had_conf" -eq 1 ]; then cp -a "$snapshot_conf" "$conf" 2>/dev/null || true; else rm -f "$conf"; fi
+        rm -f "$resolv"; if [ "$had_resolv" -eq 1 ]; then cp -a "$snapshot_resolv" "$resolv" 2>/dev/null || true; fi
+        rm -f "$snapshot_conf" "$snapshot_resolv"; return 1
+    }
 
     xmg_svc_enable unbound >/dev/null 2>&1 || true
     if ! xmg_svc_restart unbound >/dev/null 2>&1; then
-        xmg_error "unbound 启动失败，最近日志:"
+        xmg_error "unbound 重启失败，恢复原配置与 resolver 后立即返回"
         xmg_svc_logs unbound 15 2>/dev/null || true
+        if [ "$had_conf" -eq 1 ]; then cp -a "$snapshot_conf" "$conf" 2>/dev/null || true; else rm -f "$conf"; fi
+        rm -f "$resolv"
+        if [ "$had_resolv" -eq 1 ]; then cp -a "$snapshot_resolv" "$resolv" 2>/dev/null || true; fi
+        rm -f "$snapshot_conf" "$snapshot_resolv" 2>/dev/null || true
+        return 1
     fi
 
     # 等 unbound 绑定 53 端口
@@ -1527,10 +1565,8 @@ EOF
     else
         rm -f "$conf" 2>/dev/null || true
     fi
-    if [ "$had_resolv" -eq 1 ] && [ -n "$snapshot_resolv" ] && [ -e "$snapshot_resolv" ]; then
-        rm -f /etc/resolv.conf
-        cp -a "$snapshot_resolv" /etc/resolv.conf 2>/dev/null || true
-    fi
+    rm -f "$resolv"
+    if [ "$had_resolv" -eq 1 ] && [ -n "$snapshot_resolv" ] && [ -e "$snapshot_resolv" ]; then cp -a "$snapshot_resolv" "$resolv" 2>/dev/null || true; fi
     xmg_svc_stop unbound >/dev/null 2>&1 || true
     xmg_svc_disable unbound >/dev/null 2>&1 || true
     rm -f ${snapshot_conf:+"$snapshot_conf"} ${snapshot_resolv:+"$snapshot_resolv"} 2>/dev/null || true
@@ -1718,12 +1754,16 @@ xmg_tune_time_sync_openrc() {
     esac
 
     if [ -n "$new_tz" ]; then
-        if [ ! -f "/usr/share/zoneinfo/$new_tz" ]; then
-            xmg_error "无效时区: $new_tz（/usr/share/zoneinfo 下不存在）"
+        if [ ! -f "$XMG_TUNE_ZONEINFO_DIR/$new_tz" ]; then
+            xmg_info "缺少 tzdata，尝试安装时区数据库"
+            xmg_pkg_install tzdata >/dev/null 2>&1 || { xmg_error "tzdata 安装失败，未更改时区"; return 1; }
+        fi
+        if [ ! -f "$XMG_TUNE_ZONEINFO_DIR/$new_tz" ]; then
+            xmg_error "无效时区: $new_tz（$XMG_TUNE_ZONEINFO_DIR 下不存在）"
             return 1
         fi
-        printf '%s\n' "$new_tz" > /etc/timezone
-        ln -sf "/usr/share/zoneinfo/$new_tz" /etc/localtime
+        printf '%s\n' "$new_tz" > "$XMG_TUNE_TIMEZONE_FILE" || return 1
+        ln -sf "$XMG_TUNE_ZONEINFO_DIR/$new_tz" "$XMG_TUNE_LOCALTIME_FILE" || return 1
         xmg_info "时区已更新为: $new_tz"
     fi
 
@@ -1733,10 +1773,11 @@ xmg_tune_time_sync_openrc() {
         xmg_pkg_install chrony >/dev/null 2>&1 || \
             xmg_warn "chrony 安装失败，将尝试 busybox ntpd"
     fi
-    _xmg_tune_time_sync_start || true
+    _xmg_tune_time_sync_start || return 1
 
     echo
     date 2>/dev/null || true
+    return 0
 }
 
 xmg_tune_time_sync() {
@@ -1899,11 +1940,11 @@ xmg_tune_disk_avail_mb() {
     avail="$(LC_ALL=C df -m -P "$dir" 2>/dev/null | awk 'NR==2 {print $4}')"
     case "$avail" in
         ''|*[!0-9]*)
-            echo 999999
-            return 0
+            xmg_error "无法读取 $dir 的可用磁盘空间"
+            return 1
             ;;
     esac
-    echo "$avail"
+    printf '%s\n' "$avail"
 }
 
 # 预检并计算安全 Swap 尺寸（MB）
@@ -1924,41 +1965,32 @@ xmg_tune_fs_type() {
 }
 
 xmg_tune_swap_calc_size() {
-    local req_mb="$1"
-    local target_file="${2:-$XMG_TUNE_SWAPFILE}"
-    local avail_mb=""
-
-    avail_mb="$(xmg_tune_disk_avail_mb "$target_file")"
-
-    # 可用空间不足 1200MB
-    if [ "$avail_mb" -lt 1200 ]; then
-        if [ "$avail_mb" -le 300 ]; then
-            xmg_warn "磁盘可用空间不足 300MB (剩余 ${avail_mb}MB)，跳过创建 Swap 以免打满磁盘"
-            return 1
-        fi
-        if [ "$req_mb" -gt 256 ]; then
-            xmg_warn "磁盘可用空间不足 1200MB (剩余 ${avail_mb}MB)，自动将 Swap 尺寸收缩为 256MB"
-            echo 256
-            return 0
-        fi
+    local req_mb="$1" target_file="${2:-$XMG_TUNE_SWAPFILE}" avail_mb="" safe_mb="" desired_mb=""
+    case "$req_mb" in ''|*[!0-9]*) xmg_error "Swap 空间计算输入无效"; return 1 ;; esac
+    [ "$req_mb" -gt 0 ] || { xmg_error "Swap 空间计算输入必须大于零"; return 1; }
+    avail_mb="$(xmg_tune_disk_avail_mb "$target_file")" || return 1
+    case "$avail_mb" in ''|*[!0-9]*) xmg_error "Swap 空间计算输入无效"; return 1 ;; esac
+    safe_mb=$((avail_mb - 512))
+    if [ "$safe_mb" -le 0 ]; then
+        xmg_warn "磁盘可用空间不足 512MB，跳过创建 Swap"
+        return 1
     fi
-
-    # 可用空间充足但请求值接近/超过剩余空间（至少预留 512MB 缓冲）
-    if [ "$req_mb" -ge "$((avail_mb - 512))" ]; then
-        local safe_mb=$((avail_mb - 512))
-        if [ "$safe_mb" -le 0 ]; then
-            xmg_warn "磁盘剩余空间不足 (${avail_mb}MB)，跳过创建 Swap"
-            return 1
-        fi
-        xmg_warn "磁盘空间紧张，自动将 Swap 尺寸收缩为 ${safe_mb}MB"
-        echo "$safe_mb"
+    if [ "$avail_mb" -lt 1200 ]; then
+        desired_mb="$req_mb"
+        [ "$desired_mb" -le 256 ] || desired_mb=256
+        if [ "$desired_mb" -gt "$safe_mb" ]; then desired_mb="$safe_mb"; fi
+        [ "$desired_mb" -gt 0 ] || return 1
+        xmg_warn "磁盘可用空间不足 1200MB，Swap 调整为 $desired_mb MB 并保留 512MB"
+        printf '%s\n' "$desired_mb"
         return 0
     fi
-
-    echo "$req_mb"
-    return 0
+    if [ "$req_mb" -gt "$safe_mb" ]; then
+        xmg_warn "磁盘空间紧张，Swap 缩减为 $safe_mb MB 以保留 512MB"
+        printf '%s\n' "$safe_mb"
+        return 0
+    fi
+    printf '%s\n' "$req_mb"
 }
-
 xmg_tune_swap_create() {
     xmg_require_root
 
@@ -1994,8 +2026,8 @@ xmg_tune_swap_create() {
     # 磁盘空间预检与自动收缩
     local final_mb=""
     final_mb="$(xmg_tune_swap_calc_size "$mb" "$XMG_TUNE_SWAPFILE")" || {
-        xmg_info "已跳过 Swap 创建"
-        return 0
+        xmg_error "Swap 空间预检失败，未创建文件"
+        return 1
     }
     mb="$final_mb"
 
@@ -2003,20 +2035,25 @@ xmg_tune_swap_create() {
 
     xmg_info "创建 ${mb}MB Swap: $XMG_TUNE_SWAPFILE"
 
-    # 在 Btrfs 文件系统创建 Swap 前先执行 chattr +C 禁用 COW
-    local fs_type
+    # 先以私有权限创建 inode；Btrfs 的 NOCOW 属性必须保留在同一 inode 上。
+    local fs_type original_umask
     fs_type="$(xmg_tune_fs_type "$XMG_TUNE_SWAPFILE")"
+    original_umask="$(umask)"
+    umask 077
+    : > "$XMG_TUNE_SWAPFILE" || { umask "$original_umask"; return 1; }
+    chmod 600 "$XMG_TUNE_SWAPFILE" || { rm -f "$XMG_TUNE_SWAPFILE"; umask "$original_umask"; return 1; }
     if [ "$fs_type" = "btrfs" ]; then
-        touch "$XMG_TUNE_SWAPFILE"
-        if command -v chattr >/dev/null 2>&1; then
-            chattr +C "$XMG_TUNE_SWAPFILE" 2>/dev/null || true
+        if ! command -v chattr >/dev/null 2>&1 || ! chattr +C "$XMG_TUNE_SWAPFILE" 2>/dev/null; then
+            rm -f "$XMG_TUNE_SWAPFILE"
+            umask "$original_umask"
+            xmg_error "无法为 Btrfs swapfile 设置 NOCOW，已中止创建"
+            return 1
         fi
     fi
+    umask "$original_umask"
 
-    # dd 而非 fallocate：fallocate 产生的文件可能含 hole，swapon 会拒绝
-    # BusyBox dd（Alpine）老版本不支持 status=none，失败后静默重试一次
+    # BusyBox dd 不支持 status=none 时重试同一文件，禁止 unlink 丢失 NOCOW。
     if ! dd if=/dev/zero of="$XMG_TUNE_SWAPFILE" bs=1M count="$mb" status=none 2>/dev/null; then
-        rm -f "$XMG_TUNE_SWAPFILE"
         if ! dd if=/dev/zero of="$XMG_TUNE_SWAPFILE" bs=1M count="$mb" >/dev/null 2>&1; then
             rm -f "$XMG_TUNE_SWAPFILE"
             xmg_warn "写入 swapfile 失败（磁盘空间不足）"
@@ -2024,7 +2061,7 @@ xmg_tune_swap_create() {
         fi
     fi
 
-    chmod 600 "$XMG_TUNE_SWAPFILE"
+    chmod 600 "$XMG_TUNE_SWAPFILE" || { rm -f "$XMG_TUNE_SWAPFILE"; return 1; }
     mkswap "$XMG_TUNE_SWAPFILE" >/dev/null || {
         rm -f "$XMG_TUNE_SWAPFILE"
         xmg_warn "mkswap 失败"
@@ -2067,7 +2104,10 @@ xmg_tune_swap_remove() {
         return 0
     fi
 
-    swapoff "$XMG_TUNE_SWAPFILE" 2>/dev/null || true
+    if ! swapoff "$XMG_TUNE_SWAPFILE" 2>/dev/null; then
+        xmg_error "swapoff 失败，保留正在使用的 swapfile 和 fstab 记录"
+        return 1
+    fi
     if [ -w "$XMG_TUNE_FSTAB" ] && [ -r "$XMG_TUNE_FSTAB" ]; then
         local _fstab_tmp="" _fl=""
         _fstab_tmp="$(mktemp)" || _fstab_tmp=""

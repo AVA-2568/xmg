@@ -193,6 +193,8 @@ xmg_state_stage PROXY_SOCKS_PASS p
 xmg_state_stage PROXY_VLESS_ENABLED 1
 xmg_state_stage PROXY_VLESS_PORT 443
 xmg_state_stage PROXY_VLESS_DOMAIN example.com
+xmg_state_stage PROXY_VLESS_ENCRYPTION client-encryption-pair
+xmg_state_stage PROXY_VLESS_DECRYPTION server-decryption-pair
 xmg_state_stage PROXY_VLESS_UUID "11111111-2222-3333-4444-555555555555"
 xmg_state_stage PROXY_VLESS_CERT_FILE "$_TV6_TMP/c.crt"
 xmg_state_stage PROXY_VLESS_KEY_FILE "$_TV6_TMP/k.key"

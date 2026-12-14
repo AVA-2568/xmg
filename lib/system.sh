@@ -183,72 +183,22 @@ xmg_read_mem() {
         done < "$meminfo_path" 2>/dev/null
     fi
 
-    # Cgroup 容器内存限额感知（v2 与 v1 适配）
-    local cg_max_file="${XMG_CGROUP_MEMORY_MAX:-/sys/fs/cgroup/memory.max}"
-    local cg_curr_file="${XMG_CGROUP_MEMORY_CURRENT:-/sys/fs/cgroup/memory.current}"
-    local cg_v1_limit="${XMG_CGROUP_MEMORY_LIMIT:-/sys/fs/cgroup/memory/memory.limit_in_bytes}"
-    local cg_v1_usage="${XMG_CGROUP_MEMORY_USAGE:-/sys/fs/cgroup/memory/memory.usage_in_bytes}"
-
-    local cg_limit_bytes=""
-    local cg_used_bytes=""
-    local is_cgroup=0
-
-    # 1. 尝试 Cgroup v2（纯 Bash read 零 fork）
-    if [ -r "$cg_max_file" ]; then
-        IFS= read -r cg_limit_bytes < "$cg_max_file" 2>/dev/null || true
-        if [ -n "$cg_limit_bytes" ] && [ "$cg_limit_bytes" != "max" ] && [[ "$cg_limit_bytes" =~ ^[0-9]+$ ]] && [ "${#cg_limit_bytes}" -le 15 ]; then
-            if [ -r "$cg_curr_file" ]; then
-                IFS= read -r cg_used_bytes < "$cg_curr_file" 2>/dev/null || true
-                if [ -n "$cg_used_bytes" ] && [[ "$cg_used_bytes" =~ ^[0-9]+$ ]] && [ "${#cg_used_bytes}" -le 15 ]; then
-                    is_cgroup=1
-                fi
-            fi
-        fi
+    if ! declare -F xmg_detect_mem_total_kb >/dev/null 2>&1; then
+        # shellcheck source=detect.sh
+        source "${BASH_SOURCE[0]%/*}/detect.sh"
     fi
-
-    # 2. 尝试 Cgroup v1（纯 Bash read 零 fork）
-    if [ "$is_cgroup" -eq 0 ] && [ -r "$cg_v1_limit" ]; then
-        IFS= read -r cg_limit_bytes < "$cg_v1_limit" 2>/dev/null || true
-        if [ -n "$cg_limit_bytes" ] && [[ "$cg_limit_bytes" =~ ^[0-9]+$ ]] && [ "${#cg_limit_bytes}" -le 15 ]; then
-            if [ -r "$cg_v1_usage" ]; then
-                IFS= read -r cg_used_bytes < "$cg_v1_usage" 2>/dev/null || true
-                if [ -n "$cg_used_bytes" ] && [[ "$cg_used_bytes" =~ ^[0-9]+$ ]] && [ "${#cg_used_bytes}" -le 15 ]; then
-                    is_cgroup=1
-                fi
-            fi
-        fi
-    fi
-
-    # 若检测到有效容器配额，优先采用容器限额与使用量
-    if [ "$is_cgroup" -eq 1 ]; then
-        local cg_limit_kb=$((cg_limit_bytes / 1024))
-        local cg_used_kb=$((cg_used_bytes / 1024))
-
-        if [ "$cg_limit_kb" -gt 0 ] && { [ "$total_kb" -le 0 ] || [ "$cg_limit_kb" -le "$total_kb" ]; }; then
-            total_kb="$cg_limit_kb"
-            used_kb="$cg_used_kb"
-            if [ "$used_kb" -gt "$total_kb" ]; then
-                used_kb="$total_kb"
-            fi
-            if [ "$used_kb" -lt 0 ]; then
-                used_kb=0
-            fi
-            percent=$((used_kb * 100 / total_kb))
-            printf '%s|%sMi/%sMi' \
-                "${percent}%" \
-                "$((used_kb / 1024))" \
-                "$((total_kb / 1024))"
-            return 0
-        fi
-    fi
-
+    total_kb="$(xmg_detect_mem_total_kb)"
+    local cg_limit=-1 cg_available=-1
+    read -r cg_limit cg_available < <(_xmg_cgroup_memory_stats)
     if [ "$total_kb" -le 0 ]; then
         echo "unknown|unknown"
         return 0
     fi
-
     if [ "$available_kb" -le 0 ]; then
         available_kb=$((memfree_kb + buffers_kb + cached_kb))
+    fi
+    if [ "$cg_available" -ge 0 ] && [ "$cg_available" -lt "$available_kb" ]; then
+        available_kb="$cg_available"
     fi
 
     if [ "$available_kb" -lt 0 ]; then
@@ -338,13 +288,14 @@ xmg_proc_port_listening() {
 
     # /proc/net/tcp 和 /proc/net/tcp6 的 st 字段中，0A 表示 LISTEN。
     # 这里只看本地端口和 LISTEN 状态，不关心具体绑定地址。
-    for file in /proc/net/tcp /proc/net/tcp6; do
+    for file in "${XMG_PROC_TCP_FILE:-/proc/net/tcp}" "${XMG_PROC_TCP6_FILE:-/proc/net/tcp6}"; do
         [ -r "$file" ] || continue
 
         while read -r sl addr rem state rest; do
             [ "$sl" = "sl" ] && continue
 
-            if [ "${addr##*:}" = "$hex" ] && [ "$state" = "0A" ]; then
+            if [ "${addr##*:}" = "${hex,,}" ] || [ "${addr##*:}" = "$hex" ]; then
+                [ "${state^^}" = "0A" ] || continue
                 return 0
             fi
         done < "$file"
@@ -398,7 +349,7 @@ _xmg_system_refresh_ports_fast() {
     local ssh_hex_low="${ssh_hex,,}"
 
     local file="" sl="" addr="" rem="" state="" rest="" lport=""
-    for file in /proc/net/tcp /proc/net/tcp6; do
+    for file in "${XMG_PROC_TCP_FILE:-/proc/net/tcp}" "${XMG_PROC_TCP6_FILE:-/proc/net/tcp6}"; do
         [ -r "$file" ] || continue
         while read -r sl addr rem state rest; do
             [ "$state" = "0A" ] || continue

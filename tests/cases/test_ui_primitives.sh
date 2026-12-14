@@ -178,3 +178,8 @@ t_not_contains "iptables allow.list 已放行的 443/tcp 不在缺口中" $'\n'"
 t_not_contains "iptables 链中已放行的 1080/tcp 不在缺口中" $'\n'"$_ipt_miss"$'\n' $'\n'"1080/tcp"$'\n'
 
 export PATH="$_OLD_PATH"
+
+# --- 7. 回归：普通文本输入裁剪首尾空白但保留内部空格 ---
+_space_input="unchanged"
+xmg_ui_prompt_input _space_input "首尾空白" "" <<< $' \t1  \t\n' 2>/dev/null
+t_equals "菜单输入裁剪首尾空格和制表符" "$_space_input" "1"

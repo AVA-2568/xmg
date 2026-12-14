@@ -602,3 +602,43 @@ _ep_v6_fixed="$(
 )"
 rm -rf "$_ep_v6_dir"
 t_equals "纯IPv6环境下域名endpoint_v6自动收敛为IPv6字面量" "$_ep_v6_fixed" "[2606:4700:d0::a29f:c001]:2408"
+
+# 停用后若服务重启失败，事务必须恢复原配置、state.env、warp.env 和暂存区。
+_wd_rollback_out="$(
+    export XMG_TEST_MODE=0 XMG_HOME="$XMG_TMP/disable-rollback/home" XMG_LIB_DIR="$TESTS_DIR/../lib"
+    export XMG_ETC_DIR="$XMG_TMP/disable-rollback/etc" XMG_STATE_FILE="$XMG_TMP/disable-rollback/etc/xray/state.env"
+    export XMG_WARP_DIR="$XMG_TMP/disable-rollback/warp" XMG_WARP_ENV_FILE="$XMG_TMP/disable-rollback/warp/warp.env"
+    export XMG_XRAY_CONFIG="$XMG_TMP/disable-rollback/home/xray/config.json" XMG_BACKUP_DIR="$XMG_TMP/disable-rollback/backup"
+    export XMG_WARP_XRAY_OUTBOUND="$XMG_TMP/disable-rollback/warp/xray_warp.json"
+    mkdir -p "$(dirname "$XMG_XRAY_CONFIG")" "$XMG_WARP_DIR" "$XMG_BACKUP_DIR"
+    source "$XMG_LIB_DIR/common.sh"
+    source "$XMG_LIB_DIR/state.sh"
+    source "$XMG_LIB_DIR/render.sh"
+    source "$XMG_LIB_DIR/warp.sh"
+    xmg_state_init >/dev/null
+    xmg_state_set WARP_ENABLED 1
+    xmg_state_set WARP_MODE global
+    xmg_state_set WARP_PRIVATE_KEY "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    xmg_state_set WARP_PUBLIC_KEY "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+    xmg_state_set WARP_IPV4 "172.16.0.2"
+    xmg_state_set WARP_ENDPOINT "162.159.192.1:2408"
+    cat > "$XMG_XRAY_CONFIG" <<'EOF_DISABLE_ROLLBACK_CFG'
+{"inbounds":[],"outbounds":[{"protocol":"wireguard","tag":"warp-out","settings":{}},{"protocol":"freedom","tag":"direct","settings":{}}]}
+EOF_DISABLE_ROLLBACK_CFG
+    printf 'WARP_ENABLED=1\nWARP_MODE=global\n' > "$XMG_WARP_ENV_FILE"
+    _xmg_warp_can_manage_service() { return 0; }
+    _warp_can_manage_service() { return 0; }
+    _XMG_DISABLE_RESTART_CALLS=0
+    _warp_restart_xray() {
+        _XMG_DISABLE_RESTART_CALLS=$((_XMG_DISABLE_RESTART_CALLS + 1))
+        [ "$_XMG_DISABLE_RESTART_CALLS" -ne 1 ]
+    }
+    _wd_rc=0
+    xmg_warp_disable >/dev/null 2>&1 || _wd_rc=$?
+    printf 'rc=%s calls=%s enabled=%s disk_enabled=%s env_enabled=%s has_warp_out=%s txn_dirs=%s\n' \
+        "$_wd_rc" "$_XMG_DISABLE_RESTART_CALLS" "${XMG_STATE[WARP_ENABLED]:-}" \
+        "$(xmg_state_get WARP_ENABLED '')" "$(sed -n 's/^WARP_ENABLED=//p' "$XMG_WARP_ENV_FILE")" \
+        "$(jq '[.outbounds[] | select(.tag=="warp-out")] | length' "$XMG_XRAY_CONFIG")" \
+        "$(find "$XMG_WARP_DIR" -maxdepth 1 -type d -name '.warp-txn.*' | wc -l | tr -d ' ')"
+)"
+t_equals "WARP 停用重启失败返回失败且完整恢复事务" "$_wd_rollback_out" "rc=1 calls=2 enabled=1 disk_enabled=1 env_enabled=1 has_warp_out=1 txn_dirs=0"

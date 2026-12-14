@@ -220,3 +220,48 @@ t_equals "内存探测失败统一回退 low 档" "$(MOCK_MEM_TOTAL_KB=0 xmg_det
 # --- 清理临时环境 ---
 rm -rf "$XMG_TMP"
 unset XMG_TMP _res
+
+# --- 7. 回归：网络探测排除 WARP/TUN 与 IPv4 link-local，且回退 ifconfig ---
+unset MOCK_NET_IPV4 MOCK_NET_IPV6 MOCK_NET_NAT MOCK_NET_NAT64 XMG_NET_IPV4 XMG_NET_IPV6 XMG_NET_NAT XMG_NET_NAT64
+ip() {
+    case "$*" in
+        "-4 addr show"*) printf '2: wg0: <UP>\n    inet 203.0.113.9/24 scope global wg0\n' ;;
+        "-6 addr show"*) printf '3: warp0: <UP>\n    inet6 2606:4700::1/64 scope global\n4: tun0: <UP>\n    inet6 2400:cb00::2/64 scope global\n' ;;
+        "-6 route"*) : ;;
+    esac
+}
+XMG_TEST_MODE=1 xmg_detect_network
+t_equals "网络探测不把 wg/WARP/TUN 隧道计为宿主 IPv4" "$XMG_NET_IPV4" "0"
+t_equals "网络探测不把 wg/WARP/TUN 隧道计为宿主 IPv6" "$XMG_NET_IPV6" "0"
+unset -f ip
+
+ip() {
+    case "$*" in
+        "-4 addr show"*) printf '2: eth0: <UP>\n    inet 169.254.10.20/16 scope link eth0\n' ;;
+        "-6 addr show"*) : ;;
+        "-6 route"*) : ;;
+    esac
+}
+unset XMG_NET_IPV4 XMG_NET_IPV6 XMG_NET_NAT XMG_NET_NAT64
+XMG_TEST_MODE=1 xmg_detect_network
+t_equals "IPv4 link-local 不视为有效宿主 IPv4" "$XMG_NET_IPV4" "0"
+unset -f ip
+
+ifconfig() { printf 'eth0: flags=4163<UP>\n        inet 198.51.100.7 netmask 255.255.255.0\n'; }
+command() {
+    if [ "$1" = "-v" ] && [ "${2:-}" = "ip" ]; then return 1; fi
+    builtin command "$@"
+}
+unset XMG_NET_IPV4 XMG_NET_IPV6 XMG_NET_NAT XMG_NET_NAT64
+XMG_TEST_MODE=1 xmg_detect_network
+t_equals "缺少 ip 命令时 ifconfig 回退识别 IPv4" "$XMG_NET_IPV4" "1"
+unset -f command ifconfig
+
+# cgroup memory.current 用量应从限额中扣除，再计算有效内存
+_NET_MEM_TMP="$(mktemp -d)"
+printf 'MemTotal: 4194304 kB\nMemAvailable: 3145728 kB\n' > "$_NET_MEM_TMP/meminfo"
+printf '536870912\n' > "$_NET_MEM_TMP/memory.max"
+printf '419430400\n' > "$_NET_MEM_TMP/memory.current"
+t_equals "cgroup v2 已用内存计入有效可用内存" \
+    "$(XMG_MEMINFO_FILE="$_NET_MEM_TMP/meminfo" XMG_CGROUP_MEMORY_MAX="$_NET_MEM_TMP/memory.max" XMG_CGROUP_MEMORY_CURRENT="$_NET_MEM_TMP/memory.current" XMG_CGROUP_MEMORY_LIMIT="$_NET_MEM_TMP/no-v1" xmg_mem_effective_mb)" "140"
+rm -rf "$_NET_MEM_TMP"

@@ -116,7 +116,7 @@ printf 'key
 ' > "$XMG_TMP/v.key"
 xmg_state_init
 xmg_state_set PROXY_VLESS_UUID ""
-xmg_proxy_apply --vless on --vless-port 443 --vless-domain v240.example.com                 --vless-cert-source user                 --vless-cert-file "$XMG_TMP/v.crt"                 --vless-key-file "$XMG_TMP/v.key" >/dev/null 2>&1
+xmg_proxy_apply --vless on --vless-encryption client-encryption-pair --vless-decryption server-decryption-pair --vless-port 443 --vless-domain v240.example.com                 --vless-cert-source user                 --vless-cert-file "$XMG_TMP/v.crt"                 --vless-key-file "$XMG_TMP/v.key" >/dev/null 2>&1
 t_equals "VLESS 未传 UUID 时自动生成并 apply 成功" "$?" "0"
 _auto_v_uuid="$(xmg_state_get PROXY_VLESS_UUID "")"
 t_equals "自动生成的 VLESS UUID 长度为 36" "${#_auto_v_uuid}" "36"
@@ -153,7 +153,7 @@ t_contains "update.sh 包含 update_* 备份轮转清理逻辑" "$_upd_src" 'XMG
 # ------------------------------------------------------------------
 # 5. 迭代 1 (v2.4.1) 回归断言：多域名 REALITY SNI 校验与备份轮转
 # ------------------------------------------------------------------
-xmg_proxy_apply --reality on --reality-port 8443                 --reality-sni "www.microsoft.com,www.bing.com"                 --reality-dest "www.microsoft.com:443"                 --reality-private-key "TEST_PRIV_KEY_123456"                 --reality-sid "ab12" >/dev/null 2>&1
+xmg_proxy_apply --reality on --reality-port 8443                 --reality-sni "www.microsoft.com,www.bing.com"                 --reality-dest "www.microsoft.com:443"                 --reality-private-key "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="                 --reality-sid "ab12" >/dev/null 2>&1
 t_equals "REALITY 支持逗号分隔多 serverNames 校验与 apply" "$?" "0"
 t_equals "state 保存完整多 serverNames" "$(xmg_state_get PROXY_REALITY_SNI)" "www.microsoft.com,www.bing.com"
 

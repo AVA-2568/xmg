@@ -85,11 +85,25 @@ printf '#!/usr/bin/env bash\nBACKUP_BIN_OK\n' > "$_manual_backup/bin/xmg"
 chmod +x "$_manual_backup/bin/xmg"
 printf '# BACKUP_LIB_OK\n' > "$_manual_backup/lib/common.sh"
 printf '{"backup": "ok"}\n' > "$_manual_backup/templates/config.template.json"
-printf 'backup.files\n' > "$_manual_backup/xmg.files"
+printf 'xmg\nlib/common.sh\ntemplates/config.template.json\nxmg.files\n' > "$_manual_backup/xmg.files"
 
 # 破坏当前工作态
 rm -rf "$MOCK_XMG_HOME/lib" "$MOCK_XMG_HOME/templates" "$MOCK_XMG_HOME/xmg.files"
 printf 'BROKEN_BIN' > "$MOCK_XMG_HOME/bin/xmg"
+
+# 回滚必须要求 root，并在拒绝时保持当前文件原样
+xmg_require_root() { return 77; }
+_root_rc=0
+xmg_update_rollback "$_manual_backup" >/dev/null 2>&1 || _root_rc=$?
+t_equals "非 root 回滚操作被拒绝" "$_root_rc" "77"
+t_contains "拒绝回滚时未覆盖现有主程序" "$(cat "$MOCK_XMG_HOME/bin/xmg")" "BROKEN_BIN"
+xmg_require_root() { return 0; }
+
+# 新版本新增文件不在备份中，回滚后应移除；既有数据与用户配置保持不变。
+mkdir -p "$MOCK_XMG_HOME/lib"
+printf '# ADDED AFTER UPDATE\n' > "$MOCK_XMG_HOME/lib/new-module.sh"
+printf '#!/usr/bin/env bash\nADDED_TOOL\n' > "$MOCK_XMG_HOME/bin/new-tool"
+chmod +x "$MOCK_XMG_HOME/bin/new-tool"
 
 # 调用回滚
 xmg_update_rollback "$_manual_backup" >/dev/null 2>&1
@@ -97,9 +111,112 @@ xmg_update_rollback "$_manual_backup" >/dev/null 2>&1
 t_contains "手动回滚后 bin/xmg 完整恢复" "$(cat "$MOCK_XMG_HOME/bin/xmg")" "BACKUP_BIN_OK"
 t_contains "手动回滚后 lib/common.sh 完整恢复" "$(cat "$MOCK_XMG_HOME/lib/common.sh")" "BACKUP_LIB_OK"
 t_contains "手动回滚后 templates 完整恢复" "$(cat "$MOCK_XMG_HOME/templates/config.template.json")" "ok"
-t_contains "手动回滚后 xmg.files 完整恢复" "$(cat "$MOCK_XMG_HOME/xmg.files")" "backup.files"
+t_contains "手动回滚后 xmg.files 完整恢复" "$(cat "$MOCK_XMG_HOME/xmg.files")" "templates/config.template.json"
 t_assert "手动回滚后命令入口已正确就绪" "[ -L '$XMG_LINK' ] || [ -e '$XMG_LINK' ]"
 
+# 回滚路径必须限制在专用备份目录内，且不得自动重渲染用户代理配置。
+_outside_backup="$_TUR_ROOT/outside-backup"
+mkdir -p "$_outside_backup"
+_outside_rc=0
+xmg_update_rollback "$_outside_backup" >/dev/null 2>&1 || _outside_rc=$?
+t_assert "拒绝从备份根目录之外回滚" "[ $_outside_rc -ne 0 ]"
+_rb_body="$(sed -n '/^xmg_update_rollback() {/,/^}/p' "$SRC/update.sh")"
+t_not_contains "回滚不自动执行 proxy apply" "$_rb_body" "proxy apply"
+t_assert "回滚清理更新后新增模块" "[ ! -e '$MOCK_XMG_HOME/lib/new-module.sh' ]"
+t_assert "回滚清理更新后新增命令" "[ ! -e '$MOCK_XMG_HOME/bin/new-tool' ]"
+
+# 在组件已切换后注入入口失败，验证模板副本、命令入口一起回滚。
+_update_link_fail_out="$(
+    _good="$_TUR_ROOT/good-update"
+    mkdir -p "$_good/lib" "$_good/templates"
+    printf '#!/bin/sh\necho UPDATE_NEW\n' > "$_good/xmg"
+    printf '# UPDATE_NEW_COMMON\n' > "$_good/lib/common.sh"
+    printf '{"new":true}\n' > "$_good/templates/config.template.json"
+    printf 'xmg\nlib/common.sh\ntemplates/config.template.json\nxmg.files\n' > "$_good/xmg.files"
+    printf '{"runtime":"old"}\n' > "$XMG_ETC_DIR/xray/config.template.json"
+    _failed=0
+    mv() {
+        if [ "${*: -1}" = "$XMG_LINK" ] && [ "$_failed" = 0 ]; then _failed=1; return 43; fi
+        command mv "$@"
+    }
+    _txn_rc=0
+    xmg_update_apply_atomic "$_good" >/dev/null 2>&1 || _txn_rc=$?
+    unset -f mv
+    printf 'RC=%s\n' "$_txn_rc"
+    cat "$XMG_BIN" "$XMG_LIB_DIR/common.sh" "$XMG_ETC_DIR/xray/config.template.json"
+    printf 'LINK=%s\n' "$(readlink "$XMG_LINK")"
+)"
+t_not_contains "更新入口切换失败不得报告成功" "$_update_link_fail_out" 'RC=0'
+t_contains "入口失败恢复更新前主程序" "$_update_link_fail_out" BACKUP_BIN_OK
+t_contains "入口失败恢复更新前模块" "$_update_link_fail_out" BACKUP_LIB_OK
+t_contains "入口失败恢复运行时模板副本" "$_update_link_fail_out" '"runtime":"old"'
+t_not_contains "入口失败不残留更新后文件" "$_update_link_fail_out" UPDATE_NEW
+# 新更新包不含模板时，不得复制未纳入本次事务快照的旧模板；入口父目录需可新建。
+_update_template_scope_out="$(
+    _scope="$_TUR_ROOT/template-scope"
+    mkdir -p "$_scope/home/bin" "$_scope/home/lib" "$_scope/home/templates" "$_scope/home/etc/xray" "$_scope/backups" "$_scope/source/lib"
+    printf '#!/bin/sh\n' > "$_scope/home/bin/xmg"
+    printf '# old common\n' > "$_scope/home/lib/common.sh"
+    printf '{"old":true}\n' > "$_scope/home/templates/stale.json"
+    printf '{"runtime":"must-stay"}\n' > "$_scope/home/etc/xray/stale.json"
+    printf 'xmg\nlib/common.sh\nxmg.files\n' > "$_scope/home/xmg.files"
+    printf '#!/bin/sh\necho new\n' > "$_scope/source/xmg"
+    printf '# new common\n' > "$_scope/source/lib/common.sh"
+    printf 'xmg\nlib/common.sh\nxmg.files\n' > "$_scope/source/xmg.files"
+    XMG_HOME="$_scope/home" XMG_BIN="$_scope/home/bin/xmg" XMG_LIB_DIR="$_scope/home/lib" XMG_ETC_DIR="$_scope/home/etc" XMG_BACKUP_DIR="$_scope/backups" XMG_LINK="$_scope/new/parent/command/xmg"
+    export XMG_HOME XMG_BIN XMG_LIB_DIR XMG_ETC_DIR XMG_BACKUP_DIR XMG_LINK
+    _scope_rc=0
+    xmg_update_apply_atomic "$_scope/source" >/dev/null 2>&1 || _scope_rc=$?
+    printf 'RC=%s\nRUNTIME=%s\nLINK=%s\n' "$_scope_rc" "$(cat "$XMG_ETC_DIR/xray/stale.json")" "$(readlink "$XMG_LINK")"
+)"
+t_contains "无模板更新成功且自动创建命令父目录" "$_update_template_scope_out" 'RC=0'
+t_contains "无模板更新不触碰未快照运行时模板" "$_update_template_scope_out" 'RUNTIME={"runtime":"must-stay"}'
+t_contains "命令入口已创建" "$_update_template_scope_out" 'LINK='
+unset _update_template_scope_out
+
+# NUL 事务清单必须先校验目标白名单及完整记录，再允许恢复产生副作用。
+_update_bad_txn_out="$(
+    _bad_txn="$_TUR_ROOT/bad-transaction"
+    mkdir -p "$_bad_txn/.transaction/snapshots"
+    printf '%s\0%s\0%s\0' '/tmp/xmg-out-of-scope' "$_bad_txn/.transaction/snapshots/0" 0 > "$_bad_txn/.transaction/targets.nul"
+    printf '1\n' > "$_bad_txn/.transaction/target-count"
+    _bad_rc=0
+    _xmg_update_restore_transaction "$_bad_txn" >/dev/null 2>&1 || _bad_rc=$?
+    printf 'RC=%s\n' "$_bad_rc"
+)"
+t_not_contains "事务记录含越权目标时拒绝恢复" "$_update_bad_txn_out" 'RC=0'
+unset _update_bad_txn_out
+
+# NUL 事务清单必须先校验目标白名单及完整记录，再允许恢复产生副作用。
+_update_bad_txn_out="$(
+    _bad_txn="$_TUR_ROOT/bad-transaction"
+    mkdir -p "$_bad_txn/.transaction/snapshots"
+    printf '%s\0%s\0%s\0' '/tmp/xmg-out-of-scope' "$_bad_txn/.transaction/snapshots/0" 0 > "$_bad_txn/.transaction/targets.nul"
+    printf '1
+' > "$_bad_txn/.transaction/target-count"
+    _bad_rc=0
+    _xmg_update_restore_transaction "$_bad_txn" >/dev/null 2>&1 || _bad_rc=$?
+    printf 'RC=%s
+' "$_bad_rc"
+)"
+t_not_contains "事务记录含越权目标时拒绝恢复" "$_update_bad_txn_out" 'RC=0'
+unset _update_bad_txn_outunset _update_link_fail_out
+
+# 更新入口保留动作失败状态，不能用 || true 静默吞掉。
+xmg_update_current_version() { printf 'v1\n'; }
+_xmg_update_banner() { :; }
+_xmg_update_pause() { :; }
+xmg_update_run() { return 23; }
+_menu_out="$(printf '2\n0\n' | xmg_update_menu 2>&1)"
+_menu_rc=$?
+t_equals "更新菜单退出时传播更新失败状态" "$_menu_rc" "23"
+
+_up_content="$(cat "$SRC/update.sh")"
+t_contains "更新生命周期识别 SS2022 托管入站" "$_up_content" "PROXY_SS2022_ENABLED"
+t_contains "升级时明确要求用户重新配置既有 VLESS 节点" "$_up_content" "VLESS"
+t_not_contains "update.sh 不包含第三方镜像域名" "$_up_content" "ghfast.top"
+t_not_contains "update.sh 不包含备用镜像域名" "$_up_content" "ghproxy"
+unset _root_rc _outside_backup _outside_rc _rb_body _menu_out _menu_rc _up_content
 # 清理测试现场
 rm -rf "$_TUR_TMP"
 [ -n "$_TUR_SAVED_HOME" ] && export XMG_HOME="$_TUR_SAVED_HOME" || unset XMG_HOME

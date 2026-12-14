@@ -270,6 +270,8 @@ xmg_ui_prompt_input() {
     fi
 
     _xmg_ui_read_line _xmg_ui_ans 0 || return 1
+    _xmg_ui_ans="${_xmg_ui_ans#"${_xmg_ui_ans%%[![:space:]]*}"}"
+    _xmg_ui_ans="${_xmg_ui_ans%"${_xmg_ui_ans##*[![:space:]]}"}"
 
     case "$_xmg_ui_ans" in
         q|Q)
@@ -364,6 +366,16 @@ _xmg_uniq_pids() {
 }
 
 # 防御云 VPS 镜像常见的 grub-pc 未指定安装设备导致的配置死锁（共用辅助）
+_xmg_root_disk() {
+    local dev="${1:-}"
+    case "$dev" in
+        /dev/nvme*p[0-9]*|/dev/mmcblk*p[0-9]*) dev="${dev%p[0-9]*}" ;;
+        /dev/sd*|/dev/vd*|/dev/xvd*|/dev/hd*)
+            while [[ "$dev" == *[0-9] ]]; do dev="${dev%?}"; done ;;
+    esac
+    printf '%s' "$dev"
+}
+
 _xmg_apt_preset_grub_debconf() {
     command -v debconf-set-selections >/dev/null 2>&1 || return 0
     local root_dev="" root_disk="" _fs="" _rest=""
@@ -372,10 +384,7 @@ _xmg_apt_preset_grub_debconf() {
         [ -n "$_fs" ] && root_dev="$_fs"
     done < <(LC_ALL=C df -P / 2>/dev/null)
     if [ -n "$root_dev" ]; then
-        case "$root_dev" in
-            /dev/nvme*|/dev/mmcblk*) root_disk="${root_dev%p[0-9]*}" ;;
-            /dev/*)                 root_disk="${root_dev%[0-9]*}" ;;
-        esac
+        root_disk="$(_xmg_root_disk "$root_dev")"
     fi
     if [ -n "$root_disk" ] && [ -b "$root_disk" ]; then
         printf 'grub-pc grub-pc/install_devices multiselect %s\n' "$root_disk" | debconf-set-selections 2>/dev/null || true
@@ -653,7 +662,8 @@ xmg_systemctl() {
     fi
 
     if ! xmg_cmd_exists systemctl; then
-        xmg_die "当前系统未发现 systemctl，可能不是 systemd 系统"
+        xmg_error "当前系统未发现 systemctl，可能不是 systemd 系统"
+        return 1
     fi
 
     case "$action" in

@@ -32,6 +32,8 @@ source "$TESTS_DIR/../lib/render.sh"
 
 mkdir -p "$XMG_LOG_DIR" "$XMG_XRAY_STATE_DIR"
 xmg_state_init
+xmg_state_set PROXY_VLESS_ENCRYPTION client-encryption-pair
+xmg_state_set PROXY_VLESS_DECRYPTION server-decryption-pair
 
 _is_valid_json() {
     if command -v jq >/dev/null 2>&1; then

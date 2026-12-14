@@ -167,8 +167,7 @@ _xmg_ssh_conf_lookup() {
 # $3 = 递归深度，防止 Include 成环
 _xmg_ssh_conf_lookup_in() {
     local file="$1" key="$2" depth="${3:-0}"
-    local line="" pat="" f="" val="" k=""
-    local -a inc=()
+    local line="" pat="" f="" val="" k="" rest=""
 
     [ "$depth" -le 8 ] || return 1
     [ -r "$file" ] || return 1
@@ -179,10 +178,11 @@ _xmg_ssh_conf_lookup_in() {
             ''|'#'*) continue ;;
         esac
 
-        case "$line" in
-            [Ii][Nn][Cc][Ll][Uu][Dd][Ee][[:space:]]*)
-                pat="${line#*[[:space:]]}"
-                pat="${pat%%[[:space:]]*}"
+        # 按 sshd 的空白分隔语义读取键和值，不能只剥离一个空格。
+        read -r k val rest <<< "$line"
+        case "${k,,}" in
+            include)
+                pat="$val"
                 case "$pat" in
                     '') continue ;;
                     /*) ;;
@@ -200,10 +200,7 @@ _xmg_ssh_conf_lookup_in() {
                 ;;
         esac
 
-        k="${line%%[[:space:]]*}"
         if [ "${k,,}" = "${key,,}" ]; then
-            val="${line#*[[:space:]]}"
-            val="${val%%[[:space:]]*}"
             [ -n "$val" ] && { printf '%s\n' "$val"; return 0; }
         fi
     done < "$file"
@@ -215,10 +212,11 @@ _xmg_ssh_conf_lookup_in() {
 xmg_ssh_effective() {
     local key="$1"
     local sshd_bin=""
-    local val=""
+    local val="" out=""
 
     if sshd_bin="$(xmg_sshd_bin)"; then
-        val="$("$sshd_bin" -T 2>/dev/null | awk -v k="$key" '$1 == k {print $2; exit}')"
+        out="$("$sshd_bin" -T 2>/dev/null)" || out=""
+        val="$(awk -v k="$key" '$1 == k {print $2; exit}' <<< "$out")"
         [ -n "$val" ] && { printf '%s\n' "$val"; return 0; }
     fi
 
@@ -254,9 +252,11 @@ xmg_ssh_has_socket() {
         if systemctl cat ssh.socket >/dev/null 2>&1; then
             return 0
         fi
-        if systemctl list-unit-files 2>/dev/null | grep -q '^ssh\.socket'; then
-            return 0
-        fi
+        local unit_lines="" unit_name=""
+        unit_lines="$(systemctl list-unit-files 2>/dev/null || true)"
+        while read -r unit_name _ || [ -n "$unit_name" ]; do
+            [ "$unit_name" = "ssh.socket" ] && return 0
+        done <<< "$unit_lines"
     fi
 
     if [ -f /lib/systemd/system/ssh.socket ] || [ -f /usr/lib/systemd/system/ssh.socket ] || [ -f /etc/systemd/system/ssh.socket ]; then
@@ -307,16 +307,118 @@ xmg_ssh_check_authorized_keys() {
         return 1
     fi
 
-    # 检查是否包含有效公钥（排除空行和以 # 开头的注释）
-    local valid_keys
-    valid_keys="$(grep -vE '^[[:space:]]*(#|$)' "$auth_file" | grep -E '^(ssh-|ecdsa-|sk-)' || true)"
-    if [ -z "$valid_keys" ]; then
-        xmg_error "$auth_file 中未检测到有效的 SSH 公钥（仅有注释或格式无效）"
+    # ssh-keygen 能正确处理带引号、含空格的 authorized_keys 选项，并验证 key blob。
+    local key_count=0
+    key_count="$(_xmg_ssh_authorized_key_count "$auth_file")" || key_count=0
+    if [ "$key_count" -le 0 ]; then
+        xmg_error "$auth_file 中未检测到可由 ssh-keygen 验证的有效 SSH 公钥"
         xmg_warn "禁用密码登录前必须配置至少一个有效公钥，防止被锁死！"
         return 1
     fi
 
     return 0
+}
+
+# Include 若位于已有全局指令之后，sshd 仍采用前面出现的首值。
+# 将 XMG 管理项置于主配置开头，保持 Include 子树的其余顺序不变。
+_xmg_ssh_set_main_override() {
+    local key="$1" value="$2" main="${XMG_SSH_CONFIG:-/etc/ssh/sshd_config}"
+    local target="$main" work managed rest composed tmp
+    [ -f "$main" ] || return 1
+    if [ -L "$main" ]; then
+        target="$(readlink -f "$main" 2>/dev/null)" || return 1
+        [ -f "$target" ] || return 1
+    fi
+    work="$(mktemp -d "$(dirname "$target")/.xmg-ssh.XXXXXX")" || return 1
+    managed="$work/managed"; rest="$work/rest"; composed="$work/composed"; tmp="$work/main"
+    : > "$managed"; : > "$rest"
+    awk -v key="$key" -v managed="$managed" -v rest="$rest" '
+        $0 == "# XMG-BEGIN managed SSH overrides" { inside=1; next }
+        $0 == "# XMG-END managed SSH overrides" { inside=0; next }
+        inside { if (tolower($1) != tolower(key)) print >> managed; next }
+        tolower(key) == "port" && tolower($1) == "port" { next }
+        { print >> rest }
+    ' "$target" || { rm -rf "$work"; return 1; }
+    {
+        printf '%s\n' '# XMG-BEGIN managed SSH overrides'
+        printf '%s %s\n' "$key" "$value"
+        cat "$managed"
+        printf '%s\n' '# XMG-END managed SSH overrides'
+        cat "$rest"
+    } > "$composed" || { rm -rf "$work"; return 1; }
+    cp -p "$target" "$tmp" && cat "$composed" > "$tmp" && mv -f "$tmp" "$target" || {
+        rm -rf "$work"
+        return 1
+    }
+    rm -rf "$work"
+}
+
+# ssh-keygen parses authorized_keys option quoting and validates key material.
+_xmg_ssh_authorized_key_count() {
+    local file="$1" out="" line="" tmp="" count=0
+    xmg_cmd_exists ssh-keygen || return 1
+    tmp="$(mktemp)" || return 1
+    # Remove authorized_keys options only at whitespace outside quoted strings.
+    awk '
+        /^[[:space:]]*($|#)/ { next }
+        {
+            line=$0; sub(/^[[:space:]]+/, "", line); split_at=0; quote=0; escaped=0
+            for (i=1; i<=length(line); i++) {
+                c=substr(line, i, 1)
+                if (escaped) { escaped=0; continue }
+                if (quote && c == sprintf("%c", 92)) { escaped=1; continue }
+                if (c == sprintf("%c", 34)) { quote=!quote; continue }
+                if (!quote && c ~ /[[:space:]]/) { split_at=i; break }
+            }
+            if (split_at > 0) {
+                prefix=substr(line, 1, split_at-1)
+                if (prefix !~ /^(ssh-|ecdsa-|sk-|rsa-sha2-)/) line=substr(line, split_at+1)
+            }
+            sub(/^[[:space:]]+/, "", line)
+            if (line != "") print line
+        }
+    ' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+    out="$(ssh-keygen -l -f "$tmp" 2>/dev/null)" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] && count=$((count + 1))
+    done <<< "$out"
+    printf '%s\n' "$count"
+}
+
+_xmg_ssh_set_dropin_key() {
+    local key="$1" value="$2" conf="$XMG_SSH_DROPIN_CONF"
+    local dir tmp filtered
+    dir="$(dirname "$conf")"
+    mkdir -p "$dir" || return 1
+    tmp="$(mktemp "$dir/.xmg-ssh.XXXXXX")" || return 1
+    filtered="$(mktemp "$dir/.xmg-ssh-filter.XXXXXX")" || { rm -f "$tmp"; return 1; }
+    if [ -f "$conf" ]; then
+        awk -v key="$key" 'tolower($1) != tolower(key)' "$conf" > "$filtered" || { rm -f "$tmp" "$filtered"; return 1; }
+        cat "$filtered" > "$tmp" || { rm -f "$tmp" "$filtered"; return 1; }
+        chmod --reference="$conf" "$tmp" 2>/dev/null || chmod 600 "$tmp"
+    else
+        : > "$tmp"
+        chmod 600 "$tmp" || { rm -f "$tmp" "$filtered"; return 1; }
+    fi
+    case "$key" in [Pp][Oo][Rr][Tt]) ;; *) printf '%s %s\n' "$key" "$value" >> "$tmp" || { rm -f "$tmp" "$filtered"; return 1; } ;; esac
+    mv -f "$tmp" "$conf" || { rm -f "$tmp" "$filtered"; return 1; }
+    rm -f "$filtered"
+}
+
+_xmg_ssh_validate_port_config() {
+    local config="$1" expected="$2" sshd_bin out line key port count=0
+    sshd_bin="$(xmg_sshd_bin)" || return 1
+    "$sshd_bin" -t -f "$config" 2>/dev/null || return 1
+    out="$("$sshd_bin" -T -f "$config" 2>/dev/null)" || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        read -r key port _ <<< "$line"
+        if [[ "$key" =~ ^[Pp][Oo][Rr][Tt]$ ]]; then
+            count=$((count + 1))
+            [ "$port" = "$expected" ] || return 1
+        fi
+    done <<< "$out"
+    [ "$count" -eq 1 ]
 }
 
 # 写入配置项（key value...），自动选择 drop-in 或主文件
@@ -328,20 +430,31 @@ xmg_ssh_set_conf() {
     local value="$*"
 
     if xmg_ssh_supports_include; then
-        mkdir -p "$(dirname "$XMG_SSH_DROPIN_CONF")"
-        touch "$XMG_SSH_DROPIN_CONF"
-        # 删除本文件内同 key 旧行（大小写不敏感）
-        # 用 grep -v 重写而非 `sed -i .../Id`：I 修饰符是 GNU 扩展，
-        # BusyBox sed 不认，Alpine 上会报错并留下重复行，sshd 取第一条 → 改端口不生效
-        if [ -s "$XMG_SSH_DROPIN_CONF" ]; then
-            local _dropin_tmp="${XMG_SSH_DROPIN_CONF}.tmp.$$"
-            grep -viE "^[[:space:]]*${key}[[:space:]]" "$XMG_SSH_DROPIN_CONF" > "$_dropin_tmp" 2>/dev/null || true
-            # cat 回写而非 mv：保留原文件的 inode 与权限位
-            cat "$_dropin_tmp" > "$XMG_SSH_DROPIN_CONF" 2>/dev/null || true
-            rm -f "$_dropin_tmp" 2>/dev/null || true
+        local main_bak="" dropin_bak="" had_dropin=0
+        xmg_ssh_backup_file "$XMG_SSH_CONFIG" || return 1
+        main_bak="$(mktemp)" || return 1
+        cp -a "$XMG_SSH_CONFIG" "$main_bak" 2>/dev/null || { rm -f "$main_bak"; return 1; }
+        if [ -e "$XMG_SSH_DROPIN_CONF" ]; then
+            dropin_bak="$(mktemp)" || { rm -f "$main_bak"; return 1; }
+            cp -a "$XMG_SSH_DROPIN_CONF" "$dropin_bak" 2>/dev/null || { rm -f "$dropin_bak" "$main_bak"; return 1; }
+            had_dropin=1
         fi
-        printf '%s %s\n' "$key" "$value" >> "$XMG_SSH_DROPIN_CONF"
-        xmg_info "已写入 $XMG_SSH_DROPIN_CONF: $key $value"
+        if ! _xmg_ssh_set_main_override "$key" "$value" || ! _xmg_ssh_set_dropin_key "$key" "$value"; then
+            xmg_error "写入 SSH 配置失败，恢复本次文件变更"
+            cp -a "$main_bak" "$XMG_SSH_CONFIG" 2>/dev/null || true
+            if [ "$had_dropin" -eq 1 ]; then cp -a "$dropin_bak" "$XMG_SSH_DROPIN_CONF" 2>/dev/null || true; else rm -f "$XMG_SSH_DROPIN_CONF" 2>/dev/null || true; fi
+            rm -f "$dropin_bak" "$main_bak" 2>/dev/null || true
+            return 1
+        fi
+        if [[ "$key" =~ ^[Pp][Oo][Rr][Tt]$ ]] && ! _xmg_ssh_validate_port_config "$XMG_SSH_CONFIG" "$value"; then
+            xmg_error "SSH 配置包含额外或无效 Port，端口变更已回滚"
+            cp -a "$main_bak" "$XMG_SSH_CONFIG" 2>/dev/null || true
+            if [ "$had_dropin" -eq 1 ]; then cp -a "$dropin_bak" "$XMG_SSH_DROPIN_CONF" 2>/dev/null || true; else rm -f "$XMG_SSH_DROPIN_CONF" 2>/dev/null || true; fi
+            rm -f "$dropin_bak" "$main_bak" 2>/dev/null || true
+            return 1
+        fi
+        rm -f "$dropin_bak" "$main_bak" 2>/dev/null || true
+        xmg_info "已写入 $XMG_SSH_CONFIG 的前置 XMG 覆盖项: $key $value"
         return 0
     fi
 
@@ -376,48 +489,55 @@ xmg_ssh_set_conf() {
 # drop-in 模式下校验失败自动删除 drop-in 恢复原状；
 # 旧版模式在写入阶段已保证主配置有效，此处仅防御 drop-in 场景
 xmg_ssh_apply() {
-    local sshd_bin=""
-    local svc=""
+    local sshd_bin="" svc="" socket_active=0 socket_enabled=0
 
     if ! sshd_bin="$(xmg_sshd_bin)"; then
         xmg_error "未找到 sshd 二进制"
         return 1
     fi
-
     if ! "$sshd_bin" -t 2>/dev/null; then
-        xmg_error "sshd 配置校验失败 (sshd -t)，正在回滚"
-        if [ -f "${XMG_SSH_DROPIN_CONF}" ]; then
-            rm -f "$XMG_SSH_DROPIN_CONF"
-        fi
+        xmg_error "sshd 配置校验失败 (sshd -t)，保留现有文件等待调用方回滚"
         return 1
     fi
 
-    if xmg_ssh_has_socket; then
-        local target_port
-        target_port="$(xmg_ssh_get_port)"
-        xmg_ssh_configure_socket_port "$target_port"
+    if xmg_ssh_has_socket && xmg_init_use_systemd_units; then
+        systemctl is-active --quiet ssh.socket 2>/dev/null && socket_active=1
+        systemctl is-enabled --quiet ssh.socket 2>/dev/null && socket_enabled=1
+        if [ "$socket_active" -eq 1 ] || [ "$socket_enabled" -eq 1 ]; then
+            if [ "${XMG_SSH_RESTORING:-0}" != 1 ]; then
+                xmg_ssh_configure_socket_port "$(xmg_ssh_get_port)" || {
+                    xmg_error "写入 ssh.socket 监听端口失败"
+                    return 1
+                }
+            fi
+            systemctl daemon-reload 2>/dev/null || {
+                xmg_error "systemd daemon-reload 失败，未重启 SSH"
+                return 1
+            }
+            if systemctl is-active --quiet ssh.service 2>/dev/null; then
+                systemctl stop ssh.service 2>/dev/null || {
+                    xmg_error "无法停止活动的 ssh.service，未重启 ssh.socket"
+                    return 1
+                }
+            fi
+            if systemctl restart ssh.socket 2>/dev/null; then
+                xmg_info "ssh.socket 已重启"
+                return 0
+            fi
+            xmg_error "ssh.socket 重启失败，未回退重启 ssh.service（避免继续使用旧监听端口）"
+            return 1
+        fi
     fi
 
     if ! xmg_init_use_systemd_units && ! xmg_svc_supported; then
         xmg_warn "非 systemd / OpenRC 环境，请手动重启 sshd 生效"
         return 0
     fi
-
-    if xmg_ssh_has_socket && xmg_init_use_systemd_units; then
-        systemctl daemon-reload 2>/dev/null || true
-        if systemctl restart ssh.socket 2>/dev/null; then
-            xmg_info "ssh.socket 已重启"
-            systemctl restart ssh 2>/dev/null || true
-            return 0
-        fi
-    fi
-
     svc="$(xmg_ssh_service_name)"
     if xmg_systemctl restart "$svc" 2>/dev/null; then
         xmg_info "sshd 已重启 ($svc)"
         return 0
     fi
-
     xmg_error "sshd 重启失败，请立即检查: $( [ "$XMG_INIT_SYSTEM" = "openrc" ] && echo "rc-service $svc status" || echo "systemctl status $svc" )"
     return 1
 }
@@ -454,8 +574,10 @@ xmg_ssh_show() {
         fi
     fi
 
-    if [ -s "$auth_file" ] && grep -vE '^[[:space:]]*(#|$)' "$auth_file" | grep -qE '^(ssh-|ecdsa-|sk-)'; then
-        printf 'authorized_keys       : 已配置 (%s 个有效密钥)\n' "$(grep -vE '^[[:space:]]*(#|$)' "$auth_file" | grep -c -E '^(ssh-|ecdsa-|sk-)')"
+    local key_count=0
+    key_count="$(_xmg_ssh_authorized_key_count "$auth_file" 2>/dev/null || printf 0)"
+    if [ -s "$auth_file" ] && [ "$key_count" -gt 0 ]; then
+        printf 'authorized_keys       : 已配置 (%s 个有效密钥)\n' "$key_count"
     else
         printf 'authorized_keys       : 未配置或无有效公钥\n'
     fi
@@ -513,17 +635,23 @@ _xmg_ssh_port_listening() {
 #   每个文件单独校验，任一失败都不假装成功 —— 回滚失败时用户只剩当前会话，
 #   必须给出可执行的急救指令。
 _xmg_ssh_restore_conf() {
-    local bak_dropin="$1" bak_main="$2"
+    local bak_dropin="$1" bak_main="$2" bak_socket="${3:-}"
     local ok=1
 
     if [ -n "$bak_dropin" ] && [ -f "$bak_dropin" ]; then
         cp -a "$bak_dropin" "$XMG_SSH_DROPIN_CONF" 2>/dev/null || ok=0
-    elif [ -f "$XMG_SSH_DROPIN_CONF" ]; then
+    elif [ -e "$XMG_SSH_DROPIN_CONF" ]; then
         rm -f "$XMG_SSH_DROPIN_CONF" 2>/dev/null || ok=0
     fi
 
     if [ -n "$bak_main" ] && [ -f "$bak_main" ]; then
         cp -a "$bak_main" "$XMG_SSH_CONFIG" 2>/dev/null || ok=0
+    fi
+
+    if [ -n "$bak_socket" ] && [ -f "$bak_socket" ]; then
+        cp -a "$bak_socket" "$XMG_SSH_SOCKET_DROPIN_CONF" 2>/dev/null || ok=0
+    elif [ -e "$XMG_SSH_SOCKET_DROPIN_CONF" ]; then
+        rm -f "$XMG_SSH_SOCKET_DROPIN_CONF" 2>/dev/null || ok=0
     fi
 
     if [ "$ok" -ne 1 ]; then
@@ -532,7 +660,7 @@ _xmg_ssh_restore_conf() {
         return 1
     fi
 
-    if ! xmg_ssh_apply >/dev/null 2>&1; then
+    if ! XMG_SSH_RESTORING=1 xmg_ssh_apply >/dev/null 2>&1; then
         xmg_error "配置已还原，但 sshd 未能启动"
         xmg_error "请勿断开当前会话！执行: systemctl start ssh（或 rc-service sshd start）"
         return 1
@@ -581,24 +709,22 @@ xmg_ssh_change_port() {
         return 0
     fi
 
-    # 先放行新端口（防火墙启用时），防锁死
-    if xmg_cmd_exists ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw allow "$port/tcp" comment 'XMG SSH new' \
-            && xmg_info "已放行 $port/tcp" \
-            || xmg_warn "放行 $port/tcp 失败，请检查云安全组后再继续"
-    elif [ -r "${XMG_LIB_DIR:-/opt/xmg/lib}/firewall.sh" ]; then
-        # iptables 后端（Alpine）：把新端口写入放行列表并立即生效
+    # 活跃防火墙未能放行新端口时必须中止，不能带着锁死风险继续改 sshd。
+    if [ -r "${XMG_LIB_DIR:-/opt/xmg/lib}/firewall.sh" ]; then
         # shellcheck source=/dev/null
         source "${XMG_LIB_DIR:-/opt/xmg/lib}/firewall.sh"
-        xmg_firewall_allow_custom_port "$port" tcp >/dev/null 2>&1 \
-            && xmg_info "已在新端口 $port/tcp 上放行（iptables 后端）" \
-            || true
+        if xmg_firewall_is_active; then
+            xmg_firewall_allow_custom_port "$port" tcp >/dev/null 2>&1 || {
+                xmg_error "无法放行新 SSH 端口 $port/tcp，已中止端口修改"
+                return 1
+            }
+        fi
     fi
 
     # 改前留底：drop-in 与主配置都要备份。
     # 备份失败必须中止 —— 没有备份就改端口，失败时无从回滚；
     # 而把 bak 置空会让回滚退化成「删掉 drop-in」，等于静默恢复密码登录。
-    local bak_dropin="" bak_main=""
+    local bak_dropin="" bak_main="" bak_socket=""
     if [ -f "$XMG_SSH_DROPIN_CONF" ]; then
         bak_dropin="$(mktemp)" || bak_dropin=""
         if [ -z "$bak_dropin" ] || ! cp -a "$XMG_SSH_DROPIN_CONF" "$bak_dropin" 2>/dev/null; then
@@ -615,24 +741,33 @@ xmg_ssh_change_port() {
             return 1
         fi
     fi
+    if [ -e "$XMG_SSH_SOCKET_DROPIN_CONF" ]; then
+        bak_socket="$(mktemp)" || bak_socket=""
+        if [ -z "$bak_socket" ] || ! cp -a "$XMG_SSH_SOCKET_DROPIN_CONF" "$bak_socket" 2>/dev/null; then
+            rm -f "$bak_socket" "$bak_main" "$bak_dropin" 2>/dev/null || true
+            xmg_error "备份 $XMG_SSH_SOCKET_DROPIN_CONF 失败，已中止（无备份不可改端口）"
+            return 1
+        fi
+    fi
 
     if ! xmg_ssh_set_conf Port "$port"; then
-        xmg_error "写入新端口失败，配置未改动"
-        rm -f "$bak_dropin" "$bak_main" 2>/dev/null || true
+        xmg_error "写入新端口失败，正在恢复配置快照"
+        _xmg_ssh_restore_conf "$bak_dropin" "$bak_main" "$bak_socket" || true
+        rm -f "$bak_socket" "$bak_dropin" "$bak_main" 2>/dev/null || true
         return 1
     fi
 
     if ! xmg_ssh_apply; then
         xmg_error "sshd 未能以新端口启动，正在回滚"
-        _xmg_ssh_restore_conf "$bak_dropin" "$bak_main" || true
-        rm -f "$bak_dropin" "$bak_main" 2>/dev/null || true
+        _xmg_ssh_restore_conf "$bak_dropin" "$bak_main" "$bak_socket" || true
+        rm -f "$bak_socket" "$bak_dropin" "$bak_main" 2>/dev/null || true
         return 1
     fi
 
     # 无法自动重启的环境（容器/无 init）不做监听验证：sshd 根本没重载，
     # 验证必然失败并把正确配置回滚掉。改为提示人工验证。
     if ! xmg_init_use_systemd_units && ! xmg_svc_supported; then
-        rm -f "$bak_dropin" "$bak_main" 2>/dev/null || true
+        rm -f "$bak_socket" "$bak_dropin" "$bak_main" 2>/dev/null || true
         echo
         xmg_info "SSH 端口配置已写入: $port"
         xmg_warn "本环境无法自动重启 sshd，配置尚未生效"
@@ -645,12 +780,12 @@ xmg_ssh_change_port() {
     _xmg_ssh_port_listening "$port" || lrc=$?
     if [ "$lrc" -eq 1 ]; then
         xmg_error "新端口 $port 未进入监听，正在回滚 SSH 端口配置"
-        _xmg_ssh_restore_conf "$bak_dropin" "$bak_main" || true
-        rm -f "$bak_dropin" "$bak_main" 2>/dev/null || true
+        _xmg_ssh_restore_conf "$bak_dropin" "$bak_main" "$bak_socket" || true
+        rm -f "$bak_socket" "$bak_dropin" "$bak_main" 2>/dev/null || true
         return 1
     fi
 
-    rm -f "$bak_dropin" "$bak_main" 2>/dev/null || true
+    rm -f "$bak_socket" "$bak_dropin" "$bak_main" 2>/dev/null || true
 
     # 若已部署 XMG 的 fail2ban sshd 规则，自动同步监控端口并重载，避免改端口后防爆破失效
     if [ -f "${XMG_SSH_F2B_JAIL_CONF:-/etc/fail2ban/jail.d/xmg-sshd.conf}" ]; then
@@ -792,6 +927,11 @@ xmg_ssh_fail2ban_install() {
                 xmg_error "fail2ban 安装失败，可先执行 xmg maint 更新源后重试"
                 return 1
             }
+        elif xmg_init_is_openrc; then
+            xmg_pkg_install fail2ban iptables || {
+                xmg_error "fail2ban/iptables 安装失败，可先更新软件源后重试"
+                return 1
+            }
         else
             xmg_pkg_install fail2ban || {
                 xmg_error "fail2ban 安装失败，可先执行 xmg maint 更新源后重试"
@@ -821,7 +961,8 @@ xmg_ssh_fail2ban_install() {
             if xmg_init_is_systemd; then
                 fallback_backend="systemd"
             else
-                fallback_backend="auto"
+                xmg_error "fail2ban auto 后端已失败，当前 init 不支持不同的日志后端回退"
+                return 1
             fi
         fi
         xmg_warn "sshd jail ($primary_backend 后端) 启动超时，尝试切换为 $fallback_backend 后端自适应修复..."

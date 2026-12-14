@@ -182,6 +182,8 @@ xmg_state_set PROXY_SOCKS_LISTEN "0.0.0.0"
 xmg_state_set PROXY_SOCKS_USER "alice"
 xmg_state_set PROXY_SOCKS_PASS "supersecret"
 xmg_state_set PROXY_VLESS_ENABLED 1
+xmg_state_set PROXY_VLESS_ENCRYPTION "client-encryption-pair"
+xmg_state_set PROXY_VLESS_DECRYPTION "server-decryption-pair"
 xmg_state_set PROXY_VLESS_PORT 443
 xmg_state_set PROXY_VLESS_LISTEN "0.0.0.0"
 xmg_state_set PROXY_VLESS_DOMAIN "example.com"
@@ -193,6 +195,21 @@ xmg_state_set PROXY_VLESS_CERT_FILE "$XMG_TMP/cert.pem"
 xmg_state_set PROXY_VLESS_KEY_FILE "$XMG_TMP/key.pem"
 
 xmg_state_validate 2>/dev/null; t_equals "合法基线应通过" "$?" "0"
+
+# --- Shadowsocks 2022 schema 与端口校验 ---
+xmg_state_set PROXY_VLESS_ENCRYPTION "client-encryption-pair"
+xmg_state_set PROXY_VLESS_DECRYPTION "server-decryption-pair"
+xmg_state_set PROXY_SS2022_ENABLED 1
+xmg_state_set PROXY_SS2022_PORT 8388
+xmg_state_set PROXY_SS2022_PASSWORD "MDEyMzQ1Njc4OWFiY2RlZg=="
+xmg_state_validate 2>/dev/null; t_equals "合法 SS2022 16 字节密钥应通过" "$?" "0"
+xmg_state_set PROXY_SS2022_PASSWORD "invalid-base64"
+xmg_state_validate 2>/dev/null; t_equals "无效 SS2022 Base64 应拒绝" "$?" "2"
+xmg_state_set PROXY_SS2022_PASSWORD "MDEyMzQ1Njc4OWFiY2RlZg=="
+xmg_state_set PROXY_SS2022_PORT 443
+xmg_state_validate 2>/dev/null; t_equals "SS2022 与 VLESS 端口冲突应拒绝" "$?" "2"
+xmg_state_set PROXY_SS2022_PORT 8388
+xmg_state_set PROXY_SS2022_ENABLED 0
 
 # --- schema 校验：端口冲突 ---
 xmg_state_set PROXY_SOCKS_PORT 443
@@ -223,6 +240,13 @@ xmg_state_set PROXY_SOCKS_PASS "supersecret"
 xmg_state_set PROXY_SOCKS_USER ""
 xmg_state_validate 2>/dev/null; t_equals "用户名为空应返回 2" "$?" "2"
 xmg_state_set PROXY_SOCKS_USER "alice"
+
+# --- schema 校验：VLESS Encryption 配对值必须齐全 ---
+xmg_state_set PROXY_VLESS_DECRYPTION ""
+xmg_state_validate 2>/dev/null; t_equals "缺少 VLESS decryption 应拒绝" "$?" "2"
+xmg_state_set PROXY_VLESS_ENCRYPTION "client-encryption-pair"
+xmg_state_set PROXY_VLESS_DECRYPTION "server-decryption-pair"
+xmg_state_validate 2>/dev/null; t_equals "VLESS Encryption 配对值齐全应通过" "$?" "0"
 
 # --- schema 校验：VLESS UUID 为空 ---
 xmg_state_set PROXY_VLESS_UUID ""

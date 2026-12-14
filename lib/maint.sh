@@ -163,7 +163,10 @@ xmg_maint_update() {
             xmg_apt_wait_lock 30 || true
         fi
         xmg_info "apt-get update..."
-        apt-get "${_apt_net_opts[@]}" -o DPkg::Lock::Timeout=60 update || xmg_warn "apt-get update 存在错误（个别第三方源失败不影响主体）"
+        if ! apt-get "${_apt_net_opts[@]}" -o DPkg::Lock::Timeout=60 update; then
+            xmg_error "apt-get update 失败，已停止后续 upgrade，避免使用不完整的软件包索引"
+            return 1
+        fi
 
         # 预设 grub debconf，避免云 VPS 镜像无终端下 grub-pc postinst 报错卡死
         if declare -F _xmg_apt_preset_grub_debconf >/dev/null 2>&1; then
@@ -196,7 +199,7 @@ xmg_maint_update() {
             fi
 
             if [ -n "$_lock_pids" ]; then
-                xmg_error "apt-get upgrade 因锁占用失败（当前持锁 PID: $_lock_pids），请等待后台更新完成，或确认僵死后在「系统维护 → 7」手动解除"
+                xmg_error "apt-get upgrade 因锁占用失败（当前持锁 PID: $_lock_pids），请等待后台更新完成，或确认僵死后在「系统维护 → 6」手动解除"
                 return 1
             elif [ "$_dpkg_needs_repair" -eq 1 ]; then
                 xmg_warn "检测到 dpkg 数据库存在中断或未完成配置的软件包，正在尝试修复并重试 upgrade..."
@@ -335,6 +338,17 @@ _xmg_maint_disk_line() {
     fi
 }
 
+# 只删除普通临时文件，先 prune systemd-private-* 目录。
+# 不使用 find -delete：GNU find 会隐式启用 -depth，使 -prune 失效，
+# BusyBox find 也更稳定地支持 -exec rm。
+_xmg_maint_clean_tmpfiles() {
+    local root="${1:-}"
+    [ -d "$root" ] || return 0
+    find "$root" -mindepth 1 \
+        \( -type d \( -name 'systemd-private-*' -o -name 'ssh-*' -o -name 'tmux-*' -o -name 'screen-*' \) -prune \) -o \
+        \( -type f -mtime +7 -exec rm -f -- {} + \)
+}
+
 xmg_maint_clean() {
     xmg_require_root
 
@@ -400,11 +414,12 @@ xmg_maint_clean() {
 
         # 3. /var/log 历史压缩日志清理 (*.gz, *.1, *.old)
         xmg_info "清理 /var/log 历史轮转归档文件..."
-        find /var/log -type f \( -name "*.gz" -o -name "*.[0-9]" -o -name "*.old" \) -delete 2>/dev/null || true
+        find /var/log -type f \( -name "*.gz" -o -name "*.[0-9]" -o -name "*.old" \) -exec rm -f -- {} + 2>/dev/null || true
 
         # 4. /tmp 和 /var/tmp 临时文件清理 (仅删 7 天前修改的普通文件，跳过 systemd 私有目录与活跃套接字)
         xmg_info "清理过期临时文件 (/tmp, /var/tmp)..."
-        find /tmp /var/tmp -mindepth 1 \( -name 'systemd-private-*' -prune \) -o \( -type f -mtime +7 -delete \) 2>/dev/null || true
+        _xmg_maint_clean_tmpfiles /tmp || xmg_warn "清理 /tmp 过期文件时出现错误"
+        _xmg_maint_clean_tmpfiles /var/tmp || xmg_warn "清理 /var/tmp 过期文件时出现错误"
 
         after="$(_xmg_maint_disk_line)"
         echo
@@ -504,6 +519,21 @@ xmg_maint_process_inspect() {
 
 # ===== 一键释放内存缓存 =====
 
+# 受限容器中 /proc/sys/vm/drop_caches 常见为只读；把写入封装成可控返回码，
+# 不让 set -e 的调用方因重定向失败直接退出。
+xmg_maint_write_drop_caches() {
+    local target="${1:-/proc/sys/vm/drop_caches}"
+    if [ ! -e "$target" ] || [ ! -w "$target" ]; then
+        xmg_warn "$target 不可写（容器环境常见），已跳过"
+        return 1
+    fi
+    if ! printf '3\n' > "$target" 2>/dev/null; then
+        xmg_warn "写入 $target 失败（当前内核或容器不允许 drop_caches）"
+        return 1
+    fi
+    return 0
+}
+
 xmg_maint_drop_caches() {
     xmg_require_root
 
@@ -514,11 +544,8 @@ xmg_maint_drop_caches() {
     if xmg_confirm "确认同步磁盘并释放系统缓存? (sync && drop_caches)"; then
         xmg_info "正在同步文件系统缓存并触发回收 (drop_caches)..."
         sync
-        if [ -w /proc/sys/vm/drop_caches ]; then
-            echo 3 > /proc/sys/vm/drop_caches
+        if xmg_maint_write_drop_caches /proc/sys/vm/drop_caches; then
             xmg_info "缓存已释放"
-        else
-            xmg_warn "/proc/sys/vm/drop_caches 不可写（容器环境常见），已跳过"
         fi
         echo
         echo "== 清理后内存状态 =="

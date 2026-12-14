@@ -242,6 +242,7 @@ xmg_xray_generate_dropin_content() {
 # 请勿手动编辑，由 XMG 自动管理
 [Service]
 User=root
+LimitNOFILE=$(xmg_xray_nofile)
 Environment="GOMEMLIMIT=$memlimit"
 Environment="GODEBUG=madvdontneed=1"
 Environment="GOMAXPROCS=$procs"
@@ -309,13 +310,17 @@ OPENRC_EOF
 
     # 日志目录权限（Xray 自身写 /opt/xmg/log/xray，目录必须存在且可写）
     local log_dir="${XMG_XRAY_LOG_DIR:-/opt/xmg/log/xray}"
-    printf '\nstart_pre() {\n    if [ -d "%s" ]; then\n        chmod 0750 "%s" 2>/dev/null || true\n    fi\n}\n' \
+    printf '\nstart_pre() {
+    mkdir -p "%s" 2>/dev/null || return 1
+    chmod 0750 "%s" 2>/dev/null || return 1
+}
+' \
         "$log_dir" "$log_dir"
 }
 
 # 安装（或覆盖）OpenRC 服务脚本并设为开机自启
 xmg_xray_install_openrc_service() {
-    local cfg="${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}"
+    local cfg="${1:-${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}}"
     local xray_bin=""
     xray_bin="$(xmg_xray_get_bin 2>/dev/null || true)"
 
@@ -334,8 +339,12 @@ xmg_xray_install_openrc_service() {
             xmg_info "已备份现有 OpenRC 脚本: $bak" || true
     fi
 
-    xmg_xray_generate_openrc_content "$cfg" "$xray_bin" > "$XMG_XRAY_OPENRC_SCRIPT" || return 1
-    chmod 0755 "$XMG_XRAY_OPENRC_SCRIPT" || return 1
+    local staged_script=""
+    staged_script="$(mktemp "${XMG_XRAY_OPENRC_SCRIPT}.xmg-new.XXXXXX")" || return 1
+    if ! xmg_xray_generate_openrc_content "$cfg" "$xray_bin" > "$staged_script" || ! chmod 0755 "$staged_script" || ! mv -f -- "$staged_script" "$XMG_XRAY_OPENRC_SCRIPT"; then
+        rm -f -- "$staged_script" 2>/dev/null || true
+        return 1
+    fi
 
     xmg_info "已生成 OpenRC 服务脚本: $XMG_XRAY_OPENRC_SCRIPT"
     xmg_svc_enable "$XMG_XRAY_SERVICE" >/dev/null 2>&1 \
@@ -359,7 +368,7 @@ xmg_xray_remove_openrc_service() {
 xmg_xray_patch_systemd_unit() {
     if ! xmg_init_use_systemd_units; then
         if xmg_init_is_openrc; then
-            xmg_xray_install_openrc_service
+            xmg_xray_install_openrc_service "${1:-}"
             return $?
         fi
         if xmg_init_is_sysvinit; then
@@ -510,85 +519,68 @@ xmg_xray_restore_systemd_unit() {
 # ===== 运行时参数全量重同步（三系统 init 服务 + 自适应 bufferSize）=====
 xmg_xray_sync_runtime() {
     local unit_only=0
-    if [ "${1:-}" = "--unit-only" ]; then
-        unit_only=1
-    fi
-
-    if [ "${_XMG_IN_SYNC_RUNTIME:-0}" = "1" ]; then
-        return 0
-    fi
+    [ "${1:-}" = "--unit-only" ] && unit_only=1
+    [ "${_XMG_IN_SYNC_RUNTIME:-0}" = 1 ] && return 0
     local _XMG_IN_SYNC_RUNTIME=1
 
     if declare -F xmg_os_detect >/dev/null 2>&1; then
-        if [ -n "${MOCK_OS_ID:-}" ] || [ -n "${MOCK_INIT:-}" ]; then
-            xmg_os_detect force >/dev/null 2>&1 || true
-        else
-            xmg_os_detect >/dev/null 2>&1 || true
-        fi
+        if [ -n "${MOCK_OS_ID:-}" ] || [ -n "${MOCK_INIT:-}" ]; then xmg_os_detect force >/dev/null 2>&1 || true
+        else xmg_os_detect >/dev/null 2>&1 || true; fi
     fi
 
-    local cfg="${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}"
-    local rc=0 _lib_dir="" _sf="" _pf=""
+    local cfg="${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}" rc=0 _lib_dir="" _sf="" _pf=""
     xmg_xray_patch_systemd_unit "$cfg" || rc=$?
-
-    if [ "$unit_only" -eq 1 ]; then
-        return "$rc"
-    fi
+    [ "$unit_only" -eq 0 ] || return "$rc"
 
     if ! declare -F xmg_state_get >/dev/null 2>&1; then
         _lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
         for _sf in "$_lib_dir/state.sh" "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/state.sh"; do
-            if [ -r "$_sf" ]; then
-                # shellcheck source=/dev/null
-                source "$_sf" >/dev/null 2>&1 || true
-                break
-            fi
+            if [ -r "$_sf" ]; then source "$_sf" >/dev/null 2>&1 || true; break; fi
         done
     fi
+    if ! declare -F xmg_state_get >/dev/null 2>&1; then return "$rc"; fi
+    declare -F xmg_state_load >/dev/null 2>&1 && xmg_state_load >/dev/null 2>&1 || true
 
-    if declare -F xmg_state_get >/dev/null 2>&1; then
-        declare -F xmg_state_load >/dev/null 2>&1 && xmg_state_load >/dev/null 2>&1 || true
-        if [ "$(xmg_state_get XMG_BUFFER_AUTO 0)" = "1" ]; then
-            local has_inbound=0
-            if [ "$(xmg_state_get PROXY_SOCKS_ENABLED 0)" = "1" ] \
-                || [ "$(xmg_state_get PROXY_VLESS_ENABLED 0)" = "1" ] \
-                || [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" = "1" ]; then
-                has_inbound=1
-            fi
-
-            if [ "$has_inbound" = "1" ]; then
-                if ! declare -F xmg_proxy_apply >/dev/null 2>&1; then
-                    _lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
-                    for _pf in "$_lib_dir/proxy.sh" "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/proxy.sh"; do
-                        if [ -r "$_pf" ]; then
-                            # shellcheck source=/dev/null
-                            source "$_pf" >/dev/null 2>&1 || true
-                            break
-                        fi
-                    done
-                fi
-                if declare -F xmg_proxy_apply >/dev/null 2>&1; then
-                    xmg_proxy_apply --buffer-size auto || rc=$?
-                fi
-            elif [ -f "${XMG_STATE_FILE:-}" ] && declare -F xmg_state_adaptive_buffer_size >/dev/null 2>&1; then
-                local _target_buf="" _cur_buf=""
-                _target_buf="$(xmg_state_adaptive_buffer_size 2>/dev/null || true)"
-                _cur_buf="$(xmg_state_get XMG_BUFFER_SIZE "")"
-                if [ -n "$_target_buf" ] && [ "$_target_buf" != "$_cur_buf" ]; then
-                    xmg_state_set XMG_BUFFER_SIZE "$_target_buf" >/dev/null 2>&1 || true
-                fi
-            fi
-        fi
+    local buffer_auto=0 has_inbound=0 has_ss2022=0 legacy_vless=0 vless_enc="" vless_dec=""
+    [ "$(xmg_state_get XMG_BUFFER_AUTO 0)" = 1 ] && buffer_auto=1
+    if [ "$(xmg_state_get PROXY_VLESS_ENABLED 0)" = 1 ]; then
+        has_inbound=1
+        vless_enc="$(xmg_state_get PROXY_VLESS_ENCRYPTION "")"
+        vless_dec="$(xmg_state_get PROXY_VLESS_DECRYPTION "")"
+        if [ -z "$vless_enc" ] || [ "$vless_enc" = none ] || [ -z "$vless_dec" ] || [ "$vless_dec" = none ] || [ "$vless_enc" = "$vless_dec" ]; then legacy_vless=1; fi
     fi
+    if [ "$(xmg_state_get PROXY_SOCKS_ENABLED 0)" = 1 ] || [ "$(xmg_state_get PROXY_REALITY_ENABLED 0)" = 1 ]; then has_inbound=1; fi
+    if [ "$(xmg_state_get PROXY_SS2022_ENABLED 0)" = 1 ]; then has_inbound=1; has_ss2022=1; fi
 
+    # SS2022 synchronization is independent of adaptive buffer mode. A valid
+    # VLESS key pair may coexist; legacy VLESS still requires user reconfigure.
+    if [ "$has_inbound" = 1 ] && [ "$legacy_vless" = 0 ] && { [ "$buffer_auto" = 1 ] || [ "$has_ss2022" = 1 ]; }; then
+        if ! declare -F xmg_proxy_apply >/dev/null 2>&1; then
+            _lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+            for _pf in "$_lib_dir/proxy.sh" "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/proxy.sh"; do
+                if [ -r "$_pf" ]; then source "$_pf" >/dev/null 2>&1 || true; break; fi
+            done
+        fi
+        if declare -F xmg_proxy_apply >/dev/null 2>&1; then
+            if [ "$buffer_auto" = 1 ]; then xmg_proxy_apply --buffer-size auto || rc=$?
+            else xmg_proxy_apply || rc=$?; fi
+        fi
+    elif [ "$legacy_vless" = 1 ] && [ "$has_ss2022" = 1 ]; then
+        xmg_warn "检测到缺少有效密钥的旧 VLESS 节点；请重新配置后再同步 SS2022。"
+    elif [ "$has_inbound" = 0 ] && [ "$buffer_auto" = 1 ] && [ -f "${XMG_STATE_FILE:-}" ] \
+        && declare -F xmg_state_adaptive_buffer_size >/dev/null 2>&1; then
+        local _target_buf="" _cur_buf=""
+        _target_buf="$(xmg_state_adaptive_buffer_size 2>/dev/null || true)"
+        _cur_buf="$(xmg_state_get XMG_BUFFER_SIZE "")"
+        if [ -n "$_target_buf" ] && [ "$_target_buf" != "$_cur_buf" ]; then xmg_state_set XMG_BUFFER_SIZE "$_target_buf" >/dev/null 2>&1 || true; fi
+    fi
     return "$rc"
 }
-
 # ===== 安装 / 更新 =====
 # 内核安装/更新委托给 core.sh（按 state 记录的通道装 stable/preview/pinned），
 # 本函数只负责 drop-in 覆盖与开机自启等 systemd 侧收尾。
 xmg_xray_install_update() {
-    xmg_require_root
+    xmg_require_root || return $?
     xmg_mkdirs
     mkdir -p "$XMG_XRAY_LOG_DIR"
 
@@ -607,10 +599,48 @@ xmg_xray_install_update() {
     return 0
 }
 
+# 只下载并执行官方卸载脚本；下载失败、语法异常或执行失败都明确返回错误。
+_xmg_xray_run_official_remove() {
+    local script_tmp="" rc=0
+    command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || {
+        xmg_error "卸载 Xray 需要 curl 或 wget，官方源未执行"
+        return 4
+    }
+    script_tmp="$(mktemp "${TMPDIR:-/tmp}/xmg-xray-remove.XXXXXX")" || {
+        xmg_error "无法创建 Xray 官方卸载脚本暂存文件"
+        return 4
+    }
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 8 --max-time 20 "$XMG_XRAY_INSTALL_URL" -o "$script_tmp" 2>/dev/null || rc=$?
+    else
+        wget -q -T 8 --tries=1 -O "$script_tmp" "$XMG_XRAY_INSTALL_URL" 2>/dev/null || rc=$?
+    fi
+    if [ "$rc" -ne 0 ] || [ ! -s "$script_tmp" ]; then
+        rm -f -- "$script_tmp"
+        xmg_error "下载 Xray 官方卸载脚本失败；未尝试镜像或备用源"
+        return 4
+    fi
+    if ! bash -n "$script_tmp" >/dev/null 2>&1; then
+        rm -f -- "$script_tmp"
+        xmg_error "Xray 官方卸载脚本语法校验失败，拒绝执行"
+        return 4
+    fi
+    if bash "$script_tmp" remove >/dev/null 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
+    rm -f -- "$script_tmp"
+    if [ "$rc" -ne 0 ]; then
+        xmg_error "Xray 官方卸载脚本执行失败 (rc=$rc)"
+        return "$rc"
+    fi
+    return 0
+}
 # ===== 卸载 =====
 
 xmg_xray_uninstall() {
-    xmg_require_root
+    xmg_require_root || return $?
 
     if ! xmg_xray_binary_exists; then
         xmg_warn "未检测到 Xray 命令，可能尚未安装"
@@ -630,27 +660,10 @@ xmg_xray_uninstall() {
         xmg_svc_disable "$XMG_XRAY_SERVICE" >/dev/null 2>&1 || true
     fi
 
-    # 尝试使用官方卸载脚本（带镜像加速 fallback）
+    # 官方源失败即中止，不执行任何镜像或备用源回退。
     xmg_info "正在清理 Xray 系统文件与内核..."
-    local uninst_urls=(
-        "$XMG_XRAY_INSTALL_URL"
-        "https://ghfast.top/$XMG_XRAY_INSTALL_URL"
-        "https://mirror.ghproxy.com/$XMG_XRAY_INSTALL_URL"
-    )
-    local u=""
-    for u in "${uninst_urls[@]}"; do
-        if command -v curl >/dev/null 2>&1; then
-            if curl -fsSL --connect-timeout 8 --max-time 20 "$u" 2>/dev/null | bash -s -- remove >/dev/null 2>&1; then
-                break
-            fi
-        elif command -v wget >/dev/null 2>&1; then
-            if wget -q -T 8 -O- "$u" 2>/dev/null | bash -s -- remove >/dev/null 2>&1; then
-                break
-            fi
-        fi
-    done
-
-    # 自包含彻底兜底清理：即便官方远程脚本因网络问题不可达，亦能 100% 干净卸载
+    _xmg_xray_run_official_remove || return $?
+    # 官方卸载脚本已成功执行；以下仅清理 XMG 管理的本地残留。
     rm -f /usr/local/bin/xray /usr/bin/xray /opt/xmg/bin/xray 2>/dev/null || true
     rm -rf /usr/local/share/xray /usr/share/xray /etc/xray /usr/local/etc/xray 2>/dev/null || true
 
@@ -716,25 +729,39 @@ xmg_xray_show_config() {
 # ===== 服务生命周期 =====
 
 xmg_xray_start() {
-    xmg_require_root
-    xmg_systemctl start "$XMG_XRAY_SERVICE"
+    xmg_require_root || return $?
+    local rc=0
+    xmg_systemctl start "$XMG_XRAY_SERVICE" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        xmg_error "Xray 启动失败 (rc=$rc)"
+        return "$rc"
+    fi
     xmg_info "Xray 已启动"
+    return 0
 }
 
 xmg_xray_stop() {
-    xmg_require_root
-    xmg_systemctl stop "$XMG_XRAY_SERVICE"
+    xmg_require_root || return $?
+    local rc=0
+    xmg_systemctl stop "$XMG_XRAY_SERVICE" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        xmg_error "Xray 停止失败 (rc=$rc)"
+        return "$rc"
+    fi
     xmg_info "Xray 已停止"
+    return 0
 }
 
 xmg_xray_restart() {
-    xmg_require_root
-
+    xmg_require_root || return $?
+    local rc=0
     if xmg_xray_restart_hard; then
         xmg_info "Xray 已重启（stop → start 已验证 active）"
+        return 0
     else
-        xmg_error "Xray 重启失败，请检查: $( [ "$XMG_INIT_SYSTEM" = "openrc" ] && echo "rc-service $XMG_XRAY_SERVICE status" || echo "systemctl status $XMG_XRAY_SERVICE" )"
-        return 1
+        rc=$?
+        xmg_error "Xray 重启失败，请检查: $( [ "${XMG_INIT_SYSTEM:-}" = "openrc" ] && echo "rc-service $XMG_XRAY_SERVICE status" || echo "systemctl status $XMG_XRAY_SERVICE" )"
+        return "$rc"
     fi
 }
 
@@ -744,41 +771,35 @@ xmg_xray_restart() {
 xmg_xray_restart_hard() {
     local svc="${XMG_XRAY_SERVICE:-xray}"
     local timeout="${1:-8}"
+    local rc=0
 
     if ! xmg_svc_supported; then
         xmg_warn "未检测到可用的服务管理器（init=$XMG_INIT_SYSTEM），无法重启 $svc"
         return 1
     fi
-
-    # 注册文件缺失时先补齐（升级/手工删除后常见）
     if declare -F xmg_core_patch_systemd_unit >/dev/null 2>&1; then
         xmg_core_patch_systemd_unit "${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}" >/dev/null 2>&1 || true
     elif declare -F xmg_xray_patch_systemd_unit >/dev/null 2>&1; then
         xmg_xray_patch_systemd_unit "${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}" >/dev/null 2>&1 || true
     fi
-    xmg_svc_reload_manager
-
-    xmg_svc_restart_verified "$svc" "$timeout"
-    local rc=$?
-
-    # 生产环境首次启动未稳住（如旧连接端口释放稍慢）时，自动自愈重试 1 次，避免升级后需手动重启
+    xmg_svc_reload_manager || return $?
+    xmg_svc_restart_verified "$svc" "$timeout" || rc=$?
     if [ "$rc" -eq 1 ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; then
         xmg_warn "$svc 首次重启未稳定进入 active，等待端口释放后自动重试 1 次..."
         sleep 1
-        xmg_svc_restart_verified "$svc" "$timeout"
-        rc=$?
+        rc=0
+        xmg_svc_restart_verified "$svc" "$timeout" || rc=$?
     fi
-
     if [ "$rc" -eq 1 ]; then
         xmg_error "$svc 启动后未进入 active，最近日志:"
-        xmg_svc_logs "$svc" 15 2>/dev/null | sed 's/^/  /' >&2 || true
+        xmg_svc_logs "$svc" 15 2>/dev/null | sed "s/^/  /" >&2 || true
         return 1
     fi
-    return $rc
+    return "$rc"
 }
 
 xmg_xray_reload() {
-    xmg_require_root
+    xmg_require_root || return $?
     xmg_info "Xray 不支持平滑重载配置，正在重启服务以生效新配置..."
     xmg_xray_restart
 }

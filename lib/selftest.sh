@@ -65,6 +65,7 @@ fi
 _st_pass() {
     XMG_SELFTEST_PASS=$((XMG_SELFTEST_PASS + 1))
     [ "$XMG_SELFTEST_QUIET" = "1" ] || printf '  [PASS] %s\n' "$*"
+    return 0
 }
 
 _st_fail() {
@@ -117,6 +118,17 @@ _st_port_listening() {
     return 1
 }
 
+# 去除 os-release 值的成对单/双引号，保留值内部的合法字符。
+_st_unquote_os_value() {
+    local value="${1:-}"
+    case "$value" in
+        \'*\') value="${value:1:${#value}-2}" ;;
+        \"*\") value="${value:1:${#value}-2}" ;;
+    esac
+    value="${value//$'\r'/}"
+    printf '%s' "$value"
+}
+
 # ===== 1. 环境识别一致性 =====
 _st_check_env() {
     _st_section "环境识别"
@@ -129,8 +141,8 @@ _st_check_env() {
         local _rl=""
         while IFS= read -r _rl || [ -n "$_rl" ]; do
             case "$_rl" in
-                ID=*)      id="${_rl#ID=}"; id="${id//\"/}"; id="${id//\x27/}"; id="${id//$'\r'/}" ;;
-                ID_LIKE=*) like="${_rl#ID_LIKE=}"; like="${like//\"/}"; like="${like//\x27/}"; like="${like//$'\r'/}" ;;
+                ID=*)      id="$(_st_unquote_os_value "${_rl#ID=}")" ;;
+                ID_LIKE=*) like="$(_st_unquote_os_value "${_rl#ID_LIKE=}")" ;;
             esac
         done < "$rel"
     elif [ -r "${XMG_ALPINE_RELEASE_FILE:-/etc/alpine-release}" ]; then
@@ -332,6 +344,29 @@ _st_check_service() {
     fi
 }
 
+# UDP 端口是否处于 UNCONN/LISTEN 状态（/proc/net/udp{,6} 的状态码通常为 07）。
+_st_udp_port_listening() {
+    local port="$1" hex="" file="" sl="" addr="" rem="" state="" rest="" lport=""
+    case "$port" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    printf -v hex '%04X' "$port" 2>/dev/null || return 1
+
+    for file in "${XMG_PROC_NET_UDP_FILE:-/proc/net/udp}" \
+                "${XMG_PROC_NET_UDP6_FILE:-/proc/net/udp6}"; do
+        [ -r "$file" ] || continue
+        while read -r sl addr rem state rest; do
+            case "$state" in
+                07|0A) ;;
+                *) continue ;;
+            esac
+            lport="${addr##*:}"
+            [ "${lport^^}" = "$hex" ] && return 0
+        done < "$file"
+    done
+    return 1
+}
+
 # ===== 5. 监听端口 =====
 _st_check_ports() {
     _st_section "监听端口"
@@ -353,10 +388,12 @@ _st_check_ports() {
         fi
     fi
 
-    local socks_on="" vless_on="" reality_on="" port="" checked=0
+    local socks_on="" vless_on="" reality_on="" ss2022_on="" socks_udp_on="" port="" checked=0
     socks_on="$(xmg_state_get PROXY_SOCKS_ENABLED "0" 2>/dev/null || echo 0)"
+    socks_udp_on="$(xmg_state_get PROXY_SOCKS_UDP "0" 2>/dev/null || echo 0)"
     vless_on="$(xmg_state_get PROXY_VLESS_ENABLED "0" 2>/dev/null || echo 0)"
     reality_on="$(xmg_state_get PROXY_REALITY_ENABLED "0" 2>/dev/null || echo 0)"
+    ss2022_on="$(xmg_state_get PROXY_SS2022_ENABLED "0" 2>/dev/null || echo 0)"
 
     if [ "$socks_on" = "1" ]; then
         port="$(xmg_state_get PROXY_SOCKS_PORT "1080" 2>/dev/null || echo 1080)"
@@ -388,12 +425,66 @@ _st_check_ports() {
         fi
     fi
 
+    if [ "$ss2022_on" = "1" ]; then
+        port="$(xmg_state_get PROXY_SS2022_PORT "8388" 2>/dev/null || echo 8388)"
+        checked=$((checked + 1))
+        if _st_port_listening "$port"; then
+            _st_pass "SS 2022 端口 $port 处于 LISTEN"
+        else
+            _st_fail "SS 2022 端口 $port 未监听"
+        fi
+        if _st_udp_port_listening "$port"; then
+            _st_pass "SS 2022 UDP 端口 $port 处于 LISTEN"
+        else
+            _st_fail "SS 2022 UDP 端口 $port 未监听"
+        fi
+    fi
+
+    if [ "$socks_on" = "1" ] && [ "$socks_udp_on" = "1" ]; then
+        port="$(xmg_state_get PROXY_SOCKS_PORT "1080" 2>/dev/null || echo 1080)"
+        if _st_udp_port_listening "$port"; then
+            _st_pass "SOCKS5 UDP 端口 $port 处于 LISTEN"
+        else
+            _st_fail "SOCKS5 UDP 端口 $port 未监听"
+        fi
+    fi
+
     if [ "$checked" -eq 0 ]; then
         _st_warn "未启用任何入站，跳过端口检查"
     fi
 }
 
 # ===== 6. 防火墙 =====
+_st_check_iptables_backend() {
+    local enabled_file="${XMG_ETC_DIR:-/opt/xmg/etc}/firewall/enabled"
+    if [ ! -f "$enabled_file" ]; then
+        _st_warn "iptables 防火墙未启用（XMG 侧无 XMG-IN 链）"
+        return 0
+    fi
+
+    if iptables -S XMG-IN >/dev/null 2>&1; then
+        _st_pass "iptables 链 XMG-IN 存在"
+        local input_rules=""
+        input_rules="$(iptables -S INPUT 2>/dev/null || true)"
+        if [[ "$input_rules" == *"-j XMG-IN"* ]]; then
+            _st_pass "XMG-IN 已挂载到 INPUT"
+        else
+            _st_fail "XMG-IN 未挂载到 INPUT（规则未生效）"
+        fi
+        if [ -e /proc/net/if_inet6 ] && command -v ip6tables >/dev/null 2>&1; then
+            local ip6_rules=""
+            ip6_rules="$(ip6tables -S XMG-IN 2>/dev/null || true)"
+            if [[ "$ip6_rules" == *"icmpv6-type 135"* ]]; then
+                _st_pass "IPv6 侧已放通 NDP"
+            else
+                _st_warn "IPv6 侧未放通 NDP，邻居发现可能被拦截"
+            fi
+        fi
+    else
+        _st_fail "已标记启用但 XMG-IN 链不存在（可执行 xmg firewall reload）"
+    fi
+}
+
 _st_check_firewall() {
     _st_section "防火墙"
 
@@ -410,55 +501,40 @@ _st_check_firewall() {
         ufw_st="$(ufw status 2>/dev/null || true)"
         if [[ "$ufw_st" == *"Status: active"* ]]; then
             _st_pass "UFW 已启用"
-            local ssh_p="22"
+            local ssh_p="22" _sl="" _sk="" _sv="" _rest=""
             if declare -F xmg_ssh_get_port >/dev/null 2>&1; then
                 ssh_p="$(xmg_ssh_get_port 2>/dev/null || echo 22)"
             elif [ -r "${XMG_SSH_CONFIG:-/etc/ssh/sshd_config}" ]; then
-                local _sl="" _sk="" _sv=""
                 while IFS= read -r _sl || [ -n "$_sl" ]; do
                     _sl="${_sl#"${_sl%%[![:space:]]*}"}"
                     case "$_sl" in ''|'#'*) continue ;; esac
-                    _sk="${_sl%%[[:space:]]*}"
+                    read -r _sk _sv _rest <<< "$_sl"
                     if [ "${_sk,,}" = "port" ]; then
-                        _sv="${_sl#*[[:space:]]}"
-                        _sv="${_sv%%[[:space:]]*}"
                         case "$_sv" in ''|*[!0-9]*) ;; *) ssh_p="$_sv"; break ;; esac
                     fi
                 done < "${XMG_SSH_CONFIG:-/etc/ssh/sshd_config}"
             fi
-            if [[ "$ufw_st" == *"${ssh_p}/tcp"* ]] || [[ "$ufw_st" == *"22/tcp"* ]]; then
+            local ssh_rule=0 _ufw_line=""
+            while IFS= read -r _ufw_line || [ -n "$_ufw_line" ]; do
+                if [[ "$_ufw_line" =~ ^${ssh_p}/tcp[[:space:]]+ALLOW([[:space:]]|$) ]]; then
+                    ssh_rule=1
+                    break
+                fi
+            done <<< "$ufw_st"
+            if [ "$ssh_rule" -eq 1 ]; then
                 _st_pass "SSH 端口已放行 (${ssh_p}/tcp)"
             else
                 _st_warn "未见 ${ssh_p}/tcp 放行规则（请确认当前 SSH 端口已放行）"
             fi
         else
             _st_warn "UFW 未启用"
+            # UFW 已安装但 inactive 时，仍检查 XMG 的 iptables 后端，避免漏报实际生效规则。
+            _st_check_iptables_backend
         fi
         return 0
     fi
 
-    local enabled_file="${XMG_ETC_DIR:-/opt/xmg/etc}/firewall/enabled"
-    if [ -f "$enabled_file" ]; then
-        if iptables -S XMG-IN >/dev/null 2>&1; then
-            _st_pass "iptables 链 XMG-IN 存在"
-            if iptables -S INPUT 2>/dev/null | grep -q -- '-j XMG-IN'; then
-                _st_pass "XMG-IN 已挂载到 INPUT"
-            else
-                _st_fail "XMG-IN 未挂载到 INPUT（规则未生效）"
-            fi
-            if [ -e /proc/net/if_inet6 ]; then
-                if ip6tables -S XMG-IN 2>/dev/null | grep -q -- 'icmpv6-type 135'; then
-                    _st_pass "IPv6 侧已放通 NDP"
-                else
-                    _st_warn "IPv6 侧未放通 NDP，邻居发现可能被拦截"
-                fi
-            fi
-        else
-            _st_fail "已标记启用但 XMG-IN 链不存在（可执行 xmg firewall reload）"
-        fi
-    else
-        _st_warn "iptables 防火墙未启用（XMG 侧无 XMG-IN 链）"
-    fi
+    _st_check_iptables_backend
 }
 
 # ===== 7. 调优持久化 =====

@@ -196,6 +196,8 @@ xmg_state_set PROXY_VLESS_PORT 443
 xmg_state_set PROXY_VLESS_LISTEN "0.0.0.0"
 xmg_state_set PROXY_VLESS_DOMAIN "example.com"
 xmg_state_set PROXY_VLESS_UUID "5783a3e7-e373-51cd-8642-c83782b807c5"
+xmg_state_set PROXY_VLESS_ENCRYPTION "client-encryption-pair"
+xmg_state_set PROXY_VLESS_DECRYPTION "server-decryption-pair"
 xmg_state_set PROXY_VLESS_PATH "/xhttpx"
 xmg_state_set PROXY_VLESS_MODE "auto"
 xmg_state_set PROXY_VLESS_CERT_FILE "$CERT"
@@ -204,6 +206,20 @@ xmg_state_set PROXY_VLESS_KEY_FILE "$KEY"
 C1="$(xmg_render_config 1 0)"   # 仅 SOCKS
 C2="$(xmg_render_config 0 1)"   # 仅 VLESS
 C3="$(xmg_render_config 1 1)"   # 共存
+
+t_contains "按用户豁免保留 Freedom finalRules" "$C3" '"finalRules"'
+t_contains "按用户豁免保留显式 allow 行为" "$C3" '"action": "allow"'
+
+# 旧 state.env 缺少 VLESS Encryption 密钥对时必须要求重新配置，不能渲染非法 VLESS。
+xmg_state_set PROXY_VLESS_ENCRYPTION ""
+xmg_state_set PROXY_VLESS_DECRYPTION ""
+C_LEGACY_VLESS="$(xmg_render_config 0 1)"
+t_json_valid "旧版 VLESS 缺少密钥对时配置仍为合法 JSON" "$C_LEGACY_VLESS"
+t_not_contains "旧版 VLESS 缺少密钥对时不得渲染 VLESS 入站" "$C_LEGACY_VLESS" '"tag": "inbound-vless"'
+t_not_contains "旧版 VLESS 不得渲染空 decryption" "$C_LEGACY_VLESS" '"decryption": ""'
+t_not_contains "旧版 VLESS 不得无条件注入 Vision flow" "$C_LEGACY_VLESS" '"flow": "xtls-rprx-vision"'
+xmg_state_set PROXY_VLESS_ENCRYPTION "client-encryption-pair"
+xmg_state_set PROXY_VLESS_DECRYPTION "server-decryption-pair"
 
 # ============================================================================
 # 1. 三种组合的产物都是合法 JSON
@@ -226,19 +242,19 @@ t_equals "共存时两入站端口不同" "$_t_c3_ports" "2"
 
 # ============================================================================
 # 3. 铁律禁止字段（对产物，不对源码）：依据 https://lcuwx2016.github.io/xtls/config 规范
-#    network（传输字段应为 method）/ mux（XHTTP 下不可用）/ flow（仅 TCP+TLS 可用）
+#    network（传输字段应为 method）/ mux（XHTTP 下不可用）
 #    extra、email（用户确认不暴露）/ accounts（入站用户列表应为 users）/ noauth（SOCKS 必须强口令）
 #    tcpSettings（传输字段名为 rawSettings）
 # ============================================================================
 t_assert "共存产物不含铁律禁止字段" \
     _t_absent_tokens "$C3" \
-    '"mux"' '"flow"' '"extra"' '"email"' '"accounts"' 'noauth' 'tcpSettings'
+    '"mux"' '"extra"' '"email"' '"accounts"' 'noauth' 'tcpSettings'
 
 # ============================================================================
 # 4. 必备字段必须出现（依据 https://lcuwx2016.github.io/xtls/config 规范）
 # ============================================================================
 t_assert "共存产物含必备字段 network/users/decryption/auth" \
-    _t_has_all "$C3" '"network": "xhttp"' '"users"' '"decryption": "none"' '"auth": "password"'
+    _t_has_all "$C3" '"network": "xhttp"' '"users"' '"decryption": "server-decryption-pair"' '"flow": "xtls-rprx-vision"' '"auth": "password"'
 
 # ============================================================================
 # 5. SOCKS 入站不得带 streamSettings：全产物中 streamSettings 只应出现 1 次（VLESS）
@@ -251,6 +267,19 @@ t_equals "仅 SOCKS 产物入站无 streamSettings" "$_t_c1_in_ss" "0"
 # ============================================================================
 # 6. Task 4 加固字段断言 (rejectUnknownSni, domainStrategy, connIdle, IPv6 DoH)
 # ============================================================================
+# SS 2022 is an independent inbound and can run beside all existing protocols.
+xmg_state_set PROXY_SS2022_ENABLED 1
+xmg_state_set PROXY_SS2022_PORT 8388
+xmg_state_set PROXY_SS2022_PASSWORD "MDEyMzQ1Njc4OWFiY2RlZg=="
+C_SS2022="$(xmg_render_config 1 1)"
+t_json_valid "SOCKS/VLESS/SS2022 并行配置为合法 JSON" "$C_SS2022"
+t_contains "SS2022 inbound method/password 正确" "$C_SS2022" '"tag": "inbound-ss2022"' '"method": "2022-blake3-aes-128-gcm"' '"password": "MDEyMzQ1Njc4OWFiY2RlZg=="'
+_t_count_ss="$(printf '%s' "$C_SS2022" | jq '[.inbounds[] | select(.protocol == "shadowsocks")] | length')"
+t_equals "并行配置含一个 SS2022 inbound" "$_t_count_ss" "1"
+_t_ss_sniff="$(printf '%s' "$C_SS2022" | jq -r '.inbounds[] | select(.protocol == "shadowsocks") | [.sniffing.enabled, .sniffing.routeOnly] | @tsv')"
+t_equals "jq 渲染的 SS2022 启用域名嗅探且仅用于路由" "$_t_ss_sniff" $'true\ttrue'
+xmg_state_set PROXY_SS2022_ENABLED 0
+
 # 6.1 VLESS TLS rejectUnknownSni 阻断空 SNI 探测
 t_contains "VLESS 产物 tlsSettings 包含 rejectUnknownSni: true" "$C2" '"rejectUnknownSni": true'
 t_contains "共存产物 tlsSettings 包含 rejectUnknownSni: true" "$C3" '"rejectUnknownSni": true'
@@ -321,8 +350,16 @@ t_contains "纯 Bash 模式包含 inbound-socks" "$C_BASH_SOCKS" '"inbound-socks
 
 C_BASH_VLESS="$(xmg_render_config 0 1)"
 t_json_valid "纯 Bash 模式仅 VLESS 配置是合法 JSON" "$C_BASH_VLESS"
-t_contains "纯 Bash 模式包含 inbound-vless" "$C_BASH_VLESS" '"inbound-vless"'
+t_contains "纯 Bash 模式包含 inbound-vless/flow/encryption" "$C_BASH_VLESS" '"inbound-vless"' '"flow": "xtls-rprx-vision"' '"decryption": "server-decryption-pair"'
 t_contains "纯 Bash 模式包含 rejectUnknownSni: true" "$C_BASH_VLESS" '"rejectUnknownSni": true'
+
+xmg_state_set PROXY_SS2022_ENABLED 1
+C_BASH_SS2022="$(xmg_render_config 1 1)"
+t_json_valid "纯 Bash 模式三协议并行配置为合法 JSON" "$C_BASH_SS2022"
+t_contains "纯 Bash 模式输出 SS2022 inbound" "$C_BASH_SS2022" '"inbound-ss2022"' '"2022-blake3-aes-128-gcm"'
+_t_bash_ss_sniff="$(printf '%s' "$C_BASH_SS2022" | jq -r '.inbounds[] | select(.protocol == "shadowsocks") | [.sniffing.enabled, .sniffing.routeOnly] | @tsv')"
+t_equals "纯 Bash 渲染的 SS2022 启用域名嗅探且仅用于路由" "$_t_bash_ss_sniff" $'true\ttrue'
+xmg_state_set PROXY_SS2022_ENABLED 0
 
 C_BASH_DUAL="$(xmg_render_config 1 1)"
 t_json_valid "纯 Bash 模式双方案共存配置是合法 JSON" "$C_BASH_DUAL"

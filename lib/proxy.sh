@@ -120,6 +120,13 @@ xmg_proxy_parse_args() {
             --socks-pass)        PARAMS["socks_pass"]="${2:-}";        shift 2 || return 2 ;;
             --socks-udp)         PARAMS["socks_udp"]="${2:-}";         shift 2 || return 2 ;;
             --vless)             PARAMS["vless"]="${2:-}";             shift 2 || return 2 ;;
+            --vless-encryption)  PARAMS["vless_encryption"]="${2:-}";  shift 2 || return 2 ;;
+            --vless-decryption)  PARAMS["vless_decryption"]="${2:-}";  shift 2 || return 2 ;;
+            --ss2022)            PARAMS["ss2022"]="${2:-}";            shift 2 || return 2 ;;
+            --ss2022-port)       PARAMS["ss2022_port"]="${2:-}";       shift 2 || return 2 ;;
+            --ss2022-listen)     PARAMS["ss2022_listen"]="${2:-}";     shift 2 || return 2 ;;
+            --ss2022-password)   PARAMS["ss2022_password"]="${2:-}";   shift 2 || return 2 ;;
+            --ss2022-external-port) PARAMS["ss2022_external_port"]="${2:-}"; shift 2 || return 2 ;;
             --vless-port)        PARAMS["vless_port"]="${2:-}";        shift 2 || return 2 ;;
             --public-host)       PARAMS["public_host"]="${2:-}";       shift 2 || return 2 ;;
             --external-port)     PARAMS["external_port"]="${2:-}";     shift 2 || return 2 ;;
@@ -237,6 +244,17 @@ xmg_proxy_apply() {
 
     declare -F xmg_state_init >/dev/null 2>&1 && xmg_state_init
     xmg_proxy_parse_args "$@" || return 2
+    local _vless_explicit=0 _vless_param=""
+    if [ -n "${PARAMS[file]:-}" ]; then
+        _vless_explicit=1
+    else
+        for _vless_param in vless vless_port vless_external_port vless_listen vless_domain vless_uuid vless_encryption vless_decryption vless_path vless_mode vless_cert_source vless_cert_file vless_key_file; do
+            if [ -n "${PARAMS[$_vless_param]+set}" ]; then
+                _vless_explicit=1
+                break
+            fi
+        done
+    fi
     _xmg_stage_reset
 
     local _prev_sni="" _prev_dest="" _prev_primary=""
@@ -274,6 +292,12 @@ xmg_proxy_apply() {
     _xmg_stage_param PROXY_VLESS_LISTEN "${PARAMS[vless_listen]:-}"
     _xmg_stage_param PROXY_VLESS_DOMAIN "${PARAMS[vless_domain]:-}"
     _xmg_stage_param PROXY_VLESS_UUID   "${PARAMS[vless_uuid]:-}"
+    [ -z "${PARAMS[vless_encryption]+set}" ] || _xmg_stage PROXY_VLESS_ENCRYPTION "${PARAMS[vless_encryption]}"
+    [ -z "${PARAMS[vless_decryption]+set}" ] || _xmg_stage PROXY_VLESS_DECRYPTION "${PARAMS[vless_decryption]}"
+    _xmg_stage_param PROXY_SS2022_PORT "${PARAMS[ss2022_port]:-}"
+    _xmg_stage_param PROXY_SS2022_LISTEN "${PARAMS[ss2022_listen]:-}"
+    [ -z "${PARAMS[ss2022_password]+set}" ] || _xmg_stage PROXY_SS2022_PASSWORD "${PARAMS[ss2022_password]}"
+    [ -z "${PARAMS[ss2022_external_port]+set}" ] || _xmg_stage PROXY_SS2022_EXTERNAL_PORT "${PARAMS[ss2022_external_port]}"
     _xmg_stage_param PROXY_VLESS_PATH   "${PARAMS[vless_path]:-}"
     _xmg_stage_param PROXY_VLESS_MODE   "${PARAMS[vless_mode]:-}"
     _xmg_stage_param PROXY_VLESS_CERT_SOURCE "${PARAMS[vless_cert_source]:-}"
@@ -285,7 +309,18 @@ xmg_proxy_apply() {
     _xmg_stage_param PROXY_REALITY_PATH      "${PARAMS[reality_path]:-}"
     _xmg_stage_param PROXY_REALITY_MODE      "${PARAMS[reality_mode]:-}"
     _xmg_stage_param PROXY_REALITY_DEST      "${PARAMS[reality_dest]:-}"
-    _xmg_stage_param PROXY_REALITY_SNI       "${PARAMS[reality_sni]:-}"
+    if [ -n "${PARAMS[reality_sni]:-}" ]; then
+        local _sni_raw="" _sni_trimmed="" _sni_joined=""
+        local -a _sni_parts=()
+        IFS=',' read -r -a _sni_parts <<< "${PARAMS[reality_sni]}"
+        for _sni_raw in "${_sni_parts[@]}"; do
+            _sni_trimmed="${_sni_raw#"${_sni_raw%%[![:space:]]*}"}"
+            _sni_trimmed="${_sni_trimmed%"${_sni_trimmed##*[![:space:]]}"}"
+            [ -z "$_sni_joined" ] || _sni_joined+=","
+            _sni_joined+="$_sni_trimmed"
+        done
+        _xmg_stage PROXY_REALITY_SNI "$_sni_joined"
+    fi
     _xmg_stage_param PROXY_REALITY_PRIVATE_KEY "${PARAMS[reality_private_key]:-}"
     _xmg_stage_param PROXY_REALITY_PUBLIC_KEY  "${PARAMS[reality_public_key]:-}"
     [ -z "${PARAMS[reality_sid]+set}" ]           || _xmg_stage PROXY_REALITY_SHORT_ID "${PARAMS[reality_sid]}"
@@ -325,6 +360,11 @@ xmg_proxy_apply() {
     fi
     if [ -n "${PARAMS[vless]:-}" ]; then
         _xmg_stage_onoff PROXY_VLESS_ENABLED "${PARAMS[vless]}" || {
+            xmg_state_stage_clear; return 2
+        }
+    fi
+    if [ -n "${PARAMS[ss2022]:-}" ]; then
+        _xmg_stage_onoff PROXY_SS2022_ENABLED "${PARAMS[ss2022]}" || {
             xmg_state_stage_clear; return 2
         }
     fi
@@ -445,41 +485,29 @@ xmg_proxy_apply() {
         fi
     fi
 
+    # 升级时遇到旧 state 中已启用但没有 VLESS Encryption 密钥对的节点：
+    # 明确停用旧入站并要求用户重新配置；不生成空 decryption，也不阻塞其他协议。
+    if [ "$_vless_explicit" != "1" ] && [ "$(xmg_state_get PROXY_VLESS_ENABLED 0)" = "1" ]; then
+        local _legacy_vless_encryption="" _legacy_vless_decryption=""
+        _legacy_vless_encryption="$(xmg_state_get PROXY_VLESS_ENCRYPTION "")"
+        _legacy_vless_decryption="$(xmg_state_get PROXY_VLESS_DECRYPTION "")"
+        if [ -z "$_legacy_vless_encryption" ] || [ -z "$_legacy_vless_decryption" ] || [ "$_legacy_vless_decryption" = "none" ]; then
+            _xmg_stage PROXY_VLESS_ENABLED 0
+            xmg_warn "检测到旧版 VLESS+TLS 缺少有效加密密钥对，已停用旧入站；请重新配置（执行 xray vlessenc），其他协议更新不受影响。"
+        fi
+    fi
     # schema 校验：读内存草稿。失败时丢弃草稿（state 文件从未被写），绝不触碰现网。
     if ! xmg_state_validate; then
         xmg_state_stage_clear
         return 2
     fi
 
-    # 完善证书一致性与自动回退兜底
-    local vless_on="${XMG_STATE[PROXY_VLESS_ENABLED]:-0}"
-    local cert_src="${XMG_STATE[PROXY_VLESS_CERT_SOURCE]:-user}"
-    if [ "$vless_on" = "1" ]; then
-        local cf="${XMG_STATE[PROXY_VLESS_CERT_FILE]:-}"
-        local kf="${XMG_STATE[PROXY_VLESS_KEY_FILE]:-}"
-        if [ "$cert_src" = "acme" ]; then
-            if [ -z "$cf" ]; then
-                cf="$XMG_ACME_CERT_FILE"
-                _xmg_stage PROXY_VLESS_CERT_FILE "$cf"
-            fi
-            if [ -z "$kf" ]; then
-                kf="$XMG_ACME_KEY_FILE"
-                _xmg_stage PROXY_VLESS_KEY_FILE "$kf"
-            fi
-        fi
-        # 生产环境若证书文件不存在，自动通过 acme 申请或自签名保底
-        if [ "${XMG_TEST_MODE:-0}" != "1" ] && { [ ! -f "$cf" ] || [ ! -f "$kf" ]; }; then
-            local v_domain="${XMG_STATE[PROXY_VLESS_DOMAIN]:-example.com}"
-            if [ "$cert_src" = "acme" ]; then
-                xmg_info "检测到 ACME 证书未就绪，正在尝试申请证书..."
-                if ! xmg_proxy_acme_issue "$v_domain"; then
-                    xmg_warn "acme.sh 签发未通过（NAT机通常无80端口），自动回退为生成自签名证书..."
-                    xmg_proxy_self_sign_cert "$v_domain" "$cf" "$kf" || true
-                fi
-            else
-                xmg_warn "证书文件不存在: $cf，自动生成自签名证书保底..."
-                xmg_proxy_self_sign_cert "$v_domain" "$cf" "$kf" || true
-            fi
+    # apply 只应用明确配置的证书；签发失败不得自动换成自签证书。
+    if [ "${XMG_STATE[PROXY_VLESS_ENABLED]:-0}" = 1 ] && [ "${XMG_TEST_MODE:-0}" != 1 ]; then
+        if [ ! -s "${XMG_STATE[PROXY_VLESS_CERT_FILE]:-}" ] || [ ! -s "${XMG_STATE[PROXY_VLESS_KEY_FILE]:-}" ]; then
+            xmg_error "VLESS 证书或私钥未就绪，请先申请证书或明确选择自签证书"
+            xmg_state_stage_clear
+            return 4
         fi
     fi
 
@@ -501,9 +529,10 @@ xmg_proxy_apply() {
         _xmg_proxy_load_xray_lib >/dev/null 2>&1 || true
     fi
 
-    # 双文件联合两阶段原子提交：由 xmg_state_commit 执行（Phase 1 预检失败绝不污染 state.env）
-    xmg_state_commit "$tmp"
-    rc=$?
+    # 双文件联合两阶段原子提交：由 xmg_state_commit 执行（Phase 1 预检失败绝不污染 state.env）。
+    # 在 set -e/pipefail 下必须显式捕获失败，保证临时目录始终清理。
+    rc=0
+    xmg_state_commit "$tmp" || rc=$?
     rm -rf "$tmpdir"
     if [ "$rc" -eq 0 ] && [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] && [ "${_XMG_IN_SYNC_RUNTIME:-0}" != "1" ]; then
         if declare -F xmg_xray_sync_runtime >/dev/null 2>&1; then
@@ -524,8 +553,9 @@ xmg_proxy_disable() {
         socks) xmg_proxy_apply --socks off ;;
         vless) xmg_proxy_apply --vless off ;;
         reality) xmg_proxy_apply --reality off ;;
+        ss2022) xmg_proxy_apply --ss2022 off ;;
         *)
-            xmg_error "用法: xmg_proxy_disable <socks|vless|reality>"
+            xmg_error "用法: xmg_proxy_disable <socks|vless|reality|ss2022>"
             return 2
             ;;
     esac
@@ -718,7 +748,8 @@ _xmg_proxy_server_host() {
         fi
     fi
 
-    printf '%s' "${h:-<SERVER_IP>}"
+    [ -n "$h" ] || return 1
+    printf '%s' "$h"
 }
 
 # NAT 端口映射机型：外部公网端口无法从本机可靠探测，只接受显式声明。
@@ -971,24 +1002,53 @@ xmg_proxy_reality_link() {
 }
 
 # ===== 客户端节点分享链接生成器 =====
+xmg_proxy_ss2022_link() {
+    declare -F xmg_state_init >/dev/null 2>&1 && xmg_state_init
+    [ "$(xmg_state_get PROXY_SS2022_ENABLED 0)" = "1" ] || {
+        xmg_error "SS 2022 未启用"
+        return 1
+    }
+    local method password host port encoded
+    method="$(xmg_state_get PROXY_SS2022_METHOD 2022-blake3-aes-128-gcm)"
+    password="$(xmg_state_get PROXY_SS2022_PASSWORD "")"
+    host="$(_xmg_proxy_server_host 2>/dev/null || true)"
+    port="$(_xmg_proxy_client_port "$(xmg_state_get PROXY_SS2022_PORT 8388)" PROXY_SS2022_EXTERNAL_PORT)"
+    if [ -z "$password" ]; then
+        xmg_error "SS 2022 密钥为空，无法生成客户端链接"
+        return 1
+    fi
+    if [ -z "$host" ]; then
+        xmg_error "无法确定本机公网地址，SS 2022 链接不可用"
+        xmg_warn "请设置 XMG_PUBLIC_HOST=<公网 IP/域名> 后重试"
+        return 1
+    fi
+    encoded="$(printf '%s' "$method:$password" | base64 2>/dev/null | tr -d '\r\n' | tr '+/' '-_' | tr -d '=')"
+    [ -n "$encoded" ] || return 1
+    case "$host" in *:*) host="[$host]" ;; esac
+    printf '==================== Shadowsocks 2022 客户端链接 ====================\n'
+    printf 'ss://%s@%s:%s#XMG-SS2022\n' "$encoded" "$host" "$port"
+}
+
 xmg_proxy_vless_link() {
     declare -F xmg_state_init >/dev/null 2>&1 && xmg_state_init
     if [ "$(xmg_state_get PROXY_VLESS_ENABLED 0)" != "1" ]; then
         xmg_error "VLESS 未启用，没有可用的客户端链接"
         return 1
     fi
-    local uuid domain path mode port
+    local uuid domain path mode port encryption
     uuid="$(xmg_state_get PROXY_VLESS_UUID)"
+    encryption="$(xmg_state_get PROXY_VLESS_ENCRYPTION "")"
     domain="$(xmg_state_get PROXY_VLESS_DOMAIN)"
     path="$(xmg_state_get PROXY_VLESS_PATH "/")"
     mode="$(xmg_state_get PROXY_VLESS_MODE "auto")"
     port="$(_xmg_proxy_client_port "$(xmg_state_get PROXY_VLESS_PORT "443")" PROXY_VLESS_EXTERNAL_PORT)"
 
-    if [ -z "$uuid" ] || [ -z "$domain" ]; then
+    if [ -z "$uuid" ] || [ -z "$domain" ] || [ -z "$encryption" ]; then
         return 1
     fi
 
-    local q_uuid="" q_domain="" q_path=""
+    local q_uuid="" q_domain="" q_path="" q_encryption=""
+    q_encryption="$(_xmg_urlencode "$encryption")"
     q_uuid="$(_xmg_urlencode "$uuid")"
     q_domain="$(_xmg_urlencode "$domain")"
     q_path="$(_xmg_urlencode "$path")"
@@ -996,7 +1056,7 @@ xmg_proxy_vless_link() {
     # 1. CDN 代理模式（客户端连接 443，走 Cloudflare CDN 隐藏真实 IP）
     # 注意：XHTTP 是 TCP/TLS 传输，没有 QUIC/HTTP3 分支，ALPN 只能是 h2 / http1.1。
     # 早期写的 alpn=h3 属于无效声明，严格客户端会握手失败。
-    local cdn_link="vless://${q_uuid}@${q_domain}:443?encryption=none&security=tls&sni=${q_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=${q_domain}&path=${q_path}&mode=${mode}#XMG-VLESS-CDN"
+    local cdn_link="vless://${q_uuid}@${q_domain}:443?encryption=${q_encryption}&flow=xtls-rprx-vision&security=tls&sni=${q_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=${q_domain}&path=${q_path}&mode=${mode}#XMG-VLESS-CDN"
 
     # 2. 直连模式（直连当前主机端口；仅自签证书才附带 allowInsecure=1）
     local direct_host="$domain"
@@ -1016,7 +1076,7 @@ xmg_proxy_vless_link() {
             insecure="&allowInsecure=1"
         fi
     fi
-    local direct_link="vless://${q_uuid}@${direct_host}:${port}?encryption=none&security=tls&sni=${q_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=${q_domain}&path=${q_path}&mode=${mode}${insecure}#XMG-VLESS-Direct"
+    local direct_link="vless://${q_uuid}@${direct_host}:${port}?encryption=${q_encryption}&flow=xtls-rprx-vision&security=tls&sni=${q_domain}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=${q_domain}&path=${q_path}&mode=${mode}${insecure}#XMG-VLESS-Direct"
 
     echo "==================== 客户端节点分享链接 ===================="
     echo "[方案 A：Cloudflare CDN 代理模式] (推荐，走 443 端口):"
@@ -1089,6 +1149,16 @@ xmg_proxy_status() {
         printf '  "vless_domain": "%s",\n' "$(xmg_json_escape "$vless_domain")"
         printf '  "vless_path": "%s",\n' "$(xmg_json_escape "$vless_path")"
         printf '  "vless_mode": "%s",\n' "$(xmg_json_escape "$vless_mode")"
+        local ss_enabled ss_port ss_external
+        ss_enabled="$(xmg_state_get PROXY_SS2022_ENABLED 0)"
+        ss_port="$(xmg_state_get PROXY_SS2022_PORT 8388)"
+        ss_external="$(xmg_state_get PROXY_SS2022_EXTERNAL_PORT "")"
+        [ "$ss_enabled" = "1" ] || ss_enabled=0
+        case "$ss_port" in ''|*[!0-9]*) ss_port=8388 ;; esac
+        case "$ss_external" in ''|*[!0-9]*) ss_external=null ;; esac
+        printf '  "ss2022_enabled": %s,\n' "$ss_enabled"
+        printf '  "ss2022_port": %s,\n' "$ss_port"
+        printf '  "ss2022_external_port": %s,\n' "$ss_external"
         printf '  "reality_enabled": %s,\n' "$reality_on"
         printf '  "reality_port": %s,\n' "$reality_port"
         printf '  "reality_sni": "%s",\n' "$(xmg_json_escape "$reality_sni")"
@@ -1131,6 +1201,18 @@ xmg_proxy_status() {
         xmg_proxy_vless_link 2>/dev/null || true
     else
         echo "  状态: 未启用"
+    fi
+    echo
+    echo "[Shadowsocks 2022]"
+    local ss_on ss_listen ss_port
+    ss_on="$(xmg_state_get PROXY_SS2022_ENABLED 0)"
+    ss_listen="$(xmg_state_get PROXY_SS2022_LISTEN "0.0.0.0")"
+    ss_port="$(xmg_state_get PROXY_SS2022_PORT 8388)"
+    if [ "$ss_on" = "1" ]; then
+        printf '  状态: 已启用\n  监听: %s:%s\n  加密: %s\n' "$ss_listen" "$ss_port" "$(xmg_state_get PROXY_SS2022_METHOD 2022-blake3-aes-128-gcm)"
+        echo '  密钥: ****（通过 xmg proxy link ss2022 查看客户端链接）'
+    else
+        echo '  状态: 未配置'
     fi
     echo
     echo "[VLESS + XHTTP + REALITY]"
@@ -1191,172 +1273,128 @@ xmg_proxy_export() {
 # 安装目录自包含：acme.sh 装到 $XMG_HOME/acme.sh，证书产物落到
 # $XMG_HOME/etc/xray/certs/，全部在 XMG_HOME 单一目录树内。
 xmg_proxy_acme_install() {
-    # 已装好（脚本存在且可执行）则直接复用
     [ -x "$XMG_ACME_DIR/acme.sh" ] && return 0
-    mkdir -p "$XMG_ACME_DIR" || {
-        xmg_error "无法创建 acme.sh 目录: $XMG_ACME_DIR"
-        return 4
-    }
-
-    local urls=(
-        "https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"
-        "https://ghfast.top/https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"
-        "https://mirror.ghproxy.com/https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"
-    )
-    local dl_ok=0 u=""
-    for u in "${urls[@]}"; do
-        if command -v curl >/dev/null 2>&1; then
-            if curl -fsSL --connect-timeout 8 --max-time 25 "$u" -o "$XMG_ACME_DIR/acme.sh" 2>/dev/null && [ -s "$XMG_ACME_DIR/acme.sh" ]; then
-                dl_ok=1
-                break
-            fi
-        elif command -v wget >/dev/null 2>&1; then
-            if wget -q -T 8 -O "$XMG_ACME_DIR/acme.sh" "$u" 2>/dev/null && [ -s "$XMG_ACME_DIR/acme.sh" ]; then
-                dl_ok=1
-                break
-            fi
-        fi
-    done
-
-    if [ "$dl_ok" -ne 1 ]; then
-        rm -f "$XMG_ACME_DIR/acme.sh" 2>/dev/null || true
-        xmg_error "下载 acme.sh 失败 (纯 IPv6 主机直连 GitHub 受限，请检查 DNS64 或开启 WARP IPv4 出口)"
+    (umask 077; mkdir -p "$XMG_ACME_DIR") && chmod 700 "$XMG_ACME_DIR" || return 4
+    local tmp="" url="https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh"
+    tmp="$(umask 077; mktemp "$XMG_ACME_DIR/.download.XXXXXX")" || return 4
+    local ok=0
+    if command -v curl >/dev/null 2>&1; then
+        if curl -fsSL --connect-timeout 8 --max-time 25 "$url" -o "$tmp"; then ok=1; fi
+    elif command -v wget >/dev/null 2>&1; then
+        if wget -q -T 8 -O "$tmp" "$url"; then ok=1; fi
+    fi
+    if [ "$ok" != 1 ] || [ ! -s "$tmp" ] || ! bash -n "$tmp" || ! chmod 700 "$tmp" || ! mv -f "$tmp" "$XMG_ACME_DIR/acme.sh"; then
+        rm -f "$tmp"
+        xmg_error "官方下载 acme.sh 失败，请检查网络后重试"
         return 4
     fi
-    chmod +x "$XMG_ACME_DIR/acme.sh" 2>/dev/null || true
-    return 0
 }
 
-# 签发证书并写入 state。
-# 返回：0 成功 / 2 参数非法（空域名）/ 4 签发或安装失败。
-# 关键不变量：失败路径在任何 state 写入之前就 return，绝不覆盖既有证书路径。
+# 证书与私钥在各自目录暂存；任一替换失败即恢复之前的文件。
+_xmg_proxy_publish_cert_pair() (
+    umask 077
+    local src_cert="$1" src_key="$2" cert="$3" key="$4" ct="" kt="" backup="" cert_old=0 key_old=0
+    [ "$cert" != "$key" ] || return 4
+    mkdir -p "$(dirname "$cert")" "$(dirname "$key")" || return 4
+    ct="$(mktemp "${cert}.tmp.XXXXXX")" || return 4
+    kt="$(mktemp "${key}.tmp.XXXXXX")" || { rm -f "$ct"; return 4; }
+    backup="$(mktemp -d)" || { rm -f "$ct" "$kt"; return 4; }
+    trap 'rm -f "$ct" "$kt"; rm -rf "$backup"' EXIT
+    if [ -e "$cert" ]; then cp -p "$cert" "$backup/cert" || return 4; cert_old=1; fi
+    if [ -e "$key" ]; then cp -p "$key" "$backup/key" || return 4; key_old=1; fi
+    cat "$src_cert" > "$ct" && cat "$src_key" > "$kt" && chmod 600 "$ct" "$kt" || return 4
+    if mv -f "$kt" "$key" && mv -f "$ct" "$cert"; then return 0; fi
+    if [ "$key_old" = 1 ]; then cp -p "$backup/key" "$key"; else rm -f "$key"; fi
+    if [ "$cert_old" = 1 ]; then cp -p "$backup/cert" "$cert"; else rm -f "$cert"; fi
+    return 4
+)
+
+_xmg_proxy_http80_busy() {
+    local file="" sl="" local_addr="" peer="" state="" rest=""
+    for file in "${XMG_PROC_ROOT:-/proc}/net/tcp" "${XMG_PROC_ROOT:-/proc}/net/tcp6"; do
+        [ -r "$file" ] || continue
+        while read -r sl local_addr peer state rest; do
+            if [[ "${local_addr^^}" == *:0050 ]] && [ "${state^^}" = 0A ]; then return 0; fi
+        done < "$file"
+    done
+    return 1
+}
+
+_xmg_proxy_cert_ready() {
+    xmg_state_stage PROXY_VLESS_CERT_SOURCE user &&
+        xmg_state_stage PROXY_VLESS_CERT_FILE "$1" &&
+        xmg_state_stage PROXY_VLESS_KEY_FILE "$2" || return 4
+    if [ "${XMG_PROXY_TXN:-0}" != 1 ]; then
+        xmg_state_commit_draft || return 4
+        if { [ "${XMG_TEST_MODE:-0}" != 1 ] || [ "${XMG_ACME_AUTO_APPLY:-0}" = 1 ]; } && [ "$(xmg_state_get PROXY_VLESS_ENABLED 0)" = 1 ]; then
+            xmg_proxy_apply || return 4
+        fi
+    fi
+    xmg_info "证书已就绪: $1"
+}
+
 xmg_proxy_acme_issue() {
-    local domain="${1:-}"
-    if [ -z "$domain" ]; then
-        xmg_error "域名不能为空"
+    local domain="${1:-}" tmpdir="" rc=0
+    if [[ ! "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+        xmg_error "域名不能为空且必须是合法 DNS 名称"
         return 2
     fi
-
-    local acme_success=0
-    if [ "${XMG_TEST_MODE:-0}" = "1" ] && [ -n "${XMG_ACME_TESTCMD:-}" ]; then
-        # 测试桩：仅在测试模式生效，生产环境即使存在同名变量也不会执行任意命令
-        local -a acme_test=($XMG_ACME_TESTCMD)
-        if ! "${acme_test[@]}" >/dev/null 2>&1; then
-            xmg_error "证书签发失败"
+    (umask 077; mkdir -p "$XMG_ACME_DIR/config" "$XMG_ACME_DIR/certs") &&
+        chmod 700 "$XMG_ACME_DIR" "$XMG_ACME_DIR/config" "$XMG_ACME_DIR/certs" || return 4
+    tmpdir="$(umask 077; mktemp -d "$XMG_ACME_DIR/.issue.XXXXXX")" || return 4
+    if [ "${XMG_TEST_MODE:-0}" = 1 ] && [ -n "${XMG_ACME_TESTCMD:-}" ]; then
+        local -a acme_test=()
+        read -r -a acme_test <<< "$XMG_ACME_TESTCMD"
+        if "${acme_test[@]}" >/dev/null 2>&1; then
+            (umask 077; printf 'stub\n' > "$tmpdir/cert"; printf 'stub\n' > "$tmpdir/key") || rc=4
+        else rc=4; fi
+    else
+        if _xmg_proxy_http80_busy; then
+            xmg_error "HTTP-01 签发需要空闲的 TCP 80 端口"
+            rm -rf "$tmpdir"
             return 4
         fi
-        mkdir -p "$(dirname "$XMG_ACME_CERT_FILE")" 2>/dev/null || true
-        printf 'stub\n' > "$XMG_ACME_CERT_FILE" 2>/dev/null || true
-        printf 'stub\n' > "$XMG_ACME_KEY_FILE" 2>/dev/null || true
-        acme_success=1
-    else
-        xmg_proxy_acme_install || true
-
-        if [ -x "$XMG_ACME_DIR/acme.sh" ]; then
-            if { [ -z "${XMG_NET_IPV4:-}" ] || [ -z "${XMG_NET_IPV6:-}" ]; } && declare -F xmg_detect_network >/dev/null 2>&1; then
-                xmg_detect_network >/dev/null 2>&1 || true
-            fi
-            local acme_cmd=("$XMG_ACME_DIR/acme.sh" --issue --server letsencrypt --standalone -d "$domain" --keylength ec-256)
-            if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
-                acme_cmd+=(--listen-v6)
-            fi
-            "${acme_cmd[@]}" >/dev/null 2>&1 || true
-            mkdir -p "$(dirname "$XMG_ACME_CERT_FILE")" 2>/dev/null || true
-            "$XMG_ACME_DIR/acme.sh" --install-cert -d "$domain" \
-                --fullchain-file "$XMG_ACME_CERT_FILE" \
-                --key-file "$XMG_ACME_KEY_FILE" >/dev/null 2>&1 || true
-        fi
-
-        if [ -s "$XMG_ACME_CERT_FILE" ] && [ -s "$XMG_ACME_KEY_FILE" ]; then
-            acme_success=1
+        if ! xmg_proxy_acme_install; then rm -rf "$tmpdir"; return 4; fi
+        local -a home_args=(--home "$XMG_ACME_DIR" --config-home "$XMG_ACME_DIR/config" --cert-home "$XMG_ACME_DIR/certs")
+        local -a issue_args=(--issue --server letsencrypt --standalone -d "$domain" --keylength ec-256)
+        if [ "${XMG_NET_IPV4:-}" = 0 ] && [ "${XMG_NET_IPV6:-}" = 1 ]; then issue_args+=(--listen-v6); fi
+        (umask 077; "$XMG_ACME_DIR/acme.sh" "${home_args[@]}" "${issue_args[@]}") || rc=$?
+        if [ "$rc" = 0 ] || [ "$rc" = 2 ]; then
+            rc=0
+            (umask 077; "$XMG_ACME_DIR/acme.sh" "${home_args[@]}" --install-cert -d "$domain" --ecc \
+                --fullchain-file "$tmpdir/cert" --key-file "$tmpdir/key") || rc=4
         fi
     fi
-
-    # 签发成功路径
-    if [ "$acme_success" -eq 1 ]; then
-        xmg_state_stage PROXY_VLESS_CERT_SOURCE "user" || return 4
-        xmg_state_stage PROXY_VLESS_CERT_FILE "$XMG_ACME_CERT_FILE" || return 4
-        xmg_state_stage PROXY_VLESS_KEY_FILE "$XMG_ACME_KEY_FILE" || return 4
-        # 与 self_sign_cert 同源：apply 事务内只 stage，统一由结尾的
-        # xmg_state_commit 提交，否则校验失败时会留下 state 已改、config 未改
-        if [ "${XMG_PROXY_TXN:-0}" != "1" ]; then
-            xmg_state_commit_draft || return 4
-            if { [ "${XMG_TEST_MODE:-0}" != "1" ] || [ "${XMG_ACME_AUTO_APPLY:-0}" = "1" ]; } \
-                && [ "$(xmg_state_get PROXY_VLESS_ENABLED 0)" = "1" ] \
-                && [ -n "$(xmg_state_get PROXY_VLESS_DOMAIN "")" ]; then
-                xmg_info "ACME 正规证书已就绪: $XMG_ACME_CERT_FILE，正在自动重渲染并应用配置..."
-                xmg_proxy_apply || xmg_warn "自动应用新证书失败，请手动执行: xmg proxy apply"
-                return 0
-            fi
-        fi
-        xmg_info "ACME 正规证书已就绪: $XMG_ACME_CERT_FILE（执行 apply 后生效）"
-        return 0
-    fi
-
-    # 测试模式失败断言保持
-    if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
-        xmg_error "证书签发失败"
+    if [ "$rc" != 0 ] || [ ! -s "$tmpdir/cert" ] || [ ! -s "$tmpdir/key" ]; then
+        rm -rf "$tmpdir"
+        xmg_error "证书签发或安装失败，已保留原证书与私钥"
         return 4
     fi
-
-    # 生产环境真实失败（NAT机无80端口或域名为内网名称）：自动回退生成自签名证书
-    echo
-    xmg_warn "ACME 证书签发未通过（NAT机无80端口或域名无法解析），自动回退为生成自签名证书..."
-    if xmg_proxy_self_sign_cert "$domain" "$XMG_ACME_CERT_FILE" "$XMG_ACME_KEY_FILE"; then
-        xmg_info "已自动回退生成自签名证书并写入配置！"
-        return 0
-    else
-        xmg_error "回退生成自签名证书失败"
+    if ! _xmg_proxy_publish_cert_pair "$tmpdir/cert" "$tmpdir/key" "$XMG_ACME_CERT_FILE" "$XMG_ACME_KEY_FILE"; then
+        rm -rf "$tmpdir"
         return 4
     fi
+    rm -rf "$tmpdir"
+    _xmg_proxy_cert_ready "$XMG_ACME_CERT_FILE" "$XMG_ACME_KEY_FILE"
 }
 
-# ===== 一键生成自签名证书（配合 Cloudflare Full 模式穿透 NAT）=====
+# 用户明确选择自签时生成，包含 SAN；失败不覆盖原证书。
 xmg_proxy_self_sign_cert() {
-    local domain="${1:-}"
-    if [ -z "$domain" ]; then
-        domain="$(xmg_state_get PROXY_VLESS_DOMAIN "example.com")"
+    local domain="${1:-$(xmg_state_get PROXY_VLESS_DOMAIN example.com)}"
+    local cert="${2:-$XMG_ACME_CERT_FILE}" key="${3:-$XMG_ACME_KEY_FILE}" tmpdir=""
+    [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 2
+    command -v openssl >/dev/null 2>&1 || { xmg_error "未安装 openssl"; return 4; }
+    tmpdir="$(umask 077; mktemp -d)" || return 4
+    if ! (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$tmpdir/key" -out "$tmpdir/cert" -subj "/CN=$domain" \
+        -addext "subjectAltName=DNS:$domain" -days 3650) >/dev/null 2>&1; then
+        rm -rf "$tmpdir"
+        xmg_error "生成自签证书失败"
+        return 4
     fi
-    local cert="${2:-$XMG_ACME_CERT_FILE}"
-    local key="${3:-$XMG_ACME_KEY_FILE}"
-
-    mkdir -p "$(dirname "$cert")" "$(dirname "$key")" 2>/dev/null || true
-    if command -v openssl >/dev/null 2>&1; then
-        if openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-            -keyout "$key" -out "$cert" \
-            -subj "/CN=$domain" -days 3650 >/dev/null 2>&1; then
-            :
-        else
-            openssl req -x509 -nodes -newkey rsa:2048 \
-                -keyout "$key" -out "$cert" \
-                -subj "/CN=$domain" -days 3650 >/dev/null 2>&1 || true
-        fi
-        if [ -f "$cert" ] && [ -f "$key" ]; then
-            chmod 644 "$cert" 2>/dev/null || true
-            chmod 600 "$key" 2>/dev/null || true
-            xmg_state_stage PROXY_VLESS_CERT_SOURCE "user" || true
-            xmg_state_stage PROXY_VLESS_CERT_FILE "$cert" || true
-            xmg_state_stage PROXY_VLESS_KEY_FILE "$key" || true
-            # apply 事务内只 stage：提前落盘会让「校验失败不落盘」的承诺失效，
-            # 留下 config 回滚了但 state 已改的幽灵状态。独立调用（菜单）才提交。
-            if [ "${XMG_PROXY_TXN:-0}" != "1" ]; then
-                xmg_state_commit_draft || true
-                if { [ "${XMG_TEST_MODE:-0}" != "1" ] || [ "${XMG_ACME_AUTO_APPLY:-0}" = "1" ]; } \
-                    && [ "$(xmg_state_get PROXY_VLESS_ENABLED 0)" = "1" ] \
-                    && [ -n "$(xmg_state_get PROXY_VLESS_DOMAIN "")" ]; then
-                    xmg_info "自签名证书已生成就绪: $cert，正在自动重渲染并应用配置..."
-                    xmg_proxy_apply || xmg_warn "自动应用自签证书失败，请手动执行: xmg proxy apply"
-                    xmg_info "提示：请在 Cloudflare 后台 SSL/TLS 模式选择 Full（完全）"
-                    return 0
-                fi
-            fi
-            xmg_info "自签名证书已生成就绪: $cert"
-            xmg_info "提示：请在 Cloudflare 后台 SSL/TLS 模式选择 Full（完全）"
-            return 0
-        fi
-    fi
-    xmg_error "未检测到 openssl 或生成证书失败"
-    return 1
+    if ! _xmg_proxy_publish_cert_pair "$tmpdir/cert" "$tmpdir/key" "$cert" "$key"; then rm -rf "$tmpdir"; return 4; fi
+    rm -rf "$tmpdir"
+    _xmg_proxy_cert_ready "$cert" "$key"
 }
 
 # ===== CDN 回源与非标端口提示 =====
@@ -2828,6 +2866,7 @@ xmg_proxy_print_compact_table() {
     local r_on="" r_listen="" r_port="" r_sni="" r_path="" r_ext="" r_st=""
     local v_on="" v_listen="" v_port="" v_dom="" v_src="" v_path="" v_ext="" v_st=""
     local s_on="" s_listen="" s_port="" s_user="" s_udp="" s_udp_txt="关" s_st=""
+    local ss_on="" ss_listen="" ss_port="" ss_ext="" ss_st=""
     local g_ext="" pub_host=""
 
     g_ext="$(xmg_state_get PROXY_EXTERNAL_PORT "")"
@@ -2852,8 +2891,13 @@ xmg_proxy_print_compact_table() {
     [ -n "$v_ext" ] || v_ext="$g_ext"
 
     s_on="$(xmg_state_get PROXY_SOCKS_ENABLED 0)"
+    ss_on="$(xmg_state_get PROXY_SS2022_ENABLED 0)"
     s_listen="$(xmg_state_get PROXY_SOCKS_LISTEN "0.0.0.0")"
     s_port="$(xmg_state_get PROXY_SOCKS_PORT "1080")"
+    ss_listen="$(xmg_state_get PROXY_SS2022_LISTEN "0.0.0.0")"
+    ss_port="$(xmg_state_get PROXY_SS2022_PORT "8388")"
+    ss_ext="$(xmg_state_get PROXY_SS2022_EXTERNAL_PORT "")"
+    [ -n "$ss_ext" ] || ss_ext="$g_ext"
     s_user="$(xmg_state_get PROXY_SOCKS_USER "")"
     s_udp="$(xmg_state_get PROXY_SOCKS_UDP 0)"
     [ "$s_udp" = "1" ] && s_udp_txt="开"
@@ -2883,6 +2927,12 @@ xmg_proxy_print_compact_table() {
         printf '  %-9s : 未启用\n' "SOCKS5"
     fi
 
+    if [ "$ss_on" = "1" ]; then
+        ss_st="$(_xmg_proxy_port_listen_label "$ss_port")"
+        printf '  %-9s : 已启用 | %s:%s (外:%s) %s\n' "SS 2022" "$ss_listen" "$ss_port" "${ss_ext:--}" "$ss_st"
+    else
+        printf '  %-9s : 未启用\n' "SS 2022"
+    fi
     printf '  %-9s : %s\n' "公网地址" "${pub_host:-(自动探测)}"
     return 0
 }
@@ -2891,9 +2941,9 @@ xmg_proxy_print_compact_table() {
 xmg_proxy_links_summary() {
     local target="${1:-all}"
     case "$target" in
-        all|reality|vless|socks) ;;
+        all|reality|vless|socks|ss2022) ;;
         *)
-            xmg_error "用法: xmg_proxy_links_summary [all|reality|vless|socks]"
+            xmg_error "用法: xmg_proxy_links_summary [all|reality|vless|socks|ss2022]"
             return 2
             ;;
     esac
@@ -2901,11 +2951,12 @@ xmg_proxy_links_summary() {
     _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
     _xmg_proxy_ensure_state_loaded
 
-    local r_on="" v_on="" s_on="" shown=0 any_err=0
+    local r_on="" v_on="" s_on="" ss_on="" shown=0 any_err=0
     local -a qr_links=()
     r_on="$(xmg_state_get PROXY_REALITY_ENABLED 0)"
     v_on="$(xmg_state_get PROXY_VLESS_ENABLED 0)"
     s_on="$(xmg_state_get PROXY_SOCKS_ENABLED 0)"
+    ss_on="$(xmg_state_get PROXY_SS2022_ENABLED 0)"
 
     if [ "$target" = "all" ] || [ "$target" = "reality" ]; then
         if [ "$r_on" = "1" ]; then
@@ -2915,7 +2966,7 @@ xmg_proxy_links_summary() {
                 shown=$((shown + 1))
                 while IFS= read -r _rl; do
                     case "$_rl" in
-                        vless://*) qr_links+=("$_rl") ;;
+                        vless://*|ss://*) qr_links+=("$_rl") ;;
                     esac
                 done <<< "$r_out"
             else
@@ -2938,7 +2989,7 @@ xmg_proxy_links_summary() {
                 shown=$((shown + 1))
                 while IFS= read -r _vl; do
                     case "$_vl" in
-                        vless://*) qr_links+=("$_vl") ;;
+                        vless://*|ss://*) qr_links+=("$_vl") ;;
                     esac
                 done <<< "$v_out"
             else
@@ -2946,6 +2997,25 @@ xmg_proxy_links_summary() {
             fi
         elif [ "$target" = "vless" ]; then
             xmg_warn "VLESS + XHTTP + TLS 当前未启用"
+            return 1
+        fi
+    fi
+
+    if [ "$target" = "all" ] || [ "$target" = "ss2022" ]; then
+        if [ "$ss_on" = "1" ]; then
+            [ "$shown" -gt 0 ] && echo
+            local ss_out="" _sl=""
+            if ss_out="$(xmg_proxy_ss2022_link)"; then
+                printf '%s\n' "$ss_out"
+                shown=$((shown + 1))
+                while IFS= read -r _sl; do
+                    case "$_sl" in ss://*) qr_links+=("$_sl") ;; esac
+                done <<< "$ss_out"
+            else
+                any_err=1
+            fi
+        elif [ "$target" = "ss2022" ]; then
+            xmg_warn "SS 2022 当前未启用"
             return 1
         fi
     fi
@@ -3033,6 +3103,12 @@ _xmg_proxy_port_conflict_owner() {
     if [ "$ignore_proto" != "socks" ] && [ "$(xmg_state_get PROXY_SOCKS_ENABLED 0)" = "1" ]; then
         if [ "$(xmg_state_get PROXY_SOCKS_PORT "")" = "$port" ]; then
             printf 'SOCKS5'
+            return 0
+        fi
+    fi
+    if [ "$ignore_proto" != "ss2022" ] && [ "$(xmg_state_get PROXY_SS2022_ENABLED 0)" = "1" ]; then
+        if [ "$(xmg_state_get PROXY_SS2022_PORT "")" = "$port" ]; then
+            printf 'SS2022'
             return 0
         fi
     fi
@@ -3149,15 +3225,16 @@ xmg_proxy_menu() {
     declare -F xmg_state_init >/dev/null 2>&1 && xmg_state_init
     local choice=""
     while true; do
-        xmg_ui_banner "节点代理管理" "多协议并行管理 | REALITY / VLESS+TLS / SOCKS5"
+        xmg_ui_banner "节点代理管理" "多协议并行管理 | REALITY / VLESS Encryption + Vision + XHTTP/TLS / SS2022 / SOCKS5"
         xmg_proxy_print_compact_table
         echo
         echo "1. 查看分享链接与客户端参数"
         echo "2. 配置 / 修改 VLESS + REALITY (免证书)"
         echo "3. 更换 REALITY 伪装域名 (自动切换 / 测速挑源 / 手动验真)"
-        echo "4. 配置 / 修改 VLESS + XHTTP + TLS"
+        echo "4. 配置 / 修改 VLESS Encryption + Vision + XHTTP + TLS"
         echo "5. 配置 / 修改 SOCKS5 代理"
-        echo "6. 启停或管理高级项"
+        echo "6. 配置 / 修改 Shadowsocks 2022"
+        echo "7. 停用与高级管理"
         echo "0. 返回"
         echo
         printf "请选择: "
@@ -3196,6 +3273,10 @@ xmg_proxy_menu() {
                 fi
                 ;;
             6)
+                xmg_proxy_ss2022_wizard || true
+                _xmg_proxy_pause
+                ;;
+            7)
                 xmg_proxy_advanced_menu || true
                 ;;
             0|q|Q)
@@ -3511,6 +3592,7 @@ xmg_proxy_vless_wizard() {
     local cur_listen="" raw_port="" def_port="" v_port=""
     local cur_domain="" v_domain="" cert_choice="" v_src="" v_cert="" v_key=""
     local v_uuid="" v_path="" v_mode="" v_ext="" v_ext_edited=0 pending_cert_action=""
+    local v_encryption="" v_decryption="" _v_encryption_input="" _v_decryption_input=""
     local def_cf="${XMG_ACME_CERT_FILE:-$XMG_HOME/etc/xray/certs/fullchain.crt}"
     local def_kf="${XMG_ACME_KEY_FILE:-$XMG_HOME/etc/xray/certs/priv.key}"
 
@@ -3541,6 +3623,18 @@ xmg_proxy_vless_wizard() {
         break
     done
     xmg_info "提示: $v_domain 仅写入 PROXY_VLESS_DOMAIN；若走了 Cloudflare CDN，切勿把套了小黄云的 CDN 域名填入全局 PROXY_PUBLIC_HOST，否则会污染并行 REALITY 节点地址！"
+
+    # 先完成 VLESS Encryption/Decryption 询问，再执行任何证书签发或自签操作。
+    # 用户可在此退出去运行 xray vlessenc，不留下证书副作用。
+    v_encryption="$(xmg_state_get PROXY_VLESS_ENCRYPTION "")"
+    v_decryption="$(xmg_state_get PROXY_VLESS_DECRYPTION "")"
+    if [ -z "$v_encryption" ] || [ -z "$v_decryption" ]; then
+        xmg_warn "请先在 VPS 执行 xray vlessenc，并分别粘贴客户端 encryption 和服务端 decryption。"
+    fi
+    xmg_ui_prompt_secret _v_encryption_input "客户端 encryption（xray vlessenc 输出）" "$([ -n "$v_encryption" ] && echo 1 || echo 0)" || return 0
+    xmg_ui_prompt_secret _v_decryption_input "服务端 decryption（xray vlessenc 输出）" "$([ -n "$v_decryption" ] && echo 1 || echo 0)" || return 0
+    [ -n "$_v_encryption_input" ] && v_encryption="$_v_encryption_input"
+    [ -n "$_v_decryption_input" ] && v_decryption="$_v_decryption_input"
 
     v_cert="$(xmg_state_get PROXY_VLESS_CERT_FILE "")"
     v_key="$(xmg_state_get PROXY_VLESS_KEY_FILE "")"
@@ -3579,11 +3673,19 @@ xmg_proxy_vless_wizard() {
             [ -n "${XMG_STATE_STAGE[PROXY_VLESS_CERT_FILE]+set}" ] && v_cert="${XMG_STATE_STAGE[PROXY_VLESS_CERT_FILE]}"
             [ -n "${XMG_STATE_STAGE[PROXY_VLESS_KEY_FILE]+set}" ] && v_key="${XMG_STATE_STAGE[PROXY_VLESS_KEY_FILE]}"
             [ -n "${XMG_STATE_STAGE[PROXY_VLESS_CERT_SOURCE]+set}" ] && v_src="${XMG_STATE_STAGE[PROXY_VLESS_CERT_SOURCE]}"
+        else
+            declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
+            xmg_error "ACME 证书申请失败，未应用 VLESS 配置"
+            return 1
         fi
         declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
     elif [ "$pending_cert_action" = "self_sign" ]; then
         xmg_info "证书不存在，正在自动生成自签名证书 ($v_cert)..."
-        XMG_PROXY_TXN=1 xmg_proxy_self_sign_cert "$v_domain" "$v_cert" "$v_key" || true
+        if ! XMG_PROXY_TXN=1 xmg_proxy_self_sign_cert "$v_domain" "$v_cert" "$v_key"; then
+            declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
+            xmg_error "自签证书生成失败，未应用 VLESS 配置"
+            return 1
+        fi
         declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
     fi
 
@@ -3598,6 +3700,8 @@ xmg_proxy_vless_wizard() {
         --vless-listen "$cur_listen"
         --vless-domain "$v_domain"
         --vless-uuid "$v_uuid"
+        --vless-encryption "$v_encryption"
+        --vless-decryption "$v_decryption"
         --vless-path "$v_path"
         --vless-mode "$v_mode"
         --vless-cert-source "$v_src"
@@ -3614,6 +3718,40 @@ xmg_proxy_vless_wizard() {
     xmg_proxy_vless_link 2>/dev/null || true
     _xmg_proxy_check_firewall_gap
     return 0
+}
+
+xmg_proxy_ss2022_wizard() {
+    _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
+    _xmg_proxy_ensure_state_loaded
+    xmg_ui_banner "Shadowsocks 2022" "Xray 原生入站：2022-blake3-aes-128-gcm"
+    if [ "${XMG_TEST_MODE:-0}" != "1" ] && declare -F xmg_detect_network >/dev/null 2>&1; then
+        xmg_detect_network >/dev/null 2>&1 || true
+    fi
+
+    local port listen password external password_input=""
+    port="$(xmg_state_get PROXY_SS2022_PORT 8388)"
+    listen="$(xmg_state_get PROXY_SS2022_LISTEN "0.0.0.0")"
+    if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ] && [ "$listen" = "0.0.0.0" ]; then
+        listen="::"
+    fi
+    password="$(xmg_state_get PROXY_SS2022_PASSWORD "")"
+    external="$(xmg_state_get PROXY_SS2022_EXTERNAL_PORT "")"
+    port="$(xmg_proxy_suggest_free_port "$port" ss2022)"
+    _xmg_proxy_read_port port "SS 2022 监听端口" "$port" ss2022 || return 0
+    if [ -z "$password" ]; then
+        command -v openssl >/dev/null 2>&1 || { xmg_error "缺少 openssl，请先安装或手动通过 CLI 设置 SS2022 密钥"; return 1; }
+        password="$(openssl rand -base64 16 2>/dev/null | tr -d '\r\n')"
+    fi
+    xmg_ui_prompt_secret password_input "SS2022 16 字节 Base64 密钥（留空保留当前）" 1 || return 0
+    [ -n "$password_input" ] && password="$password_input"
+    if [ "${XMG_NET_NAT:-0}" = "1" ] || [ -n "$external" ]; then
+        xmg_ui_prompt_input external "NAT 外部映射端口（输入 - 清空）" "$external" 1 || return 0
+        [ "$external" != "-" ] || external=""
+    fi
+    local -a args=(--ss2022 on --ss2022-port "$port" --ss2022-listen "$listen" --ss2022-password "$password" --ss2022-external-port "$external")
+    xmg_proxy_apply "${args[@]}" || return $?
+    xmg_proxy_ss2022_link || true
+    _xmg_proxy_check_firewall_gap
 }
 
 xmg_proxy_socks_wizard() {
@@ -3825,7 +3963,7 @@ xmg_proxy_edit_vless() {
     _xmg_proxy_ensure_state_loaded
 
     local v_port="" v_listen="" v_domain="" v_path="" v_mode="" v_uuid="" v_src="" v_cert="" v_key="" v_ext=""
-    local choice="" pending_cert_action=""
+    local v_encryption="" v_decryption="" choice="" pending_cert_action=""
     v_port="$(xmg_state_get PROXY_VLESS_PORT "443")"
     v_listen="$(xmg_state_get PROXY_VLESS_LISTEN "0.0.0.0")"
     v_domain="$(xmg_state_get PROXY_VLESS_DOMAIN "")"
@@ -3836,6 +3974,8 @@ xmg_proxy_edit_vless() {
     v_cert="$(xmg_state_get PROXY_VLESS_CERT_FILE "")"
     v_key="$(xmg_state_get PROXY_VLESS_KEY_FILE "")"
     v_ext="$(xmg_state_get PROXY_VLESS_EXTERNAL_PORT "")"
+    v_encryption="$(xmg_state_get PROXY_VLESS_ENCRYPTION "")"
+    v_decryption="$(xmg_state_get PROXY_VLESS_DECRYPTION "")"
 
     while true; do
         xmg_ui_banner "修改 VLESS + XHTTP + TLS 配置" "输入序号修改单项，s 保存应用，d 停用，q 放弃"
@@ -3845,8 +3985,10 @@ xmg_proxy_edit_vless() {
         printf ' 4) 传输路径(path): %s\n' "$v_path"
         printf ' 5) 传输模式(mode): %s\n' "$v_mode"
         printf ' 6) UUID          : %s  (输入 new 自动重生成)\n' "${v_uuid:-(自动生成)}"
-        printf ' 7) 证书来源      : %s (cert: %s)\n' "$v_src" "${v_cert:-(默认)}"
-        printf ' 8) NAT 外部端口  : %s\n' "${v_ext:-(未设置)}"
+        printf ' 7) Encryption     : %s (输入 vlessenc 生成的客户端值)\n' "${v_encryption:-(未设置)}"
+        printf ' 8) Decryption     : %s (输入 vlessenc 生成的服务端值)\n' "${v_decryption:-(未设置)}"
+        printf ' 9) 证书来源      : %s (cert: %s)\n' "$v_src" "${v_cert:-(默认)}"
+        printf '10) NAT 外部端口  : %s\n' "${v_ext:-(未设置)}"
         echo "[s] 保存并应用变更   [d] 停用此协议   [0/q] 返回不保存"
         echo
         printf '请选择: '
@@ -3879,6 +4021,14 @@ xmg_proxy_edit_vless() {
                 fi
                 ;;
             7)
+                xmg_ui_prompt_secret _tmp_venc "客户端 encryption（xray vlessenc 输出；留空保持不变）" 1 || true
+                [ -n "${_tmp_venc:-}" ] && v_encryption="$_tmp_venc"
+                ;;
+            8)
+                xmg_ui_prompt_secret _tmp_vdec "服务端 decryption（xray vlessenc 输出；留空保持不变）" 1 || true
+                [ -n "${_tmp_vdec:-}" ] && v_decryption="$_tmp_vdec"
+                ;;
+            9)
                 local tmp_src=""
                 if xmg_ui_prompt_input tmp_src "证书来源 (user/acme)" "$v_src" 0; then
                     if [ "$tmp_src" = "acme" ]; then
@@ -3917,7 +4067,7 @@ xmg_proxy_edit_vless() {
                     fi
                 fi
                 ;;
-            8)
+            10)
                 xmg_ui_prompt_input v_ext "NAT 外部映射端口 (输入 - 清空)" "$v_ext" 1 || true
                 ;;
             s|S)
@@ -3932,10 +4082,20 @@ xmg_proxy_edit_vless() {
                             [ -n "${XMG_STATE_STAGE[PROXY_VLESS_CERT_FILE]+set}" ] && v_cert="${XMG_STATE_STAGE[PROXY_VLESS_CERT_FILE]}"
                             [ -n "${XMG_STATE_STAGE[PROXY_VLESS_KEY_FILE]+set}" ] && v_key="${XMG_STATE_STAGE[PROXY_VLESS_KEY_FILE]}"
                             [ -n "${XMG_STATE_STAGE[PROXY_VLESS_CERT_SOURCE]+set}" ] && v_src="${XMG_STATE_STAGE[PROXY_VLESS_CERT_SOURCE]}"
+                        else
+                            declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
+                            xmg_error "ACME 证书申请失败，配置未保存"
+                            _xmg_proxy_pause
+                            continue
                         fi
                         declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
                     elif [ "$pending_cert_action" = "self_sign" ]; then
-                        XMG_PROXY_TXN=1 xmg_proxy_self_sign_cert "$v_domain" "$v_cert" "$v_key" || true
+                        if ! XMG_PROXY_TXN=1 xmg_proxy_self_sign_cert "$v_domain" "$v_cert" "$v_key"; then
+                            declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
+                            xmg_error "自签证书生成失败，配置未保存"
+                            _xmg_proxy_pause
+                            continue
+                        fi
                         declare -F xmg_state_stage_clear >/dev/null 2>&1 && xmg_state_stage_clear
                     fi
                     pending_cert_action=""
@@ -3948,6 +4108,8 @@ xmg_proxy_edit_vless() {
                     --vless-path "$v_path" \
                     --vless-mode "$v_mode" \
                     --vless-uuid "$v_uuid" \
+                    --vless-encryption "$v_encryption" \
+                    --vless-decryption "$v_decryption" \
                     --vless-cert-source "$v_src" \
                     --vless-cert-file "$v_cert" \
                     --vless-key-file "$v_key" \
@@ -4101,8 +4263,9 @@ xmg_proxy_advanced_menu() {
         echo "3. 停用 VLESS + XHTTP + REALITY"
         echo "4. 生成 / 重置 REALITY 密钥对"
         echo "5. 导出当前配置状态到 state.export.env (含明文密码, 权限 600)"
-        echo "6. 修改全局公网直连地址 (PROXY_PUBLIC_HOST)"
-        echo "7. 证书管理 (申请 ACME 证书 / 生成自签名证书)"
+        echo "6. 停用 Shadowsocks 2022"
+        echo "7. 修改全局公网直连地址 (PROXY_PUBLIC_HOST)"
+        echo "8. 证书管理 (申请 ACME 证书 / 生成自签名证书)"
         echo "0. 返回"
         echo
         printf "请选择: "
@@ -4146,17 +4309,24 @@ xmg_proxy_advanced_menu() {
                 _xmg_proxy_pause
                 ;;
             5)
-                local dst="$XMG_ETC_DIR/xray/state.export.env"
-                mkdir -p "$(dirname "$dst")" 2>/dev/null || true
-                if xmg_proxy_export > "$dst" 2>/dev/null; then
-                    chmod 600 "$dst" 2>/dev/null || true
+                local dst="$XMG_ETC_DIR/xray/state.export.env" tmp_export=""
+                if ! mkdir -p "$(dirname "$dst")" 2>/dev/null; then
+                    xmg_error "无法创建导出目录: $(dirname "$dst")"
+                elif ! tmp_export="$(umask 077; mktemp "${dst}.tmp.XXXXXX")"; then
+                    xmg_error "无法创建私密导出暂存文件: $dst"
+                elif xmg_proxy_export > "$tmp_export" 2>/dev/null && chmod 600 "$tmp_export" && mv -f "$tmp_export" "$dst"; then
                     xmg_info "已导出到 $dst（含密码明文，请妥善保管）"
                 else
+                    rm -f "$tmp_export" 2>/dev/null || true
                     xmg_error "导出失败: $dst"
                 fi
                 _xmg_proxy_pause
                 ;;
             6)
+                xmg_proxy_disable ss2022 || true
+                _xmg_proxy_pause
+                ;;
+            7)
                 xmg_warn "说明: PROXY_PUBLIC_HOST 供 REALITY 与直连节点使用；若 VLESS 走了 Cloudflare CDN，切勿把套了小黄云的 CDN 域名填入 PROXY_PUBLIC_HOST，否则会污染并行 REALITY 链接！"
                 local cur_ph="" new_ph=""
                 cur_ph="$(xmg_state_get PROXY_PUBLIC_HOST "")"
@@ -4165,16 +4335,16 @@ xmg_proxy_advanced_menu() {
                 fi
                 _xmg_proxy_pause
                 ;;
-            7)
+            8)
                 local cert_act="" def_dom="" dom=""
                 def_dom="$(xmg_state_get PROXY_VLESS_DOMAIN "example.com")"
                 [ -n "$def_dom" ] || def_dom="example.com"
                 if xmg_ui_prompt_input cert_act "证书操作 [1=申请 ACME 正式证书, 2=生成自签名证书 (CDN Full)]" "2" 0; then
                     if xmg_ui_prompt_input dom "请输入域名" "$def_dom" 0 && [ -n "$dom" ]; then
                         if [ "$cert_act" = "1" ]; then
-                            xmg_proxy_acme_issue "$dom" || true
+                            if ! xmg_proxy_acme_issue "$dom"; then xmg_error "ACME 正式证书申请失败"; fi
                         else
-                            xmg_proxy_self_sign_cert "$dom" || true
+                            if ! xmg_proxy_self_sign_cert "$dom"; then xmg_error "自签证书生成失败"; fi
                         fi
                     fi
                 fi

@@ -27,7 +27,9 @@ _DU_SAVED_TEST_MODE="${XMG_TEST_MODE-}"
 _DU_SAVED_IN_MON="${_XMG_IN_MONITOR-}"
 
 _DU_TMP="$(mktemp -d)"
-trap 'rm -rf "$_DU_TMP"' EXIT
+_DU_ROOT_BASHPID="${BASHPID:-$$}"
+# monitor 子 shell 会恢复继承的 EXIT trap；只允许根测试 shell 清理临时目录。
+trap 'if [ "${BASHPID:-$$}" = "$_DU_ROOT_BASHPID" ]; then rm -rf "$_DU_TMP"; fi' EXIT
 
 # ==================================================================
 # 1. xmg 入口路由：无参默认进 menu、monitor 进实时监控、wizard 进开局向导
@@ -325,6 +327,20 @@ t_equals "xmg_onboarding_wizard 四步闭环返回 0" "$_du_wiz_rc" "0"
 t_equals "xmg_onboarding_wizard 依次触发 4 步能力函数" \
     "$(tr '\n' ',' < "$_du_wiz_log")" "CORE_INSTALL,TUNE_AUTO,REALITY_WIZARD,FW_ALLOW_BASIC,"
 
+# 方案 4 必须把新机向导接到 SS 2022 配置向导。
+: > "$_du_wiz_log"
+_du_wiz_ss_rc=0
+(
+    _xmg_menu_find_xray_bin() { printf '/usr/bin/xray\n'; return 0; }
+    xmg_tune_auto() { printf 'TUNE_AUTO\n' >> "$_du_wiz_log"; return 0; }
+    xmg_proxy_ss2022_wizard() { printf 'SS2022_WIZARD\n' >> "$_du_wiz_log"; return 0; }
+    # 此用例只验证向导分发，模拟未启用防火墙，避免调用真实防火墙 helper。
+    xmg_firewall_is_active() { return 1; }
+    xmg_onboarding_wizard <<< $'y\nn\n4\n' >/dev/null 2>&1
+) || _du_wiz_ss_rc=$?
+t_equals "xmg_onboarding_wizard SS 2022 方案选择返回 0" "$_du_wiz_ss_rc" "0"
+t_equals "xmg_onboarding_wizard 方案 4 调用 SS 2022 配置向导" "$(cat "$_du_wiz_log")" "SS2022_WIZARD"
+
 # 第 3 步输入 q 取消时安全中止后续代理部署与防火墙放行
 : > "$_du_wiz_log"
 _du_wiz_cancel_rc=0
@@ -507,7 +523,11 @@ _du_core_real_out="$(
         xmg_mkdirs() { return 0; }
         xmg_core_memcheck() { return 0; }
         xmg_init_is_systemd() { return 0; }
-        xmg_core_install_official() { printf "OFFICIAL_ARGS=[%s]\n" "$1"; return 0; }
+        xmg_core_install() {
+            source "$XMG_LIB_DIR/core.sh"
+            printf "CORE_ARGS=[%s]\n" "$(xmg_core_install_args)"
+            return 0
+        }
         xmg_core_patch_systemd_unit() { return 0; }
         xmg_xray_patch_systemd_unit() { return 0; }
         xmg_svc_supported() { return 1; }
@@ -517,7 +537,7 @@ _du_core_real_out="$(
     ' <<< $'1\n0\n' 2>&1
 )" || _du_core_real_rc=$?
 t_equals "xmg_menu_core_xray 选项 1 真实安装链路返回 0" "$_du_core_real_rc" "0"
-t_contains "xmg_menu_core_xray 选项 1 真实调用 xmg_core_install_official 参数为空" "$_du_core_real_out" "OFFICIAL_ARGS=[]"
+t_contains "xmg_menu_core_xray 选项 1 实际安装入口遵循 stable 通道" "$_du_core_real_out" "CORE_ARGS=[]"
 
 _du_wiz_stable_rc=0
 _du_wiz_stable_out="$(

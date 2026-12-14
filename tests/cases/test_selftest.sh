@@ -122,3 +122,61 @@ t_contains "结论点明内核尚未安装" "$_BARE_OUT" "Xray 内核尚未安�
 t_contains "服务注册项降级为 WARN 而非 FAIL" "$_BARE_OUT" "跳过服务注册检查"
 
 rm -rf "$T_BARE"
+
+# --- 6. 回归：单引号 os-release 值、UFW inactive 探测和精确 SSH 端口匹配 ---
+_T_ST_AUDIT="$(mktemp -d)"
+printf "ID='alpine'\nID_LIKE=''\nPRETTY_NAME=Alpine-test\n" > "$_T_ST_AUDIT/os-release"
+_ST_OS_OUT="$(XMG_OS_RELEASE_FILE="$_T_ST_AUDIT/os-release" bash -c '
+    source "$1/lib/os.sh"
+    source "$1/lib/selftest.sh"
+    _st_check_env
+' _ "$SRC" 2>&1)"
+t_not_contains "单引号包裹的 ID=alpine 不应被误判为发行版不一致" "$_ST_OS_OUT" "[FAIL]"
+t_contains "单引号包裹的 ID 仍识别为 Alpine" "$_ST_OS_OUT" "发行版家族一致: alpine (Alpine-test)"
+
+mkdir -p "$_T_ST_AUDIT/etc/firewall"
+: > "$_T_ST_AUDIT/etc/firewall/enabled"
+_ST_UFW_INACTIVE_OUT="$(XMG_ETC_DIR="$_T_ST_AUDIT/etc" XMG_SSH_CONFIG="$_T_ST_AUDIT/sshd_config" bash -c '
+    source "$1/lib/os.sh"
+    source "$1/lib/selftest.sh"
+    ufw() { printf "Status: inactive\\n"; }
+    iptables() {
+        if [ "$1" = "-S" ] && [ "$2" = "XMG-IN" ]; then printf "%s\n" "-N XMG-IN"; return 0; fi
+        if [ "$1" = "-S" ] && [ "$2" = "INPUT" ]; then printf "%s\n" "-A INPUT -j XMG-IN"; return 0; fi
+        return 1
+    }
+    _st_check_firewall
+' _ "$SRC" 2>&1)"
+t_contains "UFW inactive 时仍检查 XMG-IN iptables 状态" "$_ST_UFW_INACTIVE_OUT" "XMG-IN 已挂载到 INPUT"
+
+printf 'Port 22\n' > "$_T_ST_AUDIT/sshd_config"
+_ST_PORT_OUT="$(XMG_SSH_CONFIG="$_T_ST_AUDIT/sshd_config" bash -c '
+    source "$1/lib/os.sh"
+    source "$1/lib/selftest.sh"
+    ufw() { printf "Status: active\\n2222/tcp ALLOW Anywhere\\n"; }
+    _st_check_firewall
+' _ "$SRC" 2>&1)"
+t_contains "2222/tcp 不能误匹配 SSH 22/tcp" "$_ST_PORT_OUT" "未见 22/tcp 放行规则"
+
+# --- 7. SS2022 / SOCKS UDP 入站端口状态应进入自检 ---
+mkdir -p "$_T_ST_AUDIT/etc/xray"
+cat > "$_T_ST_AUDIT/etc/xray/state.env" <<'STATE'
+PROXY_SOCKS_ENABLED=1
+PROXY_SOCKS_PORT=1080
+PROXY_SOCKS_UDP=1
+PROXY_SS2022_ENABLED=1
+PROXY_SS2022_PORT=2443
+STATE
+printf 'sl local_address rem_address st tx_queue:rx_queue tr tm->when retrnsmt uid timeout inode ref pointer drops\n' > "$_T_ST_AUDIT/udp"
+printf '  0: 00000000:098B 00000000:0000 07 00000000:00000000 00:00000000 00000000 1000 0 1 2 00000000 100 0 0 10 0\n' >> "$_T_ST_AUDIT/udp"
+_ST_UDP_OUT="$(XMG_HOME="$_T_ST_AUDIT" XMG_ETC_DIR="$_T_ST_AUDIT/etc" XMG_XRAY_STATE_DIR="$_T_ST_AUDIT/etc/xray" \
+    XMG_STATE_FILE="$_T_ST_AUDIT/etc/xray/state.env" XMG_PROC_NET_UDP_FILE="$_T_ST_AUDIT/udp" \
+    XMG_PROC_NET_UDP6_FILE="$_T_ST_AUDIT/udp6" bash -c '
+        source "$1/lib/state.sh"
+        source "$1/lib/selftest.sh"
+        _st_port_listening() { return 0; }
+        _st_check_ports
+    ' _ "$SRC" 2>&1)"
+t_contains "SS2022 UDP listener 2443 纳入自检" "$_ST_UDP_OUT" "SS 2022 UDP 端口 2443 处于 LISTEN"
+t_contains "SOCKS UDP 未监听时自检报告 FAIL" "$_ST_UDP_OUT" "SOCKS5 UDP 端口 1080 未监听"
+rm -rf "$_T_ST_AUDIT"

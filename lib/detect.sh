@@ -170,6 +170,56 @@ xmg_detect_virt() {
 #   - MOCK_MEM_TOTAL_KB / MOCK_MEM_TOTAL_MB 命中时直接采信（测试注入）
 #   - 返回 0 表示探测失败
 # ------------------------------------------------------------------
+# 输出最小内存限额和祖先层级剩余额度（KiB），-1 表示未知。
+# cgroup 路径以挂载根为边界；显式文件注入不扫描根以外目录。
+_xmg_cgroup_memory_stats() {
+    local root="${XMG_CGROUP_ROOT:-/sys/fs/cgroup}" rel="" controllers="" hierarchy=""
+    local v2="$root" v1="$root/memory" file="" dir="" stop="" name="" usage_name=""
+    local limit="" usage="" kb=0 remaining=0 minimum=-1 available=-1
+    if [ -r "${XMG_PROC_CGROUP_FILE:-/proc/self/cgroup}" ]; then
+        while IFS=: read -r hierarchy controllers rel; do
+            case "/$rel/" in */../*|*/./*) continue ;; esac
+            if [ "$hierarchy" = 0 ] && [ -z "$controllers" ]; then
+                v2="$root${rel%/}"
+            elif [[ ",$controllers," == *,memory,* ]]; then
+                v1="$root/memory${rel%/}"
+            fi
+        done < "${XMG_PROC_CGROUP_FILE:-/proc/self/cgroup}"
+    fi
+    for file in "${XMG_CGROUP_MEMORY_MAX:-$v2/memory.max}" "${XMG_CGROUP_MEMORY_LIMIT:-$v1/memory.limit_in_bytes}"; do
+        dir="${file%/*}"; name="${file##*/}"; stop="$dir"
+        case "$dir/" in "$root/"*) stop="$root" ;; esac
+        while :; do
+            limit=""; usage=""
+            if [ -r "$dir/$name" ]; then
+                IFS= read -r limit < "$dir/$name" || true
+                case "$limit" in ''|max|*[!0-9]*) limit="" ;; esac
+                if [ -n "$limit" ] && [ "${#limit}" -le 15 ]; then
+                    kb=$((limit / 1024))
+                    if [ "$minimum" -lt 0 ] || [ "$kb" -lt "$minimum" ]; then minimum="$kb"; fi
+                    if [ "$name" = memory.max ]; then
+                        usage_name="$dir/memory.current"
+                        [ "$dir/$name" != "$file" ] || usage_name="${XMG_CGROUP_MEMORY_CURRENT:-$usage_name}"
+                    else
+                        usage_name="$dir/memory.usage_in_bytes"
+                        [ "$dir/$name" != "$file" ] || usage_name="${XMG_CGROUP_MEMORY_USAGE:-$usage_name}"
+                    fi
+                    if [ -r "$usage_name" ]; then IFS= read -r usage < "$usage_name" || true; fi
+                    case "$usage" in ''|*[!0-9]*) usage="" ;; esac
+                    if [ -n "$usage" ] && [ "${#usage}" -le 15 ]; then
+                        remaining=$(((limit - usage) / 1024))
+                        [ "$remaining" -ge 0 ] || remaining=0
+                        if [ "$available" -lt 0 ] || [ "$remaining" -lt "$available" ]; then available="$remaining"; fi
+                    fi
+                fi
+            fi
+            [ "$dir" != "$stop" ] && [ "$dir" != / ] || break
+            dir="${dir%/*}"
+        done
+    done
+    printf '%s %s\n' "$minimum" "$available"
+}
+
 xmg_detect_mem_total_kb() {
     local total_kb=0 k="" v="" rest=""
 
@@ -210,26 +260,11 @@ xmg_detect_mem_total_kb() {
     fi
     case "$total_kb" in ''|*[!0-9]*) total_kb=0 ;; esac
 
-    # cgroup v2 memory.max 优先，其次 v1 memory.limit_in_bytes；
-    # "max" / 超长哨兵值（v1 常见 9223372036854771712）视为未限额。
-    local cg_file="" cg_bytes="" cg_kb=0
-    for cg_file in "${XMG_CGROUP_MEMORY_MAX:-/sys/fs/cgroup/memory.max}" \
-                   "${XMG_CGROUP_MEMORY_LIMIT:-/sys/fs/cgroup/memory/memory.limit_in_bytes}"; do
-        [ -r "$cg_file" ] || continue
-        cg_bytes=""
-        IFS= read -r cg_bytes < "$cg_file" 2>/dev/null || true
-        case "$cg_bytes" in
-            ''|max|*[!0-9]*) continue ;;
-        esac
-        if [ "${#cg_bytes}" -gt 15 ]; then
-            continue
-        fi
-        cg_kb=$((cg_bytes / 1024))
-        if [ "$cg_kb" -gt 0 ] && { [ "$total_kb" -eq 0 ] || [ "$cg_kb" -lt "$total_kb" ]; }; then
-            total_kb="$cg_kb"
-        fi
-        break
-    done
+    local cg_kb=-1 cg_available=-1
+    read -r cg_kb cg_available < <(_xmg_cgroup_memory_stats)
+    if [ "$cg_kb" -ge 0 ] && { [ "$total_kb" -eq 0 ] || [ "$cg_kb" -lt "$total_kb" ]; }; then
+        total_kb="$cg_kb"
+    fi
 
     printf '%s\n' "$total_kb"
     return 0
@@ -277,6 +312,9 @@ xmg_mem_available_mb() {
     fi
 
     if [ -n "$kb" ]; then
+        local cg_limit=-1 cg_available=-1
+        read -r cg_limit cg_available < <(_xmg_cgroup_memory_stats)
+        if [ "$cg_available" -ge 0 ] && [ "$cg_available" -lt "$kb" ]; then kb="$cg_available"; fi
         mb=$((kb / 1024))
         printf '%s' "$mb"
         return 0
@@ -301,14 +339,10 @@ xmg_mem_effective_mb() {
     local total=0 avail=0 eff=0
     total="$(xmg_detect_mem_total_mb)"
     [[ "$total" =~ ^[0-9]+$ ]] || total=0
-    avail="$(xmg_mem_available_mb 2>/dev/null || printf 0)"
-    [[ "$avail" =~ ^[0-9]+$ ]] || avail=0
+    avail="$(xmg_mem_available_mb 2>/dev/null || printf unknown)"
+    [[ "$avail" =~ ^[0-9]+$ ]] || avail="$total"
     if [ "$total" -le 0 ]; then
         printf '0'
-        return 0
-    fi
-    if [ "$avail" -le 0 ]; then
-        printf '%s' "$total"
         return 0
     fi
     eff=$(( avail + avail / 4 ))
@@ -431,13 +465,13 @@ xmg_detect_network() {
                     cur_dev="${BASH_REMATCH[1]}"
                 fi
                 case "$cur_dev" in
-                    lo|docker*|virbr*|br-*|veth*|dummy*)
+                    lo|docker*|virbr*|br-*|veth*|dummy*|wg*|tun*|tap*|warp*)
                         continue
                         ;;
                 esac
                 if [[ "$line4" =~ inet[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) ]]; then
                     local ip_addr="${BASH_REMATCH[1]}"
-                    if [[ "$ip_addr" != 127.* ]]; then
+                    if [[ "$ip_addr" != 127.* && "$ip_addr" != 169.254.* && "$ip_addr" != 0.* ]]; then
                         has_v4=1
                         local is_priv=0
                         if [[ "$ip_addr" =~ ^10\. ]] || [[ "$ip_addr" =~ ^192\.168\. ]] || [[ "$ip_addr" =~ ^169\.254\. ]]; then
@@ -461,6 +495,22 @@ xmg_detect_network() {
             done <<< "$v4_out"
         fi
 
+        if [ -z "$ip_cmd" ] && command -v ifconfig >/dev/null 2>&1; then
+            local ifline="" ifdev="" ifaddr=""
+            while IFS= read -r ifline; do
+                if [[ "$ifline" =~ ^([^[:space:]:]+) ]]; then ifdev="${BASH_REMATCH[1]}"; fi
+                case "$ifdev" in lo|docker*|virbr*|br-*|veth*|dummy*|wg*|tun*|tap*|warp*) continue ;; esac
+                if [[ "$ifline" =~ inet[[:space:]]+(addr:)?([0-9.]+) ]]; then
+                    ifaddr="${BASH_REMATCH[2]}"
+                    case "$ifaddr" in 127.*|169.254.*|0.*) continue ;; esac
+                    has_v4=1
+                    case "$ifaddr" in
+                        10.*|192.168.*) ;;
+                        *) if [[ ! "$ifaddr" =~ ^172\.(1[6-9]|2[0-9]|3[01])\. && ! "$ifaddr" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]]; then has_v4_public=1; fi ;;
+                    esac
+                fi
+            done < <(ifconfig 2>/dev/null)
+        fi
         [ -n "$net_4" ] || net_4="$has_v4"
 
         if [ -z "$net_nat" ]; then
@@ -482,7 +532,7 @@ xmg_detect_network() {
                     cur_dev6="${BASH_REMATCH[1]}"
                 fi
                 case "$cur_dev6" in
-                    lo|docker*|virbr*|br-*|veth*|dummy*)
+                    lo|docker*|virbr*|br-*|veth*|dummy*|wg*|tun*|tap*|warp*)
                         continue
                         ;;
                 esac
@@ -501,6 +551,17 @@ xmg_detect_network() {
                     fi
                 fi
             done <<< "$v6_out"
+        fi
+        if [ -z "$ip_cmd" ] && command -v ifconfig >/dev/null 2>&1; then
+            while IFS= read -r ifline; do
+                if [[ "$ifline" =~ ^([^[:space:]:]+) ]]; then ifdev="${BASH_REMATCH[1]}"; fi
+                case "$ifdev" in lo|docker*|virbr*|br-*|veth*|dummy*|wg*|tun*|tap*|warp*) continue ;; esac
+                if [[ "$ifline" =~ inet6[[:space:]]+(addr:[[:space:]]*)?([0-9a-fA-F:]+) ]]; then
+                    ifaddr="${BASH_REMATCH[2],,}"
+                    case "$ifaddr" in ::1|fe[89ab]*|fc*|fd*) continue ;; esac
+                    has_v6=1
+                fi
+            done < <(ifconfig 2>/dev/null)
         fi
         [ -n "$net_6" ] || net_6="$has_v6"
 

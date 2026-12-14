@@ -84,3 +84,27 @@ _draw_custom="$(
     xmg_monitor_draw
 )"
 t_contains "监控面板动态展示自定义 SSH 端口 2222/SSH" "$_draw_custom" "2222/SSH"
+
+# 5. q/EOF 退出后恢复调用方已有的 INT/TERM/EXIT trap
+_MON_TRAP_STATE="$(
+    trap ':' INT
+    trap 'true' TERM
+    trap ':' EXIT
+    _before_int="$(trap -p INT)"
+    _before_term="$(trap -p TERM)"
+    _before_exit="$(trap -p EXIT)"
+    xmg_system_refresh_all() { :; }
+    xmg_monitor_draw() { :; }
+    XMG_MONITOR_INTERVAL=1
+    xmg_monitor_loop <<< 'q' >/dev/null 2>&1
+    _after_int="$(trap -p INT)"
+    _after_term="$(trap -p TERM)"
+    _after_exit="$(trap -p EXIT)"
+    printf 'INT=%s\nTERM=%s\nEXIT=%s' \
+        "$([ "$_before_int" = "$_after_int" ] && echo restored || echo lost)" \
+        "$([ "$_before_term" = "$_after_term" ] && echo restored || echo lost)" \
+        "$([ "$_before_exit" = "$_after_exit" ] && echo restored || echo lost)"
+)"
+t_contains "monitor 退出恢复既有 INT trap" "$_MON_TRAP_STATE" "INT=restored"
+t_contains "monitor 退出恢复既有 TERM trap" "$_MON_TRAP_STATE" "TERM=restored"
+t_contains "monitor 退出恢复既有 EXIT trap" "$_MON_TRAP_STATE" "EXIT=restored"

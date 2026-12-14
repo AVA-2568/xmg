@@ -31,12 +31,15 @@ XMG $XMG_VERSION
   xmg wizard          启动新机一键开局向导 (装内核 -> 调优 -> 配代理 -> 防火墙)
   xmg monitor         启动 XMG Monitor (Real-Time)
   xmg doctor [--dry-run] 运行 VPS 一键健康诊断
-  xmg proxy apply [参数]   应用代理方案配置（幂等，NAT 机型支持 --external-port）
+  xmg proxy apply [参数]   应用代理方案配置（幂等）
+    VLESS Encryption：--vless-encryption <客户端值> --vless-decryption <服务端值>
+    SS 2022：--ss2022 on --ss2022-port <端口> --ss2022-password <16字节Base64>
+    其他：--external-port <NAT端口>，--ss2022-external-port <SS映射端口>
   xmg proxy status [--json] 查看代理方案状态
-  xmg proxy disable <socks|vless|reality>  停用某方案
+  xmg proxy disable <socks|vless|reality|ss2022>  停用某方案
   xmg proxy export         导出当前状态（含明文，勿贴终端）
   xmg proxy acme <域名>    申请并写入证书
-  xmg proxy link [vless|reality]  查看客户端节点分享链接
+  xmg proxy link [vless|reality|ss2022]  查看客户端节点分享链接
   xmg proxy keygen         生成 REALITY 密钥对（privateKey / pbk）
   xmg proxy reality-sni <list|next|set|check> [选项]  REALITY 伪装域名测速、验真与切换
   xmg proxy menu           代理方案交互向导
@@ -46,11 +49,11 @@ XMG $XMG_VERSION
   xmg core menu            内核管理菜单
   xmg warp [apply|auto|enable|disable|status|optimize|test|export|import|geo|uninstall|menu] WARP 原生出站管理
             enable routing --geo auto|off|slim|std|full  指定分流地理数据档位
-  xmg tune [auto|bbr|net|dns|dot|swap|time|status|menu] 系统与内核网络调优
+  xmg tune [auto|bbr|net|dns|dot|swap|time|ntp|status|menu] 系统与内核网络调优
   xmg firewall [status|allow|enable|disable|reload|flush|menu] 防火墙端口管理
   xmg ssh [status|port|disable-pwd|enable-pwd|fail2ban|menu] SSH 安全与防爆破
-  xmg xray [start|stop|restart|reload|status|validate|diag|menu] Xray 服务生命周期与配置校验
-  xmg maint [update|clean|vnstat|disk|ps|drop-caches|menu] 系统日常维护与清理
+  xmg xray [start|stop|restart|reload|status|validate|test|diag|menu] Xray 服务生命周期与配置校验
+  xmg maint [update|clean|vnstat|disk|ps|inspect|drop-caches|journal-limit|menu] 系统日常维护与清理
   xmg detect [virt|mem|net|os|status] 环境能力与容器自省探测
   xmg update [check|run|rollback|menu] XMG 系统更新与回滚
   xmg uninstall [run|menu] [--yes|-y] 卸载 XMG
@@ -114,16 +117,36 @@ fi
 export XMG_VERSION
 export XMG_HOME XMG_BIN_DIR XMG_LIB_DIR
 
-if [ ! -d "$XMG_LIB_DIR" ]; then
-    echo "错误: XMG lib directory not found: $XMG_LIB_DIR" >&2
-    echo "源码目录运行示例: XMG_LIB_DIR=./lib ./xmg" >&2
-    exit 1
-fi
-
 # 核心模块缺失时的自愈
 #   升级的组件替换若被中断（断电、Ctrl-C、OOM），会留下没有 lib 的安装，
 #   此时任何子命令都跑不起来，而命令入口还在 —— 用户只能手工救。
 #   这里优先从「替换时留下的旧目录」还原，其次从最近一次升级备份还原。
+xmg_self_heal_lib_from() {
+    local source_dir="$1" parent="" stage="" old="" token=""
+    [ -r "$source_dir/common.sh" ] || return 1
+    parent="$(dirname "$XMG_LIB_DIR")"
+    mkdir -p "$parent" || return 1
+    stage="$(mktemp -d "$parent/.lib.recover.XXXXXX")" || return 1
+    if ! cp -a "$source_dir" "$stage/lib" || [ ! -r "$stage/lib/common.sh" ]; then
+        rm -rf "$stage"
+        return 1
+    fi
+    if [ -e "$XMG_LIB_DIR" ]; then
+        token="$(date +%Y%m%d%H%M%S).$$"
+        old="$parent/.lib.broken.$token"
+        while [ -e "$old" ]; do old="${old}_x"; done
+        mv "$XMG_LIB_DIR" "$old" || { rm -rf "$stage"; return 1; }
+    fi
+    if mv "$stage/lib" "$XMG_LIB_DIR" && [ -r "$XMG_LIB_DIR/common.sh" ]; then
+        rm -rf "$stage"
+        [ -z "$old" ] || echo "警告: 不完整 lib 已保留在 $old" >&2
+        return 0
+    fi
+    [ -z "$old" ] || mv "$old" "$XMG_LIB_DIR" 2>/dev/null || true
+    rm -rf "$stage"
+    return 1
+}
+
 xmg_self_heal_lib() {
     [ -r "$XMG_LIB_DIR/common.sh" ] && return 0
 
@@ -131,11 +154,9 @@ xmg_self_heal_lib() {
     for cand in "$XMG_HOME"/.lib.old.*; do
         [ -d "$cand" ] && [ -r "$cand/common.sh" ] && latest="$cand"
     done
-    if [ -n "$latest" ]; then
-        if mv "$latest" "$XMG_LIB_DIR" 2>/dev/null && [ -r "$XMG_LIB_DIR/common.sh" ]; then
-            echo "警告: 检测到中断的升级，已从 $latest 还原 lib" >&2
-            return 0
-        fi
+    if [ -n "$latest" ] && xmg_self_heal_lib_from "$latest"; then
+        echo "警告: 检测到中断的升级，已从 $latest 还原 lib" >&2
+        return 0
     fi
 
     local bk="${XMG_BACKUP_DIR:-${XMG_HOME}/backups}"
@@ -145,11 +166,9 @@ xmg_self_heal_lib() {
             [ -d "$cand" ] && [ -r "$cand/common.sh" ] && latest="$cand"
         done
     fi
-    if [ -n "$latest" ]; then
-        if cp -a "$latest" "$XMG_LIB_DIR" 2>/dev/null && [ -r "$XMG_LIB_DIR/common.sh" ]; then
-            echo "警告: 检测到中断的升级，已从备份 $latest 还原 lib" >&2
-            return 0
-        fi
+    if [ -n "$latest" ] && xmg_self_heal_lib_from "$latest"; then
+        echo "警告: 检测到中断的升级，已从备份 $latest 还原 lib" >&2
+        return 0
     fi
     return 1
 }
@@ -191,6 +210,10 @@ source "$XMG_LIB_DIR/menu.sh"
 source "$XMG_LIB_DIR/monitor.sh"
 
 xmg_main() {
+    if [ "$#" -gt 0 ] && [ -z "$1" ]; then
+        echo "错误: 子命令不能为空" >&2
+        return 2
+    fi
     local sub="${1:-menu}"
     shift || true
 
@@ -217,6 +240,10 @@ xmg_main() {
             source "$XMG_LIB_DIR/render.sh"
             # shellcheck source=/dev/null
             source "$XMG_LIB_DIR/proxy.sh"
+            if [ "$#" -gt 0 ] && [ -z "$1" ]; then
+                xmg_error "proxy 子命令不能为空"
+                return 2
+            fi
             case "${1:-menu}" in
                 apply)       shift; xmg_state_init; xmg_proxy_apply "$@" ;;
                 status)      shift; xmg_state_init; xmg_proxy_status "$@" ;;
@@ -226,7 +253,9 @@ xmg_main() {
                 link)        shift; xmg_state_init
                              case "${1:-vless}" in
                                  reality) shift; xmg_proxy_reality_link "$@" ;;
-                                 *)       xmg_proxy_vless_link "$@" ;;
+                                 ss2022)  shift; xmg_proxy_ss2022_link "$@" ;;
+                                 vless)   shift; xmg_proxy_vless_link "$@" ;;
+                                 *)       xmg_error "未知的 link 类型: $1（可选 vless|reality|ss2022）"; exit 2 ;;
                              esac
                              ;;
                 keygen)      shift; xmg_state_init; xmg_proxy_reality_keygen "$@" ;;
@@ -252,7 +281,12 @@ xmg_main() {
             esac
             ;;
         warp)
+            xmg_require_core_file state.sh
             xmg_require_core_file warp.sh
+            # WARP 的无 jq 渲染路径依赖 state.env；入口必须先把磁盘状态载入内存。
+            # shellcheck source=/dev/null
+            source "$XMG_LIB_DIR/state.sh"
+            xmg_state_init
             # shellcheck source=/dev/null
             source "$XMG_LIB_DIR/warp.sh"
             case "${1:-menu}" in
@@ -363,9 +397,6 @@ xmg_main() {
                     ;;
                 status)
                     shift
-                    if declare -F xmg_detect_status >/dev/null 2>&1; then
-                        xmg_detect_status "$@"
-                    else
                         _v="$(xmg_detect_virt)"
                         _m="$(xmg_detect_mem_profile)"
                         _r="normal"
@@ -378,7 +409,6 @@ xmg_main() {
                         echo "内存分档: $_m"
                         echo "容器特权: $_r"
                         echo "网络拓扑: IPv4=$XMG_NET_IPV4 IPv6=$XMG_NET_IPV6 NAT=$XMG_NET_NAT NAT64=$XMG_NET_NAT64"
-                    fi
                     ;;
                 *)      xmg_error "未知的 detect 子命令: $1"; exit 2 ;;
             esac

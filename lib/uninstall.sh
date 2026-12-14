@@ -59,80 +59,50 @@ _xmg_uninstall_is_forbidden_dir() {
 }
 
 xmg_uninstall_check_safe_home() {
-    local target
-    if [ "$#" -gt 0 ]; then
-        target="$1"
-    else
-        target="${XMG_HOME:-}"
-    fi
-
-    if [ -z "$target" ]; then
-        xmg_error "卸载安全拦截: XMG_HOME 为空"
-        return 1
-    fi
-
-    local raw_norm="$target"
-    while [ "${raw_norm: -1}" = "/" ] && [ "$raw_norm" != "/" ]; do
-        raw_norm="${raw_norm%/}"
-    done
-
-    if [ "$raw_norm" = "/" ]; then
-        xmg_error "卸载安全拦截: 禁止对根目录 '/' 执行卸载"
-        return 1
-    fi
-
-    if [ "${#raw_norm}" -le 3 ]; then
-        xmg_error "卸载安全拦截: 路径过短 (${#raw_norm} 字符): '$target'"
-        return 1
-    fi
-
-    # 在 readlink -f 解析前先拦截原始路径（防止 UsrMerge 下 /bin -> /usr/bin 绕过顶层目录黑名单）
-    if _xmg_uninstall_is_forbidden_dir "$raw_norm"; then
-        xmg_error "卸载安全拦截: 严格禁止卸载系统目录: '$raw_norm'"
-        return 1
-    fi
-
-    local norm="$raw_norm"
-    local real=""
-
-    # readlink -f 会消掉 ".." 与软链接；只有解析出真实存在的目录才采信
-    if real="$(readlink -f -- "$norm" 2>/dev/null)" && [ -n "$real" ] && [ -d "$real" ]; then
-        norm="$real"
-    else
-        # 无法规范化时，含 ".." 的路径一律拒绝（宁可误杀，不可误删）
-        case "/$norm/" in
-            */../*)
-                xmg_error "卸载安全拦截: 路径含 '..' 且无法规范化: '$target'"
-                return 1
-                ;;
-        esac
-    fi
-
-    while [ "${norm: -1}" = "/" ] && [ "$norm" != "/" ]; do
-        norm="${norm%/}"
-    done
-
-    if [ "$norm" = "/" ]; then
-        xmg_error "卸载安全拦截: 禁止对根目录 '/' 执行卸载"
-        return 1
-    fi
-
-    if [ "${#norm}" -le 3 ]; then
-        xmg_error "卸载安全拦截: 路径过短 (${#norm} 字符): '$target'"
-        return 1
-    fi
-
-    if _xmg_uninstall_is_forbidden_dir "$norm"; then
-        xmg_error "卸载安全拦截: 严格禁止卸载系统目录: '$norm'"
-        return 1
-    fi
-
-    # 注意：目录特征校验不能放在这里 —— 卸载过程中 bin/lib 会被逐步清理，
-    # 中途再次调用本函数时会误判为「非 XMG 目录」。特征校验下沉到
-    # xmg_uninstall_remove_xmg_home（真正 rm -rf 之前那一刻）。
+    local target="${1-${XMG_HOME:-}}" raw_norm="" norm="" real=""
+    case "$target" in /*) ;; *) xmg_error "卸载安全拦截: XMG_HOME 必须是绝对路径"; return 1 ;; esac
+    [ -n "$target" ] || { xmg_error "卸载安全拦截: XMG_HOME 为空"; return 1; }
+    raw_norm="$target"
+    while [ "${raw_norm: -1}" = "/" ] && [ "$raw_norm" != "/" ]; do raw_norm="${raw_norm%/}"; done
+    [ "$raw_norm" != "/" ] || { xmg_error "卸载安全拦截: 禁止对根目录执行卸载"; return 1; }
+    [ "${#raw_norm}" -gt 3 ] || { xmg_error "卸载安全拦截: 路径过短: $target"; return 1; }
+    _xmg_uninstall_is_forbidden_dir "$raw_norm" && { xmg_error "卸载安全拦截: 禁止系统目录: $raw_norm"; return 1; }
+    [ ! -L "$raw_norm" ] || { xmg_error "卸载安全拦截: 安装根目录不能是符号链接"; return 1; }
+    real="$(readlink -f -- "$raw_norm" 2>/dev/null)" || { xmg_error "卸载安全拦截: 无法规范化路径: $target"; return 1; }
+    [ -n "$real" ] && [ -d "$real" ] || { xmg_error "卸载安全拦截: 安装根目录不存在: $target"; return 1; }
+    norm="$real"
+    while [ "${norm: -1}" = "/" ] && [ "$norm" != "/" ]; do norm="${norm%/}"; done
+    _xmg_uninstall_is_forbidden_dir "$norm" && { xmg_error "卸载安全拦截: 禁止系统目录: $norm"; return 1; }
     return 0
 }
 
+# 安装标记必须同时证明这是 XMG 目录，而不是仅凭可配置路径删除任意目录。
+xmg_uninstall_has_install_marker() {
+    local home="${1:-${XMG_HOME:-}}"
+    [ -n "$home" ] && [ -d "$home" ] && [ -f "$home/xmg.files" ] && [ -f "$home/lib/common.sh" ] || return 1
+    grep -Fxq xmg "$home/xmg.files" && grep -Fxq lib/common.sh "$home/xmg.files" && grep -Fxq xmg.files "$home/xmg.files"
+}
+
+# KEEP_BACKUPS 只能保留 XMG_HOME/backups，拒绝外部目录、软链接和路径穿越。
+_xmg_uninstall_validate_backup_dir() {
+    local home="${XMG_HOME:-}" backup="${XMG_BACKUP_DIR:-}" home_real="" backup_real=""
+    [ -n "$home" ] && [ -n "$backup" ] || return 1
+    [ -d "$home" ] && [ ! -L "$home" ] || return 1
+    [ -d "$backup" ] && [ ! -L "$backup" ] || return 1
+    home_real="$(readlink -f -- "$home" 2>/dev/null)" || return 1
+    backup_real="$(readlink -f -- "$backup" 2>/dev/null)" || return 1
+    [ -n "$home_real" ] && [ -n "$backup_real" ] || return 1
+    [ "$backup_real" = "${home_real%/}/backups" ] || return 1
+    return 0
+}
+_xmg_uninstall_validate_command_link() {
+    local link="${XMG_LINK:-/usr/local/bin/xmg}" target="" expected=""
+    [ -e "$link" ] || [ -L "$link" ] || return 0
+    [ -L "$link" ] || { xmg_error "拒绝卸载不属于 XMG 的普通命令文件: $link"; return 1; }
+    target="$(readlink -f -- "$link" 2>/dev/null)" || return 1
+    expected="$(readlink -f -- "${XMG_BIN:-$XMG_HOME/bin/xmg}" 2>/dev/null)" || return 1
+    [ -n "$target" ] && [ "$target" = "$expected" ] || { xmg_error "命令入口不属于当前安装，拒绝删除: $link"; return 1; }
+}
 # ===== 进程与服务清理 =====
 xmg_uninstall_kill_residues() {
     xmg_info "正在清理残留后台进程..."
@@ -168,30 +138,24 @@ xmg_uninstall_stop_services() {
 # ===== 文件与目录清理 =====
 xmg_uninstall_remove_command_link() {
     local link="${XMG_LINK:-/usr/local/bin/xmg}"
-    if [ -L "$link" ] || [ -e "$link" ]; then
-        rm -f "$link" && xmg_info "已删除命令入口: $link" || xmg_warn "删除命令入口失败: $link"
+    _xmg_uninstall_validate_command_link || return 1
+    if [ -e "$link" ] || [ -L "$link" ]; then
+        if rm -f -- "$link"; then xmg_info "已删除命令入口: $link"; else local rc=$?; xmg_error "删除命令入口失败: $link"; return "$rc"; fi
     else
         xmg_info "命令入口不存在，跳过: $link"
     fi
+    return 0
 }
 
 xmg_uninstall_remove_xmg_home() {
     xmg_uninstall_check_safe_home "${XMG_HOME:-}" || return 1
     if [ -d "$XMG_HOME" ]; then
-        # 最后一道保险：目录必须带 XMG 特征，避免 XMG_HOME 被误设/注入后删掉别人的数据。
-        # 注意不能 return 1：入口是 set -Eeuo pipefail，非 0 会截断整个卸载，
-        # 把 systemd drop-in、OpenRC 脚本、挂在 INPUT 上的 DROP 链全部留在机器上，
-        # 而命令入口已经删了 —— 用户既回不去也清不干净。这里只跳过主目录。
-        if [ ! -d "$XMG_HOME/lib" ] && [ ! -x "$XMG_HOME/bin/xmg" ] && [ ! -f "$XMG_HOME/xmg.files" ]; then
-            xmg_warn "跳过主目录删除: $XMG_HOME 不像 XMG 安装目录（缺少 lib/、bin/xmg 或 xmg.files）"
-            xmg_warn "请确认 XMG_HOME 是否被误设；其余组件（服务、防火墙、命令入口）将继续清理"
-            return 0
-        fi
+        xmg_uninstall_has_install_marker "$XMG_HOME" || { xmg_error "拒绝删除缺少有效安装标记的目录: $XMG_HOME"; return 1; }
         xmg_info "正在删除 XMG 统一目录: $XMG_HOME"
-        rm -rf "$XMG_HOME" && xmg_info "已删除: $XMG_HOME" || xmg_warn "删除 $XMG_HOME 失败"
-    else
-        xmg_info "$XMG_HOME 不存在，跳过"
+        if rm -rf -- "$XMG_HOME"; then xmg_info "已删除: $XMG_HOME"; return 0; else local rc=$?; xmg_error "删除 $XMG_HOME 失败"; return "$rc"; fi
     fi
+    xmg_info "$XMG_HOME 不存在，跳过"
+    return 0
 }
 
 xmg_uninstall_cleanup_systemd_artifacts() {
@@ -202,7 +166,8 @@ xmg_uninstall_cleanup_systemd_artifacts() {
     local f=""
     for f in "${dropin_dir}/xmg.conf" "${dropin_dir}/20-xmg.conf"; do
         if [ -f "$f" ]; then
-            rm -f "$f" 2>/dev/null && xmg_info "已清理 drop-in 覆盖: $f" || true
+            rm -f "$f" 2>/dev/null || { xmg_error "删除 systemd drop-in 失败: $f"; return 1; }
+            xmg_info "已清理 drop-in 覆盖: $f"
         fi
     done
 
@@ -216,10 +181,12 @@ xmg_uninstall_cleanup_systemd_artifacts() {
         svc_path="${sys_dir}/${svc_name}.service"
         svc_wants="${sys_dir}/multi-user.target.wants/${svc_name}.service"
         if [ -L "$svc_wants" ] || [ -e "$svc_wants" ]; then
-            rm -f "$svc_wants" 2>/dev/null && xmg_info "已清理 ${svc_name} 自启软链接" || true
+            rm -f "$svc_wants" 2>/dev/null || { xmg_error "删除 ${svc_name} 自启软链接失败: $svc_wants"; return 1; }
+            xmg_info "已清理 ${svc_name} 自启软链接"
         fi
         if [ -f "$svc_path" ] || [ -L "$svc_path" ]; then
-            rm -f "$svc_path" 2>/dev/null && xmg_info "已清理 ${svc_name} 服务单元" || true
+            rm -f "$svc_path" 2>/dev/null || { xmg_error "删除 ${svc_name} 服务单元失败: $svc_path"; return 1; }
+            xmg_info "已清理 ${svc_name} 服务单元"
         fi
     done
 
@@ -249,7 +216,8 @@ xmg_uninstall_cleanup_tune_artifacts() {
 
     for f in "${files[@]}"; do
         if [ -f "$f" ]; then
-            rm -f "$f" 2>/dev/null && xmg_info "已清理调优文件: $f" || true
+            rm -f "$f" 2>/dev/null || { xmg_error "删除调优文件失败: $f"; return 1; }
+            xmg_info "已清理调优文件: $f"
             rmdir "$(dirname "$f")" 2>/dev/null || true
         fi
     done
@@ -357,23 +325,25 @@ xmg_uninstall_cleanup_openrc_artifacts() {
 
     for f in "$initd/xmg-firewall" "$initd/xmg-warp"; do
         if [ -e "$f" ]; then
-            rm -f "$f" 2>/dev/null && xmg_info "已清理 OpenRC 服务脚本: $f" || true
+            rm -f "$f" 2>/dev/null || { xmg_error "删除 OpenRC 服务脚本失败: $f"; return 1; }
+            xmg_info "已清理 OpenRC 服务脚本: $f"
         fi
     done
 
     # xray 的 init 脚本仅在确认为 XMG 生成时才删除（含 XMG 标记）
     if [ -f "$initd/xray" ] && grep -q "XMG 管理的 Xray OpenRC 服务脚本" "$initd/xray" 2>/dev/null; then
         xmg_svc_disable xray >/dev/null 2>&1 || true
-        rm -f "$initd/xray" 2>/dev/null && xmg_info "已清理 OpenRC 服务脚本: $initd/xray" || true
+        rm -f "$initd/xray" 2>/dev/null || { xmg_error "删除 Xray OpenRC 服务脚本失败: $initd/xray"; return 1; }
+        xmg_info "已清理 OpenRC 服务脚本: $initd/xray"
     fi
 
-    rm -f /run/xray.pid 2>/dev/null || true
+    rm -f /run/xray.pid 2>/dev/null || { xmg_error "删除 Xray pid 文件失败: /run/xray.pid"; return 1; }
 }
 
 # ===== CLI 入口与卸载主流程 =====
 xmg_uninstall_cli() {
-    local auto_yes=0
-    local arg=""
+    local auto_yes=0 home_real="" backup_real=""
+    local arg="" ans=""
 
     for arg in "$@"; do
         case "$arg" in
@@ -383,10 +353,25 @@ xmg_uninstall_cli() {
         esac
     done
 
+    xmg_require_root || return $?
+
     # 危险路径预检阻断
     if ! xmg_uninstall_check_safe_home "${XMG_HOME:-}"; then
         return 1
     fi
+    home_real="$(readlink -f -- "${XMG_HOME:-}" 2>/dev/null)" || return 1
+    [ -n "$home_real" ] || return 1
+
+    if ! xmg_uninstall_has_install_marker "$home_real"; then
+        xmg_error "卸载安全拦截: 缺少有效 XMG 安装标记，拒绝卸载"
+        return 1
+    fi
+    case "${XMG_UNINSTALL_KEEP_BACKUPS:-0}" in
+        0) ;;
+        1) _xmg_uninstall_validate_backup_dir || { xmg_error "KEEP_BACKUPS 仅允许保留安装根目录内的真实 backups 目录"; return 1; } ;;
+        *) xmg_error "卸载安全拦截: KEEP_BACKUPS 只接受 0 或 1"; return 1 ;;
+    esac
+    _xmg_uninstall_validate_command_link || return 1
 
     if [ "$auto_yes" -ne 1 ]; then
         if declare -F xmg_confirm >/dev/null 2>&1; then
@@ -408,27 +393,24 @@ xmg_uninstall_cli() {
     xmg_uninstall_stop_services
 
     # 2. 清理命令入口软链接
-    xmg_uninstall_remove_command_link
+    xmg_uninstall_remove_command_link || return $?
 
     # 3. 清理 XMG 自治主目录
-    if [ "$XMG_UNINSTALL_KEEP_BACKUPS" = "1" ] && [ -n "${XMG_BACKUP_DIR:-}" ] && [ -d "$XMG_BACKUP_DIR" ]; then
+    if [ "$XMG_UNINSTALL_KEEP_BACKUPS" = "1" ]; then
         xmg_info "保留备份目录: $XMG_BACKUP_DIR"
-        local dir=""
-        for dir in "${XMG_BIN_DIR:-}" "${XMG_LIB_DIR:-}" "${XMG_ETC_DIR:-}" "${XMG_RUN_DIR:-}" "${XMG_LOG_DIR:-}" "${XMG_XRAY_DIR:-}"; do
-            if [ -n "$dir" ] && [ -d "$dir" ]; then
-                rm -rf "$dir" 2>/dev/null || true
-            fi
+        local _item="" _backup_entry=""
+        backup_real="$(readlink -f -- "$XMG_BACKUP_DIR" 2>/dev/null)" || return 1
+        _backup_entry="$backup_real"
+        for _item in "$home_real"/* "$home_real"/.[!.]* "$home_real"/..?*; do
+            [ -e "$_item" ] || [ -L "$_item" ] || continue
+            [ "$_item" = "$_backup_entry" ] && continue
+            rm -rf -- "$_item" || {
+                xmg_error "保留备份时清理失败: $_item"
+                return 1
+            }
         done
-        if [ -d "${XMG_HOME:-}" ]; then
-            local _item="" _bkp_norm="${XMG_BACKUP_DIR%/}"
-            for _item in "$XMG_HOME"/* "$XMG_HOME"/.[!.]* "$XMG_HOME"/..?*; do
-                [ -e "$_item" ] || [ -L "$_item" ] || continue
-                [ "${_item%/}" = "$_bkp_norm" ] && continue
-                rm -rf -- "$_item" 2>/dev/null || true
-            done
-        fi
     else
-        xmg_uninstall_remove_xmg_home
+        xmg_uninstall_remove_xmg_home || return $?
     fi
 
     # 4. 清理 drop-in 与 warp 专属服务单元

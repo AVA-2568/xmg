@@ -198,6 +198,20 @@ _xmg_render_norm_int() {
     printf '%s' "$val"
 }
 
+# 严格规范化 WireGuard reserved，拒绝把任意文本拼入 --argjson/纯 Bash JSON.
+_xmg_render_normalize_reserved() {
+    local raw="${1:-}" a="" b="" c="" extra=""
+    raw="${raw#[}"; raw="${raw%]}"
+    raw="${raw//$'\t'/}"; raw="${raw//$'\n'/}"; raw="${raw//$'\r'/}"; raw="${raw// /}"
+    IFS=',' read -r a b c extra <<< "$raw"
+    if [[ "$a" =~ ^[0-9]+$ ]] && [[ "$b" =~ ^[0-9]+$ ]] && [[ "$c" =~ ^[0-9]+$ ]] && [ -z "$extra" ] &&
+       [ "$a" -le 255 ] && [ "$b" -le 255 ] && [ "$c" -le 255 ]; then
+        printf '[%d, %d, %d]' "$((10#$a))" "$((10#$b))" "$((10#$c))"
+    else
+        printf '[0, 0, 0]'
+    fi
+}
+
 # ===== DNS 服务器列表（按宿主机可用协议族下发）=====
 #   双栈 / 探测失败（未知） -> IPv4 主 + IPv6 备，v4 被阻断时仍有退路
 #   纯 IPv6                -> 仅 IPv6
@@ -205,27 +219,27 @@ _xmg_render_norm_int() {
 # 注意：https+local:// 属于 DOHL 本地模式，按 Xray 官方文档不进入路由系统，
 #       即 DNS 查询永远走直连，不会经过 WARP 隧道。
 _xmg_render_dns_servers_json() {
-    local v4_ok=0 v6_ok=0
-    local out=""
-    local sep=""
-
+    local v4_ok=0 v6_ok=0 out="" sep=""
+    local nat64="${XMG_NET_NAT64:-0}" warp_enabled="0"
+    if declare -p XMG_STATE >/dev/null 2>&1; then
+        warp_enabled="${XMG_STATE[WARP_ENABLED]:-0}"
+    else
+        warp_enabled="$(_xmg_render_get_val WARP_ENABLED 0)"
+    fi
     [ "${XMG_NET_IPV4:-}" = "1" ] && v4_ok=1
     [ "${XMG_NET_IPV6:-}" = "1" ] && v6_ok=1
-    if [ "$v4_ok" -eq 0 ] && [ "$v6_ok" -eq 0 ]; then
-        v4_ok=1
-        v6_ok=1
+    if [ "$v4_ok" -eq 0 ] && [ "$v6_ok" -eq 0 ]; then v4_ok=1; v6_ok=1; fi
+    # 纯 IPv6 + NAT64 优先本机解析器，让 DNS64 合成 64:ff9b::/96。
+    if [ "$v4_ok" -eq 0 ] && [ "$v6_ok" -eq 1 ] && [ "$nat64" = "1" ] && [ "$warp_enabled" != "1" ]; then
+        out='"localhost"'; sep=', '
     fi
-
     if [ "$v4_ok" -eq 1 ]; then
-        out='"https+local://1.1.1.1/dns-query", "https+local://8.8.8.8/dns-query"'
-        sep=', '
+        out="${out}${sep}\"https+local://1.1.1.1/dns-query\", \"https+local://8.8.8.8/dns-query\""; sep=', '
     fi
     if [ "$v6_ok" -eq 1 ]; then
-        out="${out}${sep}\"https+local://[2606:4700:4700::1111]/dns-query\", \"https+local://[2001:4860:4860::8888]/dns-query\""
-        sep=', '
+        out="${out}${sep}\"https+local://[2606:4700:4700::1111]/dns-query\", \"https+local://[2001:4860:4860::8888]/dns-query\""; sep=', '
     fi
-    out="${out}${sep}\"localhost\""
-
+    if [[ ",${out}," != *',"localhost",'* ]]; then out="${out}${sep}\"localhost\""; fi
     printf '[%s]' "$out"
 }
 
@@ -254,7 +268,7 @@ _xmg_render_recover_warp_privkey() {
                 pk="${BASH_REMATCH[1]}"
                 break
             fi
-        done < "$acc_f"
+        done < <(cat "$acc_f"; printf '\n')
     fi
     [ -n "$pk" ] || return 1
     printf '%s\n' "$pk"
@@ -304,7 +318,7 @@ _xmg_warp_tunnel_profile() {
 #   Xray 引用 geosite: 标签时，启动阶段要按标签逐个扫描整个 dat 文件；常驻内存
 #   只保留被引用标签的 matcher（增量约 1~3MB），但 11MB 级全量包在 80~215MB 机型
 #   上会挤压 Xray 原本 20~35MB 的 RSS，进而触发 GOMEMLIMIT 抖动。
-#   因此默认只取 v2fly 的 dlc.dat（约 2.4MB），低内存机型直接回落到硬编码域名。
+#   仅使用经 SHA256 校验的 XTLS 官方 geosite.dat；低内存机型使用内置域名。
 XMG_WARP_GEOSITE_FILE="${XMG_WARP_GEOSITE_FILE:-${XMG_XRAY_ASSET_DIR:-/usr/local/share/xray}/geosite.dat}"
 
 # 档位 -> geosite 标签集合。标签越少，启动扫描次数与 matcher 内存越小。
@@ -624,8 +638,9 @@ _xmg_render_json_str_array() {
     local item="" esc="" out="" first=1
     local oldifs="$IFS"
 
-    IFS=','
-    for item in $raw; do
+    local -a items=()
+    IFS=',' read -r -a items <<< "$raw"
+    for item in "${items[@]}"; do
         item="${item#"${item%%[![:space:]]*}"}"
         item="${item%"${item##*[![:space:]]}"}"
         [ -n "$item" ] || continue
@@ -673,7 +688,6 @@ _xmg_render_reality_inbound_json() {
     printf '        "users": [\n'
     printf '          {\n'
     printf '            "id": "%s",\n' "$esc_uuid"
-    printf '            "flow": "",\n'
     printf '            "level": 0\n'
     printf '          }\n'
     printf '        ],\n'
@@ -706,6 +720,61 @@ _xmg_render_reality_inbound_json() {
     printf '    }'
 }
 
+# WireGuard endpoint 归一化：显式 IPv6 使用 [host]:port；裸 IPv6 始终视为无端口地址。
+# 纯 IPv4 主机无法连接 IPv6 endpoint，改用官方 IPv4 Anycast 并保留端口。
+_xmg_render_normalize_warp_endpoint() {
+    local endpoint="${1:-}" ipv6_only="${2:-false}" net_ipv4="${3:-}" net_ipv6="${4:-}"
+    local host="" port="2408" host_is_v6=0 ipv4_only=0
+    [[ "$net_ipv4" = 1 && "$net_ipv6" = 0 ]] && ipv4_only=1
+
+    if [[ "$endpoint" =~ ^\[([^]]+)\](:([0-9]+))?$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        [ -n "${BASH_REMATCH[3]:-}" ] && port="${BASH_REMATCH[3]}"
+        if declare -F _xmg_is_ipv6 >/dev/null 2>&1 && _xmg_is_ipv6 "$host"; then
+            host_is_v6=1
+        fi
+    elif declare -F _xmg_is_ipv6 >/dev/null 2>&1 && _xmg_is_ipv6 "$endpoint"; then
+        host="$endpoint"
+        host_is_v6=1
+    elif [[ "$endpoint" =~ ^([^:]+):([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    elif [[ "$endpoint" =~ ^(.+):([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+        if declare -F _xmg_is_ipv6 >/dev/null 2>&1 && _xmg_is_ipv6 "$host"; then
+            host_is_v6=1
+        fi
+    else
+        host="$endpoint"
+    fi
+
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -gt 0 ] && [ "$port" -le 65535 ] || port=2408
+    if [ -z "$host" ] || [ "$host" = engage.cloudflareclient.com ]; then
+        if [ "$ipv6_only" = true ]; then
+            host="2606:4700:d0::a29f:c001"
+            host_is_v6=1
+        else
+            host="162.159.192.1"
+            host_is_v6=0
+        fi
+    fi
+    if [ "$ipv4_only" -eq 1 ] && [ "$host_is_v6" -eq 1 ]; then
+        host="162.159.192.1"
+        host_is_v6=0
+    elif [ "$ipv6_only" = true ] && [ "$host_is_v6" -eq 0 ] \
+         && { [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$host" = engage.cloudflareclient.com ]; }; then
+        host="2606:4700:d0::a29f:c001"
+        host_is_v6=1
+    fi
+
+    if [ "$host_is_v6" -eq 1 ]; then
+        printf '[%s]:%s' "$host" "$port"
+    else
+        printf '%s:%s' "$host" "$port"
+    fi
+}
+
 # ===== 纯 Bash 零依赖内建渲染引擎 =====
 _xmg_render_config_bash() {
     local socks_on="$1" vless_on="$2"
@@ -718,7 +787,7 @@ _xmg_render_config_bash() {
     local warp_endpoint="${21:-$(_xmg_render_get_val WARP_ENDPOINT "")}"
     local warp_privkey="${22:-$(_xmg_render_get_val WARP_PRIVATE_KEY "")}"
     local warp_pubkey="${23:-$(_xmg_render_get_val WARP_PUBLIC_KEY "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=")}"
-    local warp_v4="${24:-$(_xmg_render_get_val WARP_IPV4 "172.16.0.2")}"
+    local warp_v4="${24:-$(_xmg_render_get_val WARP_IPV4 "")}"
     local warp_v6="${25:-$(_xmg_render_get_val WARP_IPV6 "")}"
     local warp_reserved="${26:-$(_xmg_render_get_val WARP_RESERVED "[0,0,0]")}"
 
@@ -735,6 +804,25 @@ _xmg_render_config_bash() {
     [ -n "$vless_path" ] || vless_path="/"
     [ -n "$vless_mode" ] || vless_mode="auto"
     [ -n "$socks_udp_bool" ] || socks_udp_bool=false
+    if [ "$is_ipv6_only" = "true" ]; then
+        [ "$socks_listen" = "0.0.0.0" ] && socks_listen="::"
+        [ "$vless_listen" = "0.0.0.0" ] && vless_listen="::"
+    fi
+
+    local vless_decryption ss_on ss_listen ss_port ss_method ss_password
+    vless_decryption="$(_xmg_render_get_val PROXY_VLESS_DECRYPTION '')"
+    ss_on="$(_xmg_render_get_val PROXY_SS2022_ENABLED 0)"
+    ss_listen="$(_xmg_render_get_val PROXY_SS2022_LISTEN "$default_listen")"
+    ss_port="$(_xmg_render_get_val PROXY_SS2022_PORT 8388)"
+    ss_method="$(_xmg_render_get_val PROXY_SS2022_METHOD 2022-blake3-aes-128-gcm)"
+    ss_password="$(_xmg_render_get_val PROXY_SS2022_PASSWORD '')"
+    if [ "$vless_on" = "1" ] && { [ -z "$vless_decryption" ] || [ "$vless_decryption" = "none" ]; }; then
+        vless_on=0
+    fi
+    [ -n "$ss_listen" ] || ss_listen="$default_listen"
+    [ "$is_ipv6_only" = "true" ] && [ "$ss_listen" = "0.0.0.0" ] && ss_listen="::"
+    ss_port="$(_xmg_render_norm_int "$ss_port" 8388 1 65535)"
+
 
     # REALITY 参数（VLESS + XHTTP + REALITY，无需证书）
     local reality_on reality_listen reality_port reality_uuid reality_path reality_mode
@@ -748,6 +836,9 @@ _xmg_render_config_bash() {
     reality_dest="$(_xmg_render_get_val PROXY_REALITY_DEST "mirrors.ocf.berkeley.edu:443")"
     reality_sni="$(_xmg_render_get_val PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
     reality_pk="$(_xmg_render_get_val PROXY_REALITY_PRIVATE_KEY "")"
+    reality_pk="${reality_pk//+/-}"
+    reality_pk="${reality_pk//\//_}"
+    reality_pk="${reality_pk%=}"
     reality_sid="$(_xmg_render_get_val PROXY_REALITY_SHORT_ID "")"
 
     [ -n "$reality_listen" ] || reality_listen="$default_listen"
@@ -772,45 +863,19 @@ _xmg_render_config_bash() {
         fi
     fi
     [ -n "$warp_mode" ] || warp_mode="global"
-    if [ "$is_ipv6_only" = "true" ]; then
-        if [ -z "$warp_endpoint" ] || [[ "$warp_endpoint" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?$ ]] || [[ "$warp_endpoint" == engage.cloudflareclient.com:* ]]; then
-            warp_endpoint="[2606:4700:d0::a29f:c001]:2408"
-        fi
-    else
-        if [ -z "$warp_endpoint" ] || [[ "$warp_endpoint" == engage.cloudflareclient.com:* ]]; then
-            local _we_port="${warp_endpoint##*:}"
-            [[ "$_we_port" =~ ^[0-9]+$ ]] && [ "$_we_port" -gt 0 ] || _we_port="2408"
-            warp_endpoint="162.159.192.1:${_we_port}"
-        fi
-    fi
-    if [[ "$warp_endpoint" =~ :0$ ]]; then
-        warp_endpoint="${warp_endpoint%:0}:2408"
-    fi
-    if [ "$is_ipv6_only" = "true" ] && [[ "$warp_endpoint" != \[* ]] && [[ "$warp_endpoint" == *:* ]]; then
-        local _ep_last="${warp_endpoint##*:}" _ep_head="${warp_endpoint%:*}"
-        if [[ "$_ep_last" =~ ^[0-9]+$ ]] && [[ "$_ep_head" == *:* ]]; then
-            warp_endpoint="[${_ep_head}]:${_ep_last}"
-        fi
-    fi
+    warp_endpoint="$(_xmg_render_normalize_warp_endpoint "$warp_endpoint" "$is_ipv6_only" "${XMG_NET_IPV4:-}" "${XMG_NET_IPV6:-}")"
     [ -n "$warp_pubkey" ] || warp_pubkey="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-    [ -n "$warp_v4" ] || warp_v4="172.16.0.2"
-    [[ "$warp_v4" == */* ]] || warp_v4="${warp_v4}/32"
+    # 仅当账号没有提供任何地址族时使用旧版 IPv4 默认值；纯 IPv6 账号不得伪造 IPv4。
+    if [ -z "$warp_v4" ] && [ -z "$warp_v6" ]; then warp_v4="172.16.0.2"; fi
+    [[ -z "$warp_v4" || "$warp_v4" == */* ]] || warp_v4="${warp_v4}/32"
     if [ -n "$warp_v6" ] && [[ "$warp_v6" != */* ]]; then
         warp_v6="${warp_v6}/128"
     fi
-    if [ -z "$warp_reserved" ] || [ "$warp_reserved" = "null" ]; then
-        warp_reserved="[0, 0, 0]"
-    elif [[ ! "$warp_reserved" =~ ^\[.*\]$ ]]; then
-        local _clean_res="${warp_reserved//[[:space:]]/,}"
-        while [[ "$_clean_res" =~ ,, ]]; do _clean_res="${_clean_res//,,/,}"; done
-        _clean_res="${_clean_res#,}"
-        _clean_res="${_clean_res%,}"
-        warp_reserved="[$_clean_res]"
-    fi
+    warp_reserved="$(_xmg_render_normalize_reserved "$warp_reserved")"
 
     local esc_error_log esc_socks_listen esc_socks_user esc_socks_pass
-    local esc_vless_listen esc_vless_domain esc_vless_uuid esc_vless_path esc_vless_mode esc_vless_cert_file esc_vless_key_file
-    local esc_warp_privkey esc_warp_pubkey esc_warp_endpoint
+    local esc_vless_listen esc_vless_domain esc_vless_uuid esc_vless_path esc_vless_mode esc_vless_cert_file esc_vless_key_file esc_vless_decryption esc_ss_listen esc_ss_password
+    local esc_warp_privkey esc_warp_pubkey esc_warp_endpoint esc_ss_method
 
     _xmg_json_escape_into esc_error_log "$error_log"
     _xmg_json_escape_into esc_socks_listen "$socks_listen"
@@ -823,6 +888,10 @@ _xmg_render_config_bash() {
     _xmg_json_escape_into esc_vless_mode "$vless_mode"
     _xmg_json_escape_into esc_vless_cert_file "$vless_cert_file"
     _xmg_json_escape_into esc_vless_key_file "$vless_key_file"
+    _xmg_json_escape_into esc_vless_decryption "$vless_decryption"
+    _xmg_json_escape_into esc_ss_listen "$ss_listen"
+    _xmg_json_escape_into esc_ss_method "$ss_method"
+    _xmg_json_escape_into esc_ss_password "$ss_password"
     _xmg_json_escape_into esc_warp_privkey "$warp_privkey"
     _xmg_json_escape_into esc_warp_pubkey "$warp_pubkey"
     _xmg_json_escape_into esc_warp_endpoint "$warp_endpoint"
@@ -874,7 +943,7 @@ _xmg_render_config_bash() {
     printf '    }\n'
     printf '  },\n'
 
-    if [ "$socks_on" != "1" ] && [ "$vless_on" != "1" ] && [ "$reality_on" != "1" ]; then
+    if [ "$socks_on" != "1" ] && [ "$vless_on" != "1" ] && [ "$reality_on" != "1" ] && [ "$ss_on" != "1" ]; then
         printf '  "inbounds": [],\n'
     else
         printf '  "inbounds": [\n'
@@ -914,10 +983,13 @@ _xmg_render_config_bash() {
             printf '        "users": [\n'
             printf '          {\n'
             printf '            "id": "%s",\n' "$esc_vless_uuid"
+            if [ -n "$vless_decryption" ] && [ "$vless_decryption" != "none" ]; then
+                printf '            "flow": "xtls-rprx-vision",\n'
+            fi
             printf '            "level": 0\n'
             printf '          }\n'
             printf '        ],\n'
-            printf '        "decryption": "none"\n'
+            printf '        "decryption": "%s"\n' "$esc_vless_decryption"
             printf '      },\n'
             printf '      "streamSettings": {\n'
             printf '        "network": "xhttp",\n'
@@ -953,6 +1025,18 @@ _xmg_render_config_bash() {
             need_comma=1
         fi
 
+        if [ "$ss_on" = "1" ]; then
+            [ "$need_comma" -eq 1 ] && printf ',\n'
+            printf '    {\n'
+            printf '      "tag": "inbound-ss2022",\n'
+            printf '      "listen": "%s",\n' "$esc_ss_listen"
+            printf '      "port": %s,\n' "$ss_port"
+            printf '      "protocol": "shadowsocks",\n'
+            printf '      "settings": {"network": "tcp,udp", "method": "%s", "password": "%s"},\n' "$esc_ss_method" "$esc_ss_password"
+            printf '      "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}\n'
+            printf '    }'
+            need_comma=1
+        fi
         if [ "$reality_on" = "1" ]; then
             [ "$need_comma" -eq 1 ] && printf ',\n'
             _xmg_render_reality_inbound_json \
@@ -1001,10 +1085,19 @@ _xmg_render_config_bash() {
         else
             IFS='|' read -r warp_allowed warp_dns warp_strat <<< "$_wprof" || true
 
-            local warp_addr_json="\"$warp_v4\""
+            local esc_warp_v4="" esc_warp_v6="" warp_addr_json=""
+            if [ -n "$warp_v4" ]; then
+                _xmg_json_escape_into esc_warp_v4 "$warp_v4"
+                warp_addr_json="\"$esc_warp_v4\""
+            fi
             if [ -n "$warp_v6" ]; then
-                warp_addr_json="\"$warp_v4\",
-          \"$warp_v6\""
+                _xmg_json_escape_into esc_warp_v6 "$warp_v6"
+                if [ -n "$warp_addr_json" ]; then
+                    warp_addr_json="${warp_addr_json},
+          \"$esc_warp_v6\""
+                else
+                    warp_addr_json="\"$esc_warp_v6\""
+                fi
             fi
 
             warp_outbound='    {
@@ -1178,6 +1271,24 @@ xmg_render_config() {
     vless_mode="$(_xmg_render_get_val PROXY_VLESS_MODE "auto")"
     vless_cert_file="$(_xmg_render_get_val PROXY_VLESS_CERT_FILE "")"
     vless_key_file="$(_xmg_render_get_val PROXY_VLESS_KEY_FILE "")"
+    local vless_encryption=""
+    vless_encryption="$(_xmg_render_get_val PROXY_VLESS_ENCRYPTION "")"
+    vless_decryption="$(_xmg_render_get_val PROXY_VLESS_DECRYPTION "")"
+    if [ "$vless_on" = "1" ] && { [ -z "$vless_encryption" ] || [ -z "$vless_decryption" ] || [ "$vless_decryption" = "none" ]; }; then
+        xmg_warn "检测到旧版 VLESS+TLS 缺少有效加密密钥对；当前先不渲染 VLESS，请重新配置（xray vlessenc），其他协议不受影响。"
+        vless_on=0
+        vless_bool=false
+    fi
+
+    local ss_on ss_listen ss_port ss_method ss_password
+    ss_on="$(_xmg_render_get_val PROXY_SS2022_ENABLED 0)"
+    ss_listen="$(_xmg_render_get_val PROXY_SS2022_LISTEN "$default_listen")"
+    ss_port="$(_xmg_render_get_val PROXY_SS2022_PORT 8388)"
+    ss_method="$(_xmg_render_get_val PROXY_SS2022_METHOD 2022-blake3-aes-128-gcm)"
+    ss_password="$(_xmg_render_get_val PROXY_SS2022_PASSWORD "")"
+    [ -n "$ss_listen" ] || ss_listen="$default_listen"
+    [ "$is_ipv6_only" = "true" ] && [ "$ss_listen" = "0.0.0.0" ] && ss_listen="::"
+    ss_port="$(_xmg_render_norm_int "$ss_port" 8388 1 65535)"
 
     # 提取 REALITY 参数（与纯 Bash 引擎同一套兜底，保证两条渲染路径输出一致）
     local reality_on reality_listen reality_port reality_uuid reality_path reality_mode
@@ -1191,6 +1302,9 @@ xmg_render_config() {
     reality_dest="$(_xmg_render_get_val PROXY_REALITY_DEST "mirrors.ocf.berkeley.edu:443")"
     reality_sni="$(_xmg_render_get_val PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
     reality_pk="$(_xmg_render_get_val PROXY_REALITY_PRIVATE_KEY "")"
+    reality_pk="${reality_pk//+/-}"
+    reality_pk="${reality_pk//\//_}"
+    reality_pk="${reality_pk%=}"
     reality_sid="$(_xmg_render_get_val PROXY_REALITY_SHORT_ID "")"
 
     [ -n "$reality_listen" ] || reality_listen="$default_listen"
@@ -1237,7 +1351,7 @@ xmg_render_config() {
     warp_endpoint="$(_xmg_render_get_val WARP_ENDPOINT "")"
     warp_privkey="$(_xmg_render_get_val WARP_PRIVATE_KEY "")"
     warp_pubkey="$(_xmg_render_get_val WARP_PUBLIC_KEY "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=")"
-    warp_v4="$(_xmg_render_get_val WARP_IPV4 "172.16.0.2")"
+    warp_v4="$(_xmg_render_get_val WARP_IPV4 "")"
     warp_v6="$(_xmg_render_get_val WARP_IPV6 "")"
     warp_reserved="$(_xmg_render_get_val WARP_RESERVED "[0,0,0]")"
 
@@ -1250,49 +1364,23 @@ xmg_render_config() {
     local warp_bool=false
     [ "$warp_on" = "1" ] && warp_bool=true
     [ -n "$warp_mode" ] || warp_mode="global"
-
-    if [ "$is_ipv6_only" = "true" ]; then
-        if [ -z "$warp_endpoint" ] || [[ "$warp_endpoint" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?$ ]] || [[ "$warp_endpoint" == engage.cloudflareclient.com:* ]]; then
-            warp_endpoint="[2606:4700:d0::a29f:c001]:2408"
-        fi
-    else
-        if [ -z "$warp_endpoint" ] || [[ "$warp_endpoint" == engage.cloudflareclient.com:* ]]; then
-            local _we_port="${warp_endpoint##*:}"
-            [[ "$_we_port" =~ ^[0-9]+$ ]] && [ "$_we_port" -gt 0 ] || _we_port="2408"
-            warp_endpoint="162.159.192.1:${_we_port}"
-        fi
-    fi
-    if [[ "$warp_endpoint" =~ :0$ ]]; then
-        warp_endpoint="${warp_endpoint%:0}:2408"
-    fi
-    if [ "$is_ipv6_only" = "true" ] && [[ "$warp_endpoint" != \[* ]] && [[ "$warp_endpoint" == *:* ]]; then
-        local _ep_last="${warp_endpoint##*:}" _ep_head="${warp_endpoint%:*}"
-        if [[ "$_ep_last" =~ ^[0-9]+$ ]] && [[ "$_ep_head" == *:* ]]; then
-            warp_endpoint="[${_ep_head}]:${_ep_last}"
-        fi
-    fi
+    warp_endpoint="$(_xmg_render_normalize_warp_endpoint "$warp_endpoint" "$is_ipv6_only" "${XMG_NET_IPV4:-}" "${XMG_NET_IPV6:-}")"
     [ -n "$warp_pubkey" ] || warp_pubkey="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-    [ -n "$warp_v4" ] || warp_v4="172.16.0.2"
-    [[ "$warp_v4" == */* ]] || warp_v4="${warp_v4}/32"
+    # 仅当账号没有提供任何地址族时使用旧版 IPv4 默认值；纯 IPv6 账号不得伪造 IPv4。
+    if [ -z "$warp_v4" ] && [ -z "$warp_v6" ]; then warp_v4="172.16.0.2"; fi
+    [[ -z "$warp_v4" || "$warp_v4" == */* ]] || warp_v4="${warp_v4}/32"
     if [ -n "$warp_v6" ] && [[ "$warp_v6" != */* ]]; then
         warp_v6="${warp_v6}/128"
     fi
-    if [ -z "$warp_reserved" ] || [ "$warp_reserved" = "null" ]; then
-        warp_reserved="[0, 0, 0]"
-    elif [[ ! "$warp_reserved" =~ ^\[.*\]$ ]]; then
-        local _clean_res="${warp_reserved//[[:space:]]/,}"
-        while [[ "$_clean_res" =~ ,, ]]; do _clean_res="${_clean_res//,,/,}"; done
-        _clean_res="${_clean_res#,}"
-        _clean_res="${_clean_res%,}"
-        warp_reserved="[$_clean_res]"
-    fi
+    warp_reserved="$(_xmg_render_normalize_reserved "$warp_reserved")"
 
-    local warp_addr_json
+    local warp_addr_json="["
+    if [ -n "$warp_v4" ]; then warp_addr_json="${warp_addr_json}\"$(xmg_json_escape "$warp_v4")\""; fi
     if [ -n "$warp_v6" ]; then
-        warp_addr_json="[\"$warp_v4\", \"$warp_v6\"]"
-    else
-        warp_addr_json="[\"$warp_v4\"]"
+        [ "$warp_addr_json" = "[" ] || warp_addr_json="${warp_addr_json}, "
+        warp_addr_json="${warp_addr_json}\"$(xmg_json_escape "$warp_v6")\""
     fi
+    warp_addr_json="${warp_addr_json}]"
 
     # 单栈/双栈矩阵：allowedIPs / remoteDNS / targetStrategy 三者必须同源
     local _host_v6_only=0
@@ -1502,12 +1590,10 @@ xmg_render_config() {
       "protocol": "vless",
       "settings": {
         "users": [
-          {
-            "id": $vless_uuid,
-            "level": 0
-          }
+          {"id": $vless_uuid, "level": 0} +
+          (if $vless_decryption != "" and $vless_decryption != "none" then {"flow": "xtls-rprx-vision"} else {} end)
         ],
-        "decryption": "none"
+        "decryption": $vless_decryption
       },
       "streamSettings": {
         "network": "xhttp",
@@ -1541,6 +1627,18 @@ xmg_render_config() {
       }
     }
   ] else [] end) +
+  (if $ss_on then [{
+    "tag": "inbound-ss2022",
+    "listen": $ss_listen,
+    "port": ($ss_port | tonumber),
+    "protocol": "shadowsocks",
+    "settings": {"network": "tcp,udp", "method": $ss_method, "password": $ss_password},
+    "sniffing": {
+      "enabled": true,
+      "destOverride": ["http", "tls", "quic"],
+      "routeOnly": true
+    }
+  }] else [] end) +
   (if $reality_on then [$reality_inbound] else [] end)
 ) as $active_inbounds |
 .inbounds = $active_inbounds'
@@ -1602,6 +1700,12 @@ xmg_render_config() {
             --arg vless_mode "$vless_mode"
             --arg vless_cert_file "$vless_cert_file"
             --arg vless_key_file "$vless_key_file"
+            --arg vless_decryption "$vless_decryption"
+            --arg ss_listen "$ss_listen"
+            --arg ss_port "$ss_port"
+            --arg ss_method "$ss_method"
+            --arg ss_password "$ss_password"
+            --argjson ss_on "$([ "$ss_on" = "1" ] && printf true || printf false)"
             --argjson reality_on "$([ "$reality_on" = "1" ] && printf 'true' || printf 'false')"
             --argjson reality_inbound "$reality_json"
             --argjson warp_on "$warp_bool"

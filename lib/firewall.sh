@@ -144,8 +144,10 @@ xmg_firewall_is_ufw() {
 
 xmg_firewall_need_ufw() {
     if ! xmg_cmd_exists ufw; then
-        xmg_die "ufw 未安装，请先在菜单中执行「安装防火墙」。安装方式: $(xmg_pkg_hint ufw)"
+        xmg_error "ufw 未安装，请先在菜单中执行「安装防火墙」。安装方式: $(xmg_pkg_hint ufw)"
+        return 1
     fi
+    return 0
 }
 
 # 检查并纠偏 /etc/default/ufw 中的 IPV6=yes
@@ -281,6 +283,7 @@ xmg_fw_ipt_apply() {
     local fam=""
     local bin=""
     local ok=0
+    local fatal=0
     local port="" proto=""
 
     for fam in $(xmg_fw_families); do
@@ -295,8 +298,18 @@ xmg_fw_ipt_apply() {
         fi
 
         _xmg_fw_ipt_exec "$bin" -A "$XMG_FW_CHAIN" -i lo -j RETURN 2>/dev/null || true
-        if ! _xmg_fw_ipt_exec "$bin" -A "$XMG_FW_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null; then
-            _xmg_fw_ipt_exec "$bin" -A "$XMG_FW_CHAIN" -m state --state ESTABLISHED,RELATED -j RETURN 2>/dev/null || true
+        local state_ok=0
+        if _xmg_fw_ipt_exec "$bin" -A "$XMG_FW_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null; then
+            state_ok=1
+        elif _xmg_fw_ipt_exec "$bin" -A "$XMG_FW_CHAIN" -m state --state ESTABLISHED,RELATED -j RETURN 2>/dev/null; then
+            state_ok=1
+        fi
+        if [ "$enabled" -eq 1 ] && [ "$state_ok" -ne 1 ]; then
+            xmg_error "$bin 不支持 conntrack/state 状态回包匹配，已拒绝挂载默认 DROP 以避免阻断全部出站回包"
+            _xmg_fw_ipt_exec "$bin" -D INPUT -j "$XMG_FW_CHAIN" 2>/dev/null || true
+            _xmg_fw_ipt_exec "$bin" -F "$XMG_FW_CHAIN" 2>/dev/null || true
+            fatal=1
+            continue
         fi
 
         # IPv6 必需的最小控制面放通：
@@ -350,6 +363,7 @@ EOF
         ok=1
     done
 
+    [ "$fatal" -eq 0 ] || return 1
     [ "$ok" -eq 1 ] || return 1
     return 0
 }
@@ -450,7 +464,7 @@ xmg_firewall_install() {
 
 xmg_firewall_status() {
     if xmg_firewall_is_ufw; then
-        xmg_firewall_need_ufw
+        xmg_firewall_need_ufw || return 1
         ufw status verbose || true
         return 0
     fi
@@ -479,9 +493,37 @@ _xmg_fw_enabled_proxy_ports() {
     fi
 
     local name="" on="" port="" seen=" "
-    for name in SOCKS VLESS REALITY; do
+    for name in SOCKS VLESS REALITY SS2022; do
         on="$(xmg_state_get "PROXY_${name}_ENABLED" 0 2>/dev/null || printf 0)"
         [ "$on" = "1" ] || continue
+        port="$(xmg_state_get "PROXY_${name}_PORT" "" 2>/dev/null || true)"
+        case "$port" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || continue
+        case "$seen" in
+            *" $port "*) continue ;;
+        esac
+        seen="$seen$port "
+        printf '%s\n' "$port"
+    done
+    return 0
+}
+
+_xmg_fw_enabled_proxy_udp_ports() {
+    _xmg_fw_load_state || return 0
+    if declare -F xmg_state_load >/dev/null 2>&1; then
+        xmg_state_load >/dev/null 2>&1 || true
+    fi
+
+    local name="" on="" port="" seen=" " socks_udp="0"
+    for name in SOCKS SS2022; do
+        on="$(xmg_state_get "PROXY_${name}_ENABLED" 0 2>/dev/null || printf 0)"
+        [ "$on" = "1" ] || continue
+        if [ "$name" = "SOCKS" ]; then
+            socks_udp="$(xmg_state_get PROXY_SOCKS_UDP 0 2>/dev/null || printf 0)"
+            [ "$socks_udp" = "1" ] || continue
+        fi
         port="$(xmg_state_get "PROXY_${name}_PORT" "" 2>/dev/null || true)"
         case "$port" in
             ''|*[!0-9]*) continue ;;
@@ -537,20 +579,9 @@ xmg_firewall_missing_proxy_ports() {
     while IFS= read -r p; do
         [ -n "$p" ] && req_ports+=("${p}/tcp")
     done < <(_xmg_fw_enabled_proxy_ports 2>/dev/null)
-
-    if [ "$(xmg_state_get PROXY_SOCKS_ENABLED 0 2>/dev/null || printf 0)" = "1" ] && \
-       [ "$(xmg_state_get PROXY_SOCKS_UDP 0 2>/dev/null || printf 0)" = "1" ]; then
-        local sp=""
-        sp="$(xmg_state_get PROXY_SOCKS_PORT "" 2>/dev/null || true)"
-        case "$sp" in
-            ''|*[!0-9]*) ;;
-            *)
-                if [ "$sp" -ge 1 ] && [ "$sp" -le 65535 ]; then
-                    req_ports+=("${sp}/udp")
-                fi
-                ;;
-        esac
-    fi
+    while IFS= read -r p; do
+        [ -n "$p" ] && req_ports+=("${p}/udp")
+    done < <(_xmg_fw_enabled_proxy_udp_ports 2>/dev/null)
 
     [ "${#req_ports[@]}" -eq 0 ] && return 0
 
@@ -623,28 +654,26 @@ xmg_firewall_allow_basic() {
     esac
 
     # 代理入站端口（按 state 中已启用的方案补齐，避免开了防火墙就连不上）
-    local proxy_ports="" proxy_added="" socks_udp_on="0"
+    local proxy_ports="" proxy_udp_ports="" proxy_added=""
     _xmg_fw_load_state >/dev/null 2>&1 || true
     # 必须在父 shell 里加载一次：上面的端口枚举跑在 $( ) 子 shell，状态不会回传
     if declare -F xmg_state_load >/dev/null 2>&1; then
         xmg_state_load >/dev/null 2>&1 || true
     fi
     proxy_ports="$(_xmg_fw_enabled_proxy_ports 2>/dev/null || true)"
-    if declare -F xmg_state_get >/dev/null 2>&1; then
-        socks_udp_on="$(xmg_state_get PROXY_SOCKS_UDP 0 2>/dev/null || printf 0)"
-    fi
+    proxy_udp_ports="$(_xmg_fw_enabled_proxy_udp_ports 2>/dev/null || true)"
 
     if xmg_firewall_is_ufw; then
-        xmg_firewall_need_ufw
+        xmg_firewall_need_ufw || return 1
         xmg_firewall_fix_ipv6
 
-        ufw allow 22/tcp comment 'XMG SSH' || xmg_die "放行 22/tcp 失败"
-        ufw allow 80/tcp comment 'XMG HTTP' || xmg_die "放行 80/tcp 失败"
-        ufw allow 443/tcp comment 'XMG HTTPS' || xmg_die "放行 443/tcp 失败"
+        ufw allow 22/tcp comment 'XMG SSH' || { xmg_error "放行 22/tcp 失败"; return 1; }
+        ufw allow 80/tcp comment 'XMG HTTP' || { xmg_error "放行 80/tcp 失败"; return 1; }
+        ufw allow 443/tcp comment 'XMG HTTPS' || { xmg_error "放行 443/tcp 失败"; return 1; }
 
         if [ -n "$cur_ssh_port" ] && [ "$cur_ssh_port" -ne 22 ]; then
             ufw allow "${cur_ssh_port}/tcp" comment "XMG SSH ${cur_ssh_port}" \
-                || xmg_die "自适应放行自定义 SSH 端口 ${cur_ssh_port}/tcp 失败"
+                || { xmg_error "自适应放行自定义 SSH 端口 ${cur_ssh_port}/tcp 失败"; return 1; }
             xmg_info "检测到当前生效 SSH 端口为 ${cur_ssh_port}，已自适应放行 ${cur_ssh_port}/tcp 防锁死"
         fi
 
@@ -660,18 +689,12 @@ xmg_firewall_allow_basic() {
                 || xmg_warn "放行代理端口 ${p}/tcp 失败"
             proxy_added="$proxy_added ${p}/tcp"
         done
-        if [ "$socks_udp_on" = "1" ]; then
-            local sp=""
-            sp="$(xmg_state_get PROXY_SOCKS_PORT "" 2>/dev/null || true)"
-            case "$sp" in
-                ''|*[!0-9]*) ;;
-                *)
-                    ufw allow "${sp}/udp" comment 'XMG proxy UDP' \
-                        || xmg_warn "放行 SOCKS5 UDP 端口 ${sp}/udp 失败"
-                    proxy_added="$proxy_added ${sp}/udp"
-                    ;;
-            esac
-        fi
+        local pu=""
+        for pu in $proxy_udp_ports; do
+            ufw allow "${pu}/udp" comment 'XMG proxy UDP' \
+                || xmg_warn "放行代理 UDP 端口 ${pu}/udp 失败"
+            proxy_added="$proxy_added ${pu}/udp"
+        done
 
         xmg_info "已放行 22/tcp、80/tcp、443/tcp"
         if [ -n "$cur_ssh_port" ] && [ "$cur_ssh_port" != "22" ]; then
@@ -705,17 +728,11 @@ xmg_firewall_allow_basic() {
         xmg_fw_allow_add "$p2" tcp
         proxy_added="$proxy_added ${p2}/tcp"
     done
-    if [ "$socks_udp_on" = "1" ]; then
-        local sp2=""
-        sp2="$(xmg_state_get PROXY_SOCKS_PORT "" 2>/dev/null || true)"
-        case "$sp2" in
-            ''|*[!0-9]*) ;;
-            *)
-                xmg_fw_allow_add "$sp2" udp
-                proxy_added="$proxy_added ${sp2}/udp"
-                ;;
-        esac
-    fi
+    local pu2=""
+    for pu2 in $proxy_udp_ports; do
+        xmg_fw_allow_add "$pu2" udp
+        proxy_added="$proxy_added ${pu2}/udp"
+    done
 
     xmg_fw_ipt_apply || xmg_error "iptables 规则应用失败，请检查内核模块"
     xmg_info "已放行 22/tcp、80/tcp、443/tcp（写入 $XMG_FW_ALLOW_FILE）"
@@ -769,16 +786,39 @@ xmg_firewall_allow_custom_port() {
     esac
 
     if xmg_firewall_is_ufw; then
-        xmg_firewall_need_ufw
+        xmg_firewall_need_ufw || return 1
         ufw allow "${port}/${proto}" comment "XMG custom ${port}/${proto}" \
-            || xmg_die "放行 ${port}/${proto} 失败"
+            || { xmg_error "放行 ${port}/${proto} 失败"; return 1; }
     else
         xmg_fw_ipt_ensure_tools || return 1
-        xmg_fw_allow_add "$port" "$proto"
-        xmg_fw_ipt_apply || xmg_warn "规则已记录，但应用失败（防火墙可能未启用）"
+        xmg_fw_allow_add "$port" "$proto" || { xmg_error "记录 ${port}/${proto} 失败"; return 1; }
+        xmg_fw_ipt_apply || { xmg_error "应用 ${port}/${proto} 防火墙规则失败"; return 1; }
     fi
 
     xmg_info "已放行 ${port}/${proto}"
+}
+
+# 判断 UFW 中是否存在精确的端口/协议放行规则。
+# UFW inactive 时 `ufw status` 不展示已添加规则，必须改查 `show added`。
+_xmg_fw_ufw_rule_present() {
+    local port="$1" proto="${2:-tcp}" source="${3:-status}"
+    local out="" line=""
+    if [ "$source" = "added" ]; then
+        out="$(LC_ALL=C ufw show added 2>/dev/null || true)"
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                *"ufw allow ${port}/${proto}"*) return 0 ;;
+            esac
+        done <<< "$out"
+    else
+        out="$(LC_ALL=C ufw status 2>/dev/null || true)"
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" =~ ^${port}/${proto}[[:space:]]+ALLOW([[:space:]]|$) ]]; then
+                return 0
+            fi
+        done <<< "$out"
+    fi
+    return 1
 }
 
 # 启用防火墙前确保当前 SSH 端口已放行 —— 两种后端共用
@@ -797,14 +837,24 @@ _xmg_fw_ensure_ssh_allowed() {
     [ "$ssh_port" -ge 1 ] 2>/dev/null && [ "$ssh_port" -le 65535 ] 2>/dev/null || ssh_port=22
 
     if xmg_firewall_is_ufw; then
-        if ufw status 2>/dev/null | grep -qE "^${ssh_port}/tcp[[:space:]]+ALLOW"; then
-            return 0
+        local ufw_status=""
+        ufw_status="$(LC_ALL=C ufw status 2>/dev/null || true)"
+        if [[ "$ufw_status" == *"Status: active"* ]]; then
+            _xmg_fw_ufw_rule_present "$ssh_port" tcp status && return 0
+        else
+            _xmg_fw_ufw_rule_present "$ssh_port" tcp added && return 0
         fi
+
         # 同端口存在 DENY 时，allow 不一定能覆盖（最终顺序由 ufw 决定），先删再放行
         ufw delete deny "${ssh_port}/tcp" >/dev/null 2>&1 || true
         if ufw allow "${ssh_port}/tcp" comment 'XMG SSH guard' >/dev/null 2>&1; then
             # 复核：命令返回 0 不等于最终规则真的放行
-            if ufw status 2>/dev/null | grep -qE "^${ssh_port}/tcp[[:space:]]+ALLOW"; then
+            if [[ "$ufw_status" == *"Status: active"* ]]; then
+                _xmg_fw_ufw_rule_present "$ssh_port" tcp status && {
+                    xmg_info "已自动放行当前 SSH 端口 ${ssh_port}/tcp，避免启用后锁死"
+                    return 0
+                }
+            elif _xmg_fw_ufw_rule_present "$ssh_port" tcp added; then
                 xmg_info "已自动放行当前 SSH 端口 ${ssh_port}/tcp，避免启用后锁死"
                 return 0
             fi
@@ -813,7 +863,9 @@ _xmg_fw_ensure_ssh_allowed() {
         return 1
     fi
 
-    if ! xmg_fw_allow_list | grep -qE "^${ssh_port}/(tcp|udp)$"; then
+    local allow_list=""
+    allow_list="$(xmg_fw_allow_list 2>/dev/null || true)"
+    if ! grep -qE "^${ssh_port}/(tcp|udp)$" <<< "$allow_list"; then
         xmg_fw_allow_add "$ssh_port" tcp || return 1
         xmg_info "已自动放行当前 SSH 端口 ${ssh_port}/tcp，避免启用后锁死"
     fi
@@ -863,14 +915,14 @@ xmg_firewall_enable() {
     if xmg_firewall_is_ufw; then
         # 守卫必须在 ufw 本体就绪之后：未装 ufw 时所有 ufw 调用都是 127，
         # 会把「本机还没装防火墙」误报成「放行 SSH 失败」并挡住安装引导
-        xmg_firewall_need_ufw
-        _xmg_fw_ensure_ssh_allowed || return 1
+        xmg_firewall_need_ufw || return 1
         xmg_firewall_fix_ipv6
+        _xmg_fw_ensure_ssh_allowed || return 1
 
         if xmg_confirm "确认启用 UFW 并设置默认策略为 deny incoming / allow outgoing?"; then
-            ufw default deny incoming || xmg_die "设置默认入站策略失败"
-            ufw default allow outgoing || xmg_die "设置默认出站策略失败"
-            ufw --force enable || xmg_die "启用 UFW 失败"
+            ufw default deny incoming || { xmg_error "设置默认入站策略失败"; return 1; }
+            ufw default allow outgoing || { xmg_error "设置默认出站策略失败"; return 1; }
+            ufw --force enable || { xmg_error "启用 UFW 失败"; return 1; }
             ufw status verbose || true
         else
             xmg_info "已取消"
@@ -914,9 +966,9 @@ xmg_firewall_disable() {
     xmg_require_root
 
     if xmg_firewall_is_ufw; then
-        xmg_firewall_need_ufw
+        xmg_firewall_need_ufw || return 1
         if xmg_confirm "确认禁用 UFW?"; then
-            ufw disable || xmg_die "禁用 UFW 失败"
+            ufw disable || { xmg_error "禁用 UFW 失败"; return 1; }
             xmg_info "UFW 已禁用"
         else
             xmg_info "已取消"
@@ -937,11 +989,22 @@ xmg_firewall_disable() {
 # 开机重放入口（由 xmg-firewall 服务调用）：按当前允许列表重新应用
 xmg_firewall_reload() {
     xmg_require_root
+    if xmg_firewall_is_ufw; then
+        xmg_firewall_need_ufw || return 1
+        ufw reload
+        return $?
+    fi
     xmg_fw_ipt_apply
 }
 
 xmg_firewall_flush() {
     xmg_require_root
+    if xmg_firewall_is_ufw; then
+        xmg_firewall_need_ufw || return 1
+        # UFW 管理自己的规则链；不触碰 iptables 的 XMG-IN 链。
+        ufw reload
+        return $?
+    fi
     xmg_fw_ipt_flush
 }
 

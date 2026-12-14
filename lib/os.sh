@@ -343,11 +343,11 @@ xmg_svc_name() {
             if [ "$XMG_INIT_SYSTEM" = "systemd" ]; then
                 # Debian/Ubuntu 为 ssh.service，RHEL 系为 sshd.service
                 if command -v systemctl >/dev/null 2>&1; then
-                    if systemctl list-unit-files 2>/dev/null | grep -q '^ssh\.service'; then
+                    if systemctl list-unit-files 2>/dev/null | grep '^ssh\.service' >/dev/null; then
                         printf 'ssh\n'
                         return 0
                     fi
-                    if systemctl list-unit-files 2>/dev/null | grep -q '^sshd\.service'; then
+                    if systemctl list-unit-files 2>/dev/null | grep '^sshd\.service' >/dev/null; then
                         printf 'sshd\n'
                         return 0
                     fi
@@ -540,10 +540,13 @@ xmg_svc_kill_force() {
             if [ -r "$pidfile" ]; then
                 local pid=""
                 IFS= read -r pid < "$pidfile" 2>/dev/null || true
-                pid="${pid//[!0-9]/}"
-                if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-                    kill -9 "$pid" 2>/dev/null || true
-                fi
+                case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+                [ "${#pid}" -le 10 ] && [ "$pid" -gt 1 ] || return 1
+                local comm=""
+                [ -r "${XMG_PROC_ROOT:-/proc}/$pid/comm" ] || return 1
+                IFS= read -r comm < "${XMG_PROC_ROOT:-/proc}/$pid/comm" || return 1
+                [ "$comm" = "$svc" ] || return 1
+                kill -9 "$pid" 2>/dev/null || return 1
             fi
             ;;
     esac

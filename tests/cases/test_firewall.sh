@@ -163,6 +163,8 @@ PROXY_VLESS_ENABLED=1
 PROXY_VLESS_PORT=20000
 PROXY_REALITY_ENABLED=1
 PROXY_REALITY_PORT=8443
+PROXY_SS2022_ENABLED=1
+PROXY_SS2022_PORT=2443
 EOF
 _FW_PROXY_PORTS="$(XMG_HOME="$_FW_PROXY_HOME" \
     XMG_ETC_DIR="$_FW_PROXY_HOME/etc" \
@@ -172,6 +174,30 @@ _FW_PROXY_PORTS="$(XMG_HOME="$_FW_PROXY_HOME" \
 t_contains "代理端口纳入放行: SOCKS5 1080" "$_FW_PROXY_PORTS" "1080"
 t_contains "代理端口纳入放行: VLESS 20000" "$_FW_PROXY_PORTS" "20000"
 t_contains "代理端口纳入放行: REALITY 8443" "$_FW_PROXY_PORTS" "8443"
+t_contains "代理端口纳入放行: SS 2022 2443" "$_FW_PROXY_PORTS" "2443"
+_FW_PROXY_UDP_PORTS="$(XMG_HOME="$_FW_PROXY_HOME" \
+    XMG_ETC_DIR="$_FW_PROXY_HOME/etc" \
+    XMG_XRAY_STATE_DIR="$_FW_PROXY_HOME/etc/xray" \
+    XMG_STATE_FILE="$_FW_PROXY_HOME/etc/xray/state.env" \
+    bash -c 'source "'"$TESTS_DIR/../lib/firewall.sh"'"; _xmg_fw_enabled_proxy_udp_ports' 2>/dev/null)"
+t_contains "SS 2022 入站端口纳入 UDP 放行" "$_FW_PROXY_UDP_PORTS" "2443"
+t_contains "SOCKS5 开启 UDP 时继续纳入 UDP 放行" "$_FW_PROXY_UDP_PORTS" "1080"
+: > "$MOCK_LOG"
+_FW_PROXY_ALLOW_OUT="$(XMG_HOME="$_FW_PROXY_HOME" \
+    XMG_ETC_DIR="$_FW_PROXY_HOME/etc" \
+    XMG_XRAY_STATE_DIR="$_FW_PROXY_HOME/etc/xray" \
+    XMG_STATE_FILE="$_FW_PROXY_HOME/etc/xray/state.env" \
+    XMG_UFW_DEFAULT_CONF="$MOCK_UFW_CONF" \
+    PATH="$MOCK_BIN:$PATH" MOCK_UFW_LOG="$MOCK_LOG" \
+    bash -c 'source "'"$TESTS_DIR/../lib/firewall.sh"'"; \
+        xmg_require_root() { return 0; }; \
+        xmg_ssh_effective() { echo 22; }; \
+        xmg_firewall_is_ufw() { return 0; }; \
+        xmg_firewall_allow_basic' 2>&1)"
+_FW_PROXY_ALLOW_CALLS="$(cat "$MOCK_LOG" 2>/dev/null || true)"
+t_contains "UFW 自动放行 SS 2022 TCP 端口" "$_FW_PROXY_ALLOW_CALLS" "allow 2443/tcp"
+t_contains "UFW 自动放行 SS 2022 UDP 端口" "$_FW_PROXY_ALLOW_CALLS" "allow 2443/udp"
+t_contains "UFW 自动放行 SOCKS5 UDP 端口" "$_FW_PROXY_ALLOW_CALLS" "allow 1080/udp"
 
 # 未启用任何方案时不得凭空多放端口
 _FW_EMPTY_HOME="$(mktemp -d)"
@@ -188,3 +214,96 @@ t_equals "未启用方案时无额外放行端口" "$_FW_EMPTY_PORTS" ""
 export PATH="$_SAVED_PATH"
 unset MOCK_UFW_LOG XMG_UFW_DEFAULT_CONF
 rm -rf "$TMP_FW_DIR" "$_FW_PROXY_HOME" "$_FW_EMPTY_HOME"
+# --- 7. UFW inactive 时需从 show added 验证 SSH 规则 ---
+_FW_INACTIVE_TMP="$(mktemp -d)"
+_FW_INACTIVE_LOG="$_FW_INACTIVE_TMP/ufw.log"
+_FW_INACTIVE_RULES="$_FW_INACTIVE_TMP/rules"
+: > "$_FW_INACTIVE_LOG"
+: > "$_FW_INACTIVE_RULES"
+_FW_INACTIVE_RC=0
+_FW_INACTIVE_OUT="$(MOCK_UFW_LOG="$_FW_INACTIVE_LOG" MOCK_UFW_RULES="$_FW_INACTIVE_RULES" bash -c '
+    source "$1/lib/firewall.sh"
+    xmg_firewall_is_ufw() { return 0; }
+    xmg_ssh_effective() { printf 2222; }
+    ufw() {
+        printf "%s\\n" "$*" >> "$MOCK_UFW_LOG"
+        case "$*" in
+            status*) printf "Status: inactive\\n" ;;
+            "show added") cat "$MOCK_UFW_RULES" ;;
+            "allow 2222/tcp"*) printf "ufw allow 2222/tcp\\n" >> "$MOCK_UFW_RULES" ;;
+        esac
+        return 0
+    }
+    _xmg_fw_ensure_ssh_allowed
+' _ "$TESTS_DIR/.." 2>&1)" || _FW_INACTIVE_RC=$?
+t_equals "UFW inactive 时成功添加并复核 SSH 端口" "$_FW_INACTIVE_RC" "0"
+t_contains "UFW inactive 时用 show added 检查规则" "$(cat "$_FW_INACTIVE_LOG")" "show added"
+
+# --- 8. 缺少 conntrack/state 时绝不安装会丢弃回包的 INPUT DROP 链 ---
+_FW_CONNTRACK_TMP="$(mktemp -d)"
+mkdir -p "$_FW_CONNTRACK_TMP/rules"
+printf '22/tcp\n' > "$_FW_CONNTRACK_TMP/rules/allow.list"
+: > "$_FW_CONNTRACK_TMP/rules/enabled"
+_FW_CONNTRACK_LOG="$_FW_CONNTRACK_TMP/iptables.log"
+_FW_CONNTRACK_RC=0
+XMG_FW_RULES_DIR="$_FW_CONNTRACK_TMP/rules" XMG_FW_ALLOW_FILE="$_FW_CONNTRACK_TMP/rules/allow.list" \
+XMG_FW_ENABLED_FILE="$_FW_CONNTRACK_TMP/rules/enabled" MOCK_IPT_LOG="$_FW_CONNTRACK_LOG" \
+bash -c '
+    source "$1/lib/firewall.sh"
+    xmg_fw_ipt_ensure_tools() { return 0; }
+    xmg_fw_families() { printf "4\\n"; }
+    xmg_fw_ipt_bin() { printf iptables; }
+    iptables() {
+        case " $* " in
+            *" -m conntrack "*|*" -m state "*) return 1 ;;
+        esac
+        printf "%s\\n" "$*" >> "$MOCK_IPT_LOG"
+        return 0
+    }
+    xmg_fw_ipt_apply
+' _ "$TESTS_DIR/.." 2>&1 || _FW_CONNTRACK_RC=$?
+t_assert "无 conntrack/state 时规则应用必须返回失败" [ "$_FW_CONNTRACK_RC" -ne 0 ]
+t_not_contains "无状态回包规则时不追加 DROP" "$(cat "$_FW_CONNTRACK_LOG")" "-j DROP"
+t_not_contains "无状态回包规则时不挂载到 INPUT" "$(cat "$_FW_CONNTRACK_LOG")" "-I INPUT"
+
+# --- 9. 防火墙服务 reload/flush 遵循 UFW 后端 ---
+_FW_UFW_BACKEND_LOG="$(XMG_FW_BACKEND=ufw bash -c '
+    source "$1/lib/firewall.sh"
+    xmg_require_root() { return 0; }
+    ufw() { printf "ufw %s\\n" "$*"; }
+    _xmg_fw_ipt_apply_marker() { printf "iptables apply\\n"; }
+    xmg_fw_ipt_apply() { _xmg_fw_ipt_apply_marker; }
+    xmg_fw_ipt_flush() { printf "iptables flush\\n"; }
+    xmg_firewall_reload
+    xmg_firewall_flush
+' _ "$TESTS_DIR/.." 2>&1)"
+t_contains "UFW reload 调用 ufw reload" "$_FW_UFW_BACKEND_LOG" "ufw reload"
+t_not_contains "UFW reload/flush 不操作 iptables 链" "$_FW_UFW_BACKEND_LOG" "iptables"
+rm -rf "$_FW_INACTIVE_TMP" "$_FW_CONNTRACK_TMP"
+
+# apply 失败必须可返回，且不能再打印“已放行”。
+_FW_CUSTOM_RESULT="$(bash -c '
+    source "$1/lib/firewall.sh"
+    xmg_require_root() { return 0; }
+    xmg_firewall_is_ufw() { return 1; }
+    xmg_fw_ipt_ensure_tools() { return 0; }
+    xmg_fw_allow_add() { return 0; }
+    xmg_fw_ipt_apply() { return 7; }
+    if xmg_firewall_allow_custom_port 2222 tcp; then rc=0; else rc=$?; fi
+    printf "returned:%s" "$rc"
+' _ "$TESTS_DIR/.." 2>&1)"
+t_contains "自定义端口应用失败传播返回码" "$_FW_CUSTOM_RESULT" "returned:1"
+t_not_contains "应用失败不得显示已放行" "$_FW_CUSTOM_RESULT" "已放行"
+
+# 回归：UFW 放行命令失败必须向调用方返回非零。
+_FW_ALLOW_FAIL_RC=0
+bash -c '
+    source "'"$TESTS_DIR/../lib/firewall.sh"'"
+    xmg_require_root() { return 0; }
+    xmg_firewall_backend() { printf "ufw\n"; }
+    xmg_firewall_is_ufw() { return 0; }
+    xmg_cmd_exists() { return 0; }
+    ufw() { return 17; }
+    xmg_firewall_allow_custom_port 8443 tcp
+' >/dev/null 2>&1 || _FW_ALLOW_FAIL_RC=$?
+t_assert "UFW 放行失败通过非零返回给调用方" test "$_FW_ALLOW_FAIL_RC" -ne 0

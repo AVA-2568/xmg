@@ -3,6 +3,7 @@
 # shellcheck shell=bash
 
 _MAINT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SRC="$_MAINT_ROOT"
 unset XMG_MAINT_SH_LOADED XMG_COMMON_SH_LOADED XMG_OS_SH_LOADED
 # shellcheck source=/dev/null
 source "$_MAINT_ROOT/lib/common.sh"
@@ -165,3 +166,64 @@ _edge_out="$(
 t_contains "dpkg stderr 中断被精准识别并触发修复" "$_edge_out" "检测到 dpkg 数据库存在中断"
 t_contains "更新后 SSH 全挂触发防失联强告警" "$_edge_out" "切勿断开当前 SSH 会话"
 rm -rf "$_maint_edge_dir"
+
+# 9. 临时文件清理需保留 systemd-private 子树，且使用可移植的 prune + exec
+_maint_prune_root="$(mktemp -d)"
+mkdir -p "$_maint_prune_root/systemd-private-xmg.service-123/tmp" "$_maint_prune_root/ordinary"
+: > "$_maint_prune_root/systemd-private-xmg.service-123/tmp/old.log"
+: > "$_maint_prune_root/ordinary/old.log"
+touch -d '10 days ago' "$_maint_prune_root/systemd-private-xmg.service-123/tmp/old.log" "$_maint_prune_root/ordinary/old.log"
+_maint_prune_rc=0
+_xmg_maint_clean_tmpfiles "$_maint_prune_root" >/dev/null 2>&1 || _maint_prune_rc=$?
+t_equals "临时文件清理 helper 正常返回" "$_maint_prune_rc" "0"
+t_assert "清理保留 systemd-private 子树中的文件" test -f "$_maint_prune_root/systemd-private-xmg.service-123/tmp/old.log"
+t_assert "清理删除普通目录中的过期文件" test ! -e "$_maint_prune_root/ordinary/old.log"
+rm -rf "$_maint_prune_root"
+
+# 10. apt-get update 全失败时必须停止，不继续 upgrade
+_maint_update_fail="$(mktemp -d)"
+mkdir -p "$_maint_update_fail/bin"
+cat > "$_maint_update_fail/bin/apt-get" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$MOCK_APT_LOG"
+case " $* " in
+    *' update '*) exit 100 ;;
+    *' upgrade '*) exit 0 ;;
+    *) exit 0 ;;
+esac
+MOCK
+cat > "$_maint_update_fail/bin/dpkg" <<'MOCK'
+#!/usr/bin/env bash
+exit 0
+MOCK
+chmod +x "$_maint_update_fail/bin/apt-get" "$_maint_update_fail/bin/dpkg"
+MOCK_APT_LOG="$_maint_update_fail/apt.log"
+export MOCK_APT_LOG
+_maint_update_rc=0
+(
+    PATH="$_maint_update_fail/bin:$PATH"
+    export PATH
+    xmg_require_root() { return 0; }
+    xmg_confirm() { return 0; }
+    xmg_detect_network() { XMG_NET_IPV4=1; XMG_NET_IPV6=1; }
+    xmg_svc_supported() { return 1; }
+    XMG_APT_LOCK_FILES_OVERRIDE="$_maint_update_fail/missing-lock" xmg_maint_update
+) >/dev/null 2>&1 || _maint_update_rc=$?
+t_equals "apt-get update 失败时维护更新返回失败" "$_maint_update_rc" "1"
+t_not_contains "索引更新失败后不继续执行 upgrade" "$(cat "$MOCK_APT_LOG")" "upgrade"
+unset MOCK_APT_LOG
+rm -rf "$_maint_update_fail"
+
+# 11. drop_caches 写入失败需作为受控错误返回，不得破坏调用方 set -e
+_maint_cache_dir="$(mktemp -d)"
+_maint_cache_result="$(bash -c '
+    set -e
+    source "$1/lib/common.sh"
+    source "$1/lib/maint.sh"
+    if xmg_maint_write_drop_caches "$2"; then write_rc=0; else write_rc=$?; fi
+    printf "survived:%s" "$write_rc"
+' _ "$SRC" "$_maint_cache_dir" 2>/dev/null)"
+t_equals "drop_caches 写入失败在条件分支内受控处理" "$_maint_cache_result" "survived:1"
+rm -rf "$_maint_cache_dir"
+
+t_not_contains "维护锁提示与菜单 6 一致" "$(cat "$SRC/lib/maint.sh")" "系统维护 → 7"

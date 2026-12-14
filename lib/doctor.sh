@@ -80,6 +80,14 @@ if ! declare -F xmg_color_init >/dev/null 2>&1; then
         source "${XMG_LIB_DIR:-/opt/xmg/lib}/common.sh"
     fi
 fi
+if ! declare -F xmg_state_get >/dev/null 2>&1; then
+    # shellcheck source=state.sh
+    source "$_XMG_DOCTOR_LIBDIR/state.sh"
+fi
+if ! declare -F xmg_firewall_missing_proxy_ports >/dev/null 2>&1; then
+    # shellcheck source=firewall.sh
+    source "$_XMG_DOCTOR_LIBDIR/firewall.sh"
+fi
 unset _XMG_DOCTOR_LIBDIR
 
 # 基础日志兜底
@@ -162,49 +170,16 @@ _xmg_doctor_get_conntrack_max() {
 
 # 3. 采集内存与 Swap 概况
 _xmg_doctor_get_memory_summary() {
-    local total_kb=0
-    local avail_kb=0
-    local free_kb=0
-    local buffers_kb=0
-    local cached_kb=0
-    local k="" v="" rest=""
-
-    if [ -n "${MOCK_MEM_TOTAL_KB:-}" ]; then
-        total_kb="$MOCK_MEM_TOTAL_KB"
-        avail_kb=$((total_kb * 7 / 10))
-    elif [ -r /proc/meminfo ]; then
-        while IFS=': ' read -r k v rest; do
-            case "$k" in
-                MemTotal) total_kb="${v//[!0-9]/}" ;;
-                MemAvailable) avail_kb="${v//[!0-9]/}" ;;
-                MemFree) free_kb="${v//[!0-9]/}" ;;
-                Buffers) buffers_kb="${v//[!0-9]/}" ;;
-                Cached) cached_kb="${v//[!0-9]/}" ;;
-            esac
-            if [ "$total_kb" -gt 0 ] && [ "$avail_kb" -gt 0 ]; then
-                break
-            fi
-        done < /proc/meminfo
-        if [ "$avail_kb" -le 0 ]; then
-            avail_kb=$((free_kb + buffers_kb + cached_kb))
-        fi
-        if declare -F xmg_detect_mem_total_kb >/dev/null 2>&1; then
-            local det_kb=0
-            det_kb="$(xmg_detect_mem_total_kb 2>/dev/null || echo 0)"
-            if [[ "$det_kb" =~ ^[0-9]+$ ]] && [ "$det_kb" -gt 0 ] && { [ "$total_kb" -eq 0 ] || [ "$det_kb" -lt "$total_kb" ]; }; then
-                total_kb="$det_kb"
-                [ "$avail_kb" -gt "$total_kb" ] && avail_kb="$total_kb"
-            fi
-        fi
+    local total_mb=0 avail_mb=0
+    total_mb="$(xmg_detect_mem_total_mb)"
+    if [ -n "${MOCK_MEM_TOTAL_KB:-}" ] && [ -z "${XMG_MEMINFO_FILE:-}" ]; then
+        avail_mb=$((total_mb * 7 / 10))
+    else
+        avail_mb="$(xmg_mem_available_mb 2>/dev/null || printf 0)"
     fi
-
-    if [ "$total_kb" -gt 0 ]; then
-        local total_mb=$((total_kb / 1024))
-        local avail_mb=$((avail_kb / 1024))
-        local used_mb=$((total_mb - avail_mb))
-        [ "$used_mb" -lt 0 ] && used_mb=0
-        local pct=$((used_mb * 100 / total_mb))
-        printf '%dMB (可用: %dMB, 已用: %d%%)' "$total_mb" "$avail_mb" "$pct"
+    [ "$avail_mb" -le "$total_mb" ] || avail_mb="$total_mb"
+    if [ "$total_mb" -gt 0 ]; then
+        printf '%dMB (可用: %dMB, 已用: %d%%)' "$total_mb" "$avail_mb" "$(((total_mb - avail_mb) * 100 / total_mb))"
     else
         printf '未知'
     fi
@@ -490,7 +465,7 @@ _xmg_doctor_external_port_hint() {
             ;;
     esac
 
-    for name in VLESS REALITY; do
+    for name in VLESS REALITY SS2022; do
         on="$(xmg_state_get "PROXY_${name}_ENABLED" 0 2>/dev/null || printf 0)"
         [ "$on" = "1" ] || continue
         ext="$(xmg_state_get "PROXY_${name}_EXTERNAL_PORT" "" 2>/dev/null || true)"
@@ -531,6 +506,7 @@ _xmg_doctor_buffer_drift_hint() {
     declare -F xmg_state_adaptive_buffer_size >/dev/null 2>&1 || return 0
     declare -F xmg_state_load >/dev/null 2>&1 && xmg_state_load >/dev/null 2>&1 || true
 
+    [ "$(xmg_state_get XMG_BUFFER_AUTO 1)" != 0 ] || return 0
     local cur_buf="" rec_buf=""
     cur_buf="$(xmg_state_get XMG_BUFFER_SIZE "" 2>/dev/null || true)"
     rec_buf="$(xmg_state_adaptive_buffer_size 2>/dev/null || true)"
@@ -540,73 +516,54 @@ _xmg_doctor_buffer_drift_hint() {
     return 0
 }
 
+_xmg_doctor_udp_port_listening() {
+    local port="$1" hex="" file="" sl="" addr="" rem="" state="" rest=""
+    case "$port" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    printf -v hex '%04X' "$port"
+    for file in "${XMG_PROC_NET_UDP_FILE:-/proc/net/udp}" "${XMG_PROC_NET_UDP6_FILE:-/proc/net/udp6}"; do
+        [ -r "$file" ] || continue
+        while read -r sl addr rem state rest; do
+            if [ "${addr##*:}" = "$hex" ] || [ "${addr##*:}" = "${hex,,}" ]; then
+                [ "${state^^}" = 07 ] && return 0
+            fi
+        done < "$file"
+    done
+    return 1
+}
+
 _xmg_doctor_get_listening_ports() {
     if [ -n "${MOCK_LISTENING_PORTS:-}" ]; then
         printf '%s' "$MOCK_LISTENING_PORTS"
         return 0
     fi
-
-    # 仅检测 Xray 自身的业务入站端口，避免将宿主机 SSH (22) 等端口误报为 Xray 端口
-    local candidate_ports=()
-    local socks_on="0" vless_on="0" reality_on="0"
-    if declare -F xmg_state_get >/dev/null 2>&1; then
-        # state.env 不会自动进内存，不加载则一律读到默认值 0，
-        # 体检会把「已配置 REALITY」误报成「未配置入站」
-        if declare -F xmg_state_load >/dev/null 2>&1; then
-            xmg_state_load >/dev/null 2>&1 || true
+    local name="" port="" status="" result="" udp=0 any=0
+    for name in SOCKS VLESS REALITY SS2022; do
+        [ "$(xmg_state_get "PROXY_${name}_ENABLED" 0)" = 1 ] || continue
+        any=1
+        port="$(xmg_state_get "PROXY_${name}_PORT" '')"
+        case "$port" in ''|*[!0-9]*) result="${result}${result:+,}FAIL($name 无效端口)"; continue ;; esac
+        status="$(xmg_port_status "$port" 2>/dev/null || printf closed)"
+        if [ "$status" = listen ]; then
+            result="${result}${result:+,}${port}/tcp"
+        else
+            result="${result}${result:+,}FAIL(${port}/tcp 未监听)"
         fi
-        socks_on="$(xmg_state_get PROXY_SOCKS_ENABLED "0")"
-        vless_on="$(xmg_state_get PROXY_VLESS_ENABLED "0")"
-        reality_on="$(xmg_state_get PROXY_REALITY_ENABLED "0")"
-        if [ "$vless_on" = "1" ]; then
-            local vp
-            vp="$(xmg_state_get PROXY_VLESS_PORT "443")"
-            [ -n "$vp" ] && candidate_ports+=("$vp")
-        fi
-        if [ "$socks_on" = "1" ]; then
-            local sp
-            sp="$(xmg_state_get PROXY_SOCKS_PORT "1080")"
-            [ -n "$sp" ] && candidate_ports+=("$sp")
-        fi
-        if [ "$reality_on" = "1" ]; then
-            local rp
-            rp="$(xmg_state_get PROXY_REALITY_PORT "8443")"
-            [ -n "$rp" ] && candidate_ports+=("$rp")
-        fi
-    fi
-
-    # 若未启用任何代理入站方案
-    if [ "$socks_on" != "1" ] && [ "$vless_on" != "1" ] && [ "$reality_on" != "1" ]; then
-        # 兼容兜底：若 Xray 运行中且 443 处于监听（默认预设），展示 443
-        local xray_st=""
-        xray_st="$(_xmg_doctor_get_xray_status 2>/dev/null || true)"
-        if [ "$xray_st" = "running" ] && declare -F xmg_port_status >/dev/null 2>&1; then
-            if [ "$(xmg_port_status 443 2>/dev/null)" = "listen" ]; then
-                printf '443'
-                return 0
-            fi
-        fi
-        printf '未配置入站'
-        return 0
-    fi
-
-    local active_ports=()
-    local p=""
-    for p in "${candidate_ports[@]}"; do
-        if declare -F xmg_port_status >/dev/null 2>&1; then
-            local st=""
-            st="$(xmg_port_status "$p" 2>/dev/null || echo "closed")"
-            if [ "$st" = "listen" ]; then
-                active_ports+=("$p")
+        udp=0
+        [ "$name" != SS2022 ] || udp=1
+        if [ "$name" = SOCKS ] && [ "$(xmg_state_get PROXY_SOCKS_UDP 0)" = 1 ]; then udp=1; fi
+        if [ "$udp" = 1 ]; then
+            if _xmg_doctor_udp_port_listening "$port"; then
+                result="${result},${port}/udp"
+            else
+                result="${result},FAIL(${port}/udp 未监听)"
             fi
         fi
     done
-
-    if [ "${#active_ports[@]}" -gt 0 ]; then
-        local IFS=','
-        printf '%s' "${active_ports[*]}"
+    if [ "$any" = 0 ]; then
+        printf '未配置入站'
     else
-        printf '未就绪 (端口未监听)'
+        printf '%s' "$result"
     fi
 }
 
@@ -716,6 +673,7 @@ _xmg_doctor_cert_days_left() {
 
 # 5.2 探测当前 DoH 解析连通性与网络延迟
 _xmg_doctor_get_doh_latency() {
+    if [ "${_XMG_DOCTOR_DRY_RUN:-0}" = 1 ]; then printf "跳过 (dry-run)"; return 0; fi
     if [ -n "${MOCK_DOH_LATENCY:-}" ]; then
         printf '%s' "$MOCK_DOH_LATENCY"
         return 0
@@ -787,7 +745,7 @@ _xmg_doctor_get_warp_status() {
     fi
     [ -n "$w_mode" ] || w_mode="global"
 
-    if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
+    if [ "${XMG_TEST_MODE:-0}" = "1" ] || [ "${_XMG_DOCTOR_DRY_RUN:-0}" = 1 ]; then
         printf '已启用 (模式: %s)' "$w_mode"
         return 0
     fi
@@ -836,7 +794,7 @@ _xmg_doctor_get_firewall_status() {
     fi
     # XMG iptables 后端（Alpine）：XMG-IN 链挂到 INPUT 才算真正生效
     if command -v iptables >/dev/null 2>&1; then
-        if iptables -S INPUT 2>/dev/null | grep -q -- '-j XMG-IN'; then
+        if iptables -S INPUT 2>/dev/null | grep -- '-j XMG-IN' >/dev/null; then
             printf 'xmg-iptables (active)'
             return 0
         fi
@@ -846,14 +804,6 @@ _xmg_doctor_get_firewall_status() {
         nft_rules="$(nft list ruleset 2>/dev/null || true)"
         if [ -n "$nft_rules" ]; then
             printf 'nftables (active)'
-            return 0
-        fi
-    fi
-    if command -v iptables >/dev/null 2>&1; then
-        local ipt_lines
-        ipt_lines="$(iptables -L -n 2>/dev/null | wc -l 2>/dev/null || echo 0)"
-        if [ "$ipt_lines" -gt 8 ]; then
-            printf 'iptables (active)'
             return 0
         fi
     fi
@@ -968,6 +918,11 @@ xmg_doctor_run() {
         fi
     done
 
+    local _XMG_DOCTOR_DRY_RUN="$dry_run"
+    # dry-run 仅禁止主动网络探测；本地只读采集仍执行。
+    local XMG_TEST_MODE="${XMG_TEST_MODE:-0}"
+    [ "$dry_run" != 1 ] || XMG_TEST_MODE=1
+
     # 初始化颜色
     if declare -F xmg_color_init >/dev/null 2>&1; then
         xmg_color_init
@@ -976,7 +931,7 @@ xmg_doctor_run() {
     # 体检要读入站开关、端口、证书路径，而 state.env 不会自动进内存。
     # 必须在主 shell 加载：放进 $(...) 采集函数里只影响子 shell，
     # 证书那一段照样读不到 PROXY_VLESS_CERT_FILE。
-    if declare -F xmg_state_load >/dev/null 2>&1; then
+    if [ -f "${XMG_STATE_FILE:-${XMG_HOME:-/opt/xmg}/etc/xray/state.env}" ]; then
         xmg_state_load >/dev/null 2>&1 || true
     fi
 
@@ -1061,6 +1016,15 @@ xmg_doctor_run() {
     local listen_ports=""
     listen_ports="$(_xmg_doctor_get_listening_ports)"
 
+    case "$xray_st" in stopped|failed|inactive|dead) has_critical=1 ;; esac
+    [[ "$listen_ports" != *FAIL* ]] || has_critical=1
+    local missing_fw=""
+    missing_fw="$(xmg_firewall_missing_proxy_ports 2>/dev/null || true)"
+    if [ -n "$missing_fw" ]; then
+        listen_ports="$listen_ports; FAIL(防火墙未放行 $missing_fw)"
+        has_critical=1
+    fi
+
     # 6. DNS 与出站解析（真实读取，绝不无条件覆写）
     local dns_info=""
     dns_info="$(_xmg_doctor_get_dns_info)"
@@ -1090,10 +1054,16 @@ xmg_doctor_run() {
         has_critical=1
     fi
 
+    local width="${COLUMNS:-80}" rule="" divider=""
+    case "$width" in ''|*[!0-9]*) width=80 ;; esac
+    [ "$width" -le 80 ] || width=80
+    [ "$width" -ge 20 ] || width=20
+    printf -v rule '%*s' "$width" ''
+    divider="${rule// /-}"; rule="${rule// /=}"
     # ================= 终端卡片输出 =================
-    printf '%s================================================================================%s\n' "$c_cyan" "$c_reset"
-    printf '%s                         XMG VPS 健康诊断报告 (Doctor)%s\n' "$c_bold" "$c_reset"
-    printf '%s================================================================================%s\n' "$c_cyan" "$c_reset"
+    printf '%s%s%s\n' "$c_cyan" "$rule" "$c_reset"
+    printf '%sXMG VPS 健康诊断报告 (Doctor)%s\n' "$c_bold" "$c_reset"
+    printf '%s%s%s\n' "$c_cyan" "$rule" "$c_reset"
 
     local render_mode="纯Bash (零依赖)"
     if command -v jq >/dev/null 2>&1; then
@@ -1198,14 +1168,14 @@ xmg_doctor_run() {
         "$c_cyan" "$ssh_port" "$c_reset" \
         "$c_cyan" "$ntp_status" "$c_reset"
 
-    printf '%s--------------------------------------------------------------------------------%s\n' "$c_cyan" "$c_reset"
+    printf '%s%s%s\n' "$c_cyan" "$divider" "$c_reset"
 
     if [ "$has_critical" -eq 0 ]; then
         printf '%s结论: 系统运行正常，无关键故障 (PASS)%s\n' "$c_green" "$c_reset"
     else
         printf '%s结论: 存在严重故障或配置异常，请核对上述标记为 FAIL 或异常的项目 (CRITICAL)%s\n' "$c_red" "$c_reset"
     fi
-    printf '%s================================================================================%s\n' "$c_cyan" "$c_reset"
+    printf '%s%s%s\n' "$c_cyan" "$rule" "$c_reset"
 
     return "$has_critical"
 }

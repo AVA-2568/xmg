@@ -121,59 +121,72 @@ t_assert() {
     return 0
 }
 
+# 多个 needle 是一次断言：全部满足才 PASS，任意不满足只记一次 FAIL。
 t_contains() {
-    local desc="$1" hay="$2" needle="$3"
-
+    local desc="${1:-<无描述>}"
     if _t_guard_subshell "$desc"; then
         TESTS_FAIL=$((TESTS_FAIL + 1))
         return 0
     fi
-
-    if [[ "$hay" == *"$needle"* ]]; then
-        TESTS_PASS=$((TESTS_PASS + 1))
-    else
+    if [ "$#" -lt 3 ]; then
         TESTS_FAIL=$((TESTS_FAIL + 1))
-        printf '  [FAIL] %s\n' "$desc" >&2
-        printf '         期望包含: %s\n' "$needle" >&2
-        # 用 bash 内建截断，不依赖 head（BusyBox 行为不一致）
-        printf '         实际内容: %s\n' "${hay:0:400}" >&2
+        printf '  [FAIL] %s\n         用法: t_contains <描述> <实际内容> <期望子串...>（至少 3 个参数）\n' "$desc" >&2
+        return 0
     fi
+    local hay="$2" needle=""
+    shift 2
+    for needle in "$@"; do
+        if [[ "$hay" != *"$needle"* ]]; then
+            TESTS_FAIL=$((TESTS_FAIL + 1))
+            printf '  [FAIL] %s\n         期望包含: %s\n         实际内容: %s\n' "$desc" "$needle" "${hay:0:400}" >&2
+            return 0
+        fi
+    done
+    TESTS_PASS=$((TESTS_PASS + 1))
     return 0
 }
 
 t_not_contains() {
-    local desc="$1" hay="$2" needle="$3"
-
+    local desc="${1:-<无描述>}"
     if _t_guard_subshell "$desc"; then
         TESTS_FAIL=$((TESTS_FAIL + 1))
         return 0
     fi
-
-    if [[ "$hay" != *"$needle"* ]]; then
-        TESTS_PASS=$((TESTS_PASS + 1))
-    else
+    if [ "$#" -lt 3 ]; then
         TESTS_FAIL=$((TESTS_FAIL + 1))
-        printf '  [FAIL] %s\n' "$desc" >&2
-        printf '         不应包含: %s\n' "$needle" >&2
+        printf '  [FAIL] %s\n         用法: t_not_contains <描述> <实际内容> <禁止子串...>（至少 3 个参数）\n' "$desc" >&2
+        return 0
     fi
+    local hay="$2" needle=""
+    shift 2
+    for needle in "$@"; do
+        if [[ "$hay" == *"$needle"* ]]; then
+            TESTS_FAIL=$((TESTS_FAIL + 1))
+            printf '  [FAIL] %s\n         不应包含: %s\n' "$desc" "$needle" >&2
+            return 0
+        fi
+    done
+    TESTS_PASS=$((TESTS_PASS + 1))
     return 0
 }
 
 t_equals() {
-    local desc="$1" actual="$2" expected="$3"
-
+    local desc="${1:-<无描述>}"
     if _t_guard_subshell "$desc"; then
         TESTS_FAIL=$((TESTS_FAIL + 1))
         return 0
     fi
-
+    if [ "$#" -ne 3 ]; then
+        TESTS_FAIL=$((TESTS_FAIL + 1))
+        printf '  [FAIL] %s\n         用法: t_equals <描述> <实际值> <期望值>（恰好 3 个参数）\n' "$desc" >&2
+        return 0
+    fi
+    local actual="$2" expected="$3"
     if [[ "$actual" == "$expected" ]]; then
         TESTS_PASS=$((TESTS_PASS + 1))
     else
         TESTS_FAIL=$((TESTS_FAIL + 1))
-        printf '  [FAIL] %s\n' "$desc" >&2
-        printf '         期望: %s\n' "$expected" >&2
-        printf '         实际: %s\n' "$actual" >&2
+        printf '  [FAIL] %s\n         期望: %s\n         实际: %s\n' "$desc" "$expected" "$actual" >&2
     fi
     return 0
 }

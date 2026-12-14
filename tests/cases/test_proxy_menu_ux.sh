@@ -79,7 +79,7 @@ case "${1:-}" in
         if [ "${2:-}" = "-i" ]; then
             echo "Public key: HZhx5Hg7Zgv2lLe8Ivr3nC8v1FqPHvdKCmUIYcMli8I"
         else
-            echo "Private key: TEST_PRIVKEY_DO_NOT_LEAK_1234567890123="
+            echo "Private key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
             echo "Public key: HZhx5Hg7Zgv2lLe8Ivr3nC8v1FqPHvdKCmUIYcMli8I"
         fi
         ;;
@@ -103,14 +103,14 @@ xmg_state_init >/dev/null 2>&1
 # 初始化三协议并行配置（REALITY 8443 + VLESS 443 + SOCKS5 1080）
 xmg_proxy_apply \
     --socks on --socks-port 1080 --socks-listen 0.0.0.0 --socks-user alice --socks-pass supersecretpass \
-    --vless on --vless-port 443 --vless-listen 0.0.0.0 --vless-domain cdn.example.com \
+    --vless on --vless-encryption client-encryption-pair --vless-decryption server-decryption-pair --vless-port 443 --vless-listen 0.0.0.0 --vless-domain cdn.example.com \
     --vless-uuid "11111111-2222-4333-8444-555555555555" --vless-external-port 20001 \
     --vless-cert-source user --vless-cert-file "$_PMU_CERT" --vless-key-file "$_PMU_KEY" \
     --reality on --reality-port 8443 --reality-listen 0.0.0.0 \
     --reality-uuid "22222222-2222-4333-8444-555555555555" \
     --reality-sni ftp.jaist.ac.jp --reality-dest ftp.jaist.ac.jp:443 \
     --reality-external-port 20002 \
-    --reality-private-key "TEST_PRIVKEY_DO_NOT_LEAK_1234567890123=" \
+    --reality-private-key "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
     --reality-public-key "HZhx5Hg7Zgv2lLe8Ivr3nC8v1FqPHvdKCmUIYcMli8I" \
     --reality-sid "ab12" \
     --public-host "203.0.113.9" >/dev/null 2>&1
@@ -311,7 +311,7 @@ t_contains "socks_wizard 摘要密码脱敏为 ****" "$_pmu_wiz_s_out" "****"
 # 7.2 VLESS 简化向导（含 PROXY_PUBLIC_HOST 勿填小黄云域名提示）
 xmg_proxy_apply --vless off >/dev/null 2>&1
 _pmu_wiz_v_rc=0
-xmg_proxy_vless_wizard <<< $'2083\nvless-new.example.com\n1\n' > "$_PMU_TMP/wiz_v.out" 2>&1 || _pmu_wiz_v_rc=$?
+xmg_proxy_vless_wizard <<< $'2083\nvless-new.example.com\n1\n\n\n' > "$_PMU_TMP/wiz_v.out" 2>&1 || _pmu_wiz_v_rc=$?
 _pmu_wiz_v_out="$(cat "$_PMU_TMP/wiz_v.out")"
 t_equals "vless_wizard 完成配置返回 0" "$_pmu_wiz_v_rc" "0"
 t_equals "vless_wizard 启用 VLESS" "$(xmg_state_get PROXY_VLESS_ENABLED)" "1"
@@ -340,7 +340,8 @@ _pmu_menu0_out="$(xmg_proxy_menu <<< $'0\n' 2>&1)"
 t_equals "xmg_proxy_menu 输入 0 干净退出" "$?" "0"
 t_contains "proxy_menu 包含 6 项核心入口 1" "$_pmu_menu0_out" "1. 查看分享链接与客户端参数"
 t_contains "proxy_menu 包含 6 项核心入口 3" "$_pmu_menu0_out" "3. 更换 REALITY 伪装域名"
-t_contains "proxy_menu 包含 6 项核心入口 6" "$_pmu_menu0_out" "6. 启停或管理高级项"
+t_contains "proxy_menu 包含 SS2022 设置入口" "$_pmu_menu0_out" "6. 配置 / 修改 Shadowsocks 2022"
+t_contains "proxy_menu 高级管理移动到第 7 项" "$_pmu_menu0_out" "7. 停用与高级管理"
 t_not_contains "proxy_menu 首屏不刷屏打印 vless:// 长链" "$_pmu_menu0_out" "vless://"
 t_not_contains "proxy_menu 首屏不回显密码" "$_pmu_menu0_out" "newsecret99"
 t_not_contains "proxy_menu 首屏不回显私钥" "$_pmu_menu0_out" "TEST_PRIVKEY_DO_NOT_LEAK"
@@ -352,7 +353,7 @@ _pmu_menu1_out="$(xmg_proxy_menu <<< $'1\n0\n' 2>&1)"
 t_equals "xmg_proxy_menu 选 1 再按 0 退出返回 0" "$?" "0"
 t_contains "proxy_menu 选 1 展示汇总链接" "$_pmu_menu1_out" "XMG-VLESS-REALITY"
 
-_pmu_adv_out="$(xmg_proxy_menu <<< $'6\n0\n0\n' 2>&1)"
+_pmu_adv_out="$(xmg_proxy_menu <<< $'7\n0\n0\n' 2>&1)"
 t_equals "xmg_proxy_menu 进入高级菜单并退回成功" "$?" "0"
 t_contains "高级菜单包含停用与导出与公网地址修改" "$_pmu_adv_out" "PROXY_PUBLIC_HOST"
 
@@ -400,10 +401,10 @@ _pmu_cert_log="$_PMU_TMP/cert_calls.log"
 (
     xmg_proxy_acme_issue() { printf 'ACME:%s\n' "$*" >> "$_pmu_cert_log"; return 0; }
     xmg_proxy_self_sign_cert() { printf 'SELF:%s\n' "$*" >> "$_pmu_cert_log"; return 0; }
-    xmg_proxy_edit_vless <<< $'7\nacme\ny\nq\n' >/dev/null 2>&1
-    xmg_proxy_edit_vless <<< $'7\nuser\nq\nq\n' >/dev/null 2>&1
-    xmg_proxy_edit_vless <<< $'7\nuser\n'"$_PMU_TMP/miss_a.crt"$'\nq\nq\n' >/dev/null 2>&1
-    xmg_proxy_edit_vless <<< $'7\nuser\n'"$_PMU_TMP/miss_b.crt"$'\n'"$_PMU_TMP/miss_b.key"$'\ny\nq\n' >/dev/null 2>&1
+    xmg_proxy_edit_vless <<< $'9\nacme\ny\nq\n' >/dev/null 2>&1
+    xmg_proxy_edit_vless <<< $'9\nuser\nq\nq\n' >/dev/null 2>&1
+    xmg_proxy_edit_vless <<< $'9\nuser\n'"$_PMU_TMP/miss_a.crt"$'\nq\nq\n' >/dev/null 2>&1
+    xmg_proxy_edit_vless <<< $'9\nuser\n'"$_PMU_TMP/miss_b.crt"$'\n'"$_PMU_TMP/miss_b.key"$'\ny\nq\n' >/dev/null 2>&1
     XMG_NET_NAT=1 xmg_proxy_vless_wizard <<< $'2087\nwiz-cancel.example.com\n1\nq\n' >/dev/null 2>&1
 )
 t_equals "edit_vless 选项 7 及 wizard 中途 q 取消不提前触发 acme/self_sign" "$(cat "$_pmu_cert_log")" ""
@@ -423,7 +424,7 @@ _pmu_def_key="$_PMU_TMP/deferred.key"
         xmg_state_stage PROXY_VLESS_KEY_FILE "$3"
         return 0
     }
-    xmg_proxy_edit_vless <<< $'7\nuser\n'"$_pmu_def_crt"$'\n'"$_pmu_def_key"$'\ny\ns\n' >/dev/null 2>&1
+    xmg_proxy_edit_vless <<< $'9\nuser\n'"$_pmu_def_crt"$'\n'"$_pmu_def_key"$'\ny\ns\n' >/dev/null 2>&1
 )
 xmg_state_load >/dev/null 2>&1 || true
 t_contains "edit_vless 按 s 保存时触发延后 self_sign_cert" "$(cat "$_pmu_cert_log")" "SELF_SAVED:$_pmu_def_crt"
@@ -462,7 +463,7 @@ t_equals "reality_wizard 多 SNI 逗号前后空格裁剪后同步 dest" "$(xmg_
 
 xmg_proxy_advanced_menu <<< $'5\n0\n' >/dev/null 2>&1
 t_assert "高级菜单选项 5 生成 state.export.env" test -f "$XMG_ETC_DIR/xray/state.export.env"
-t_contains "state.export.env 包含代理配置键" "$(cat "$XMG_ETC_DIR/xray/state.export.env")" "PROXY_REALITY_SNI= ftp.riken.jp , ftp.jaist.ac.jp "
+t_contains "state.export.env 包含代理配置键" "$(cat "$XMG_ETC_DIR/xray/state.export.env")" "PROXY_REALITY_SNI=ftp.riken.jp,ftp.jaist.ac.jp"
 
 # 恢复环境
 if [ -n "$_PMU_HAS_HOME" ]; then export XMG_HOME="$_PMU_SAVED_HOME"; else unset XMG_HOME; fi

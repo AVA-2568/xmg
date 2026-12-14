@@ -542,6 +542,7 @@ xmg_menu_draw_dashboard() {
     local r_on="0" r_port="8443" r_sni=""
     local v_on="0" v_port="443" v_dom=""
     local s_on="0" s_port="1080" s_user="" s_udp="0"
+    local ss2022_on="0" ss2022_listen="" ss2022_port="8388"
     local w_on="0" w_mode="global" w_geo="auto"
 
     if [ -r "$state_file" ]; then
@@ -565,6 +566,9 @@ xmg_menu_draw_dashboard() {
                 PROXY_SOCKS_PORT)      [ -n "$_sv" ] && s_port="${_sv//[[:space:]]/}" ;;
                 PROXY_SOCKS_USER)      s_user="$_sv" ;;
                 PROXY_SOCKS_UDP)       s_udp="${_sv//[[:space:]]/}" ;;
+                PROXY_SS2022_ENABLED) ss2022_on="${_sv//[[:space:]]/}" ;;
+                PROXY_SS2022_LISTEN)  ss2022_listen="${_sv//[[:space:]]/}" ;;
+                PROXY_SS2022_PORT)    [ -n "$_sv" ] && ss2022_port="${_sv//[[:space:]]/}" ;;
                 WARP_ENABLED)          w_on="${_sv//[[:space:]]/}" ;;
                 WARP_MODE)             [ -n "$_sv" ] && w_mode="${_sv//[[:space:]]/}" ;;
                 WARP_GEO_MODE)         [ -n "$_sv" ] && w_geo="${_sv//[[:space:]]/}" ;;
@@ -637,10 +641,17 @@ xmg_menu_draw_dashboard() {
         any_proxy=1
     fi
     if [ "$s_on" = "1" ]; then
+        [ "$any_proxy" -eq 1 ] || proxy_prefix="代理 : "
         local s_st="" s_udp_txt="关"
         [ "$s_udp" = "1" ] && s_udp_txt="开"
         s_st="$(_xmg_menu_port_listen_label "$s_port")"
         printf '%sSOCKS5    :%-5s %s (用户: %s | 密码: **** | UDP: %s)\n' "$proxy_prefix" "$s_port" "$s_st" "${s_user:--}" "$s_udp_txt"
+        any_proxy=1
+    fi
+    if [ "$ss2022_on" = "1" ]; then
+        local ss2022_st=""
+        ss2022_st="$(_xmg_menu_port_listen_label "$ss2022_port")"
+        printf '%sSS 2022   :%-5s %s (监听: %s)\n' "$proxy_prefix" "$ss2022_port" "$ss2022_st" "${ss2022_listen:--}"
         any_proxy=1
     fi
 
@@ -1162,9 +1173,10 @@ xmg_onboarding_wizard() {
     echo "  1. VLESS + XHTTP + REALITY (免证书，推荐；自动优选同区域名)"
     echo "  2. VLESS + XHTTP + TLS (需自有域名，支持 ACME/CF Full)"
     echo "  3. SOCKS5 (仅用户名密码认证)"
+    echo "  4. Shadowsocks 2022 (强加密)"
     echo "  0. 跳过此步"
     local proto_choice=""
-    if ! _xmg_menu_prompt proto_choice "请选择代理方案 (1-3, 0 跳过)" "1" 0; then
+    if ! _xmg_menu_prompt proto_choice "请选择代理方案 (1-4, 0 跳过)" "1" 0; then
         xmg_info "已取消一键开局向导"
         return 0
     fi
@@ -1191,6 +1203,14 @@ xmg_onboarding_wizard() {
                 xmg_proxy_socks_wizard || return 1
             else
                 xmg_error "缺少 proxy.sh，无法配置 SOCKS5"
+                return 1
+            fi
+            ;;
+        4)
+            if _xmg_menu_ensure_func proxy.sh xmg_proxy_ss2022_wizard; then
+                xmg_proxy_ss2022_wizard || return 1
+            else
+                xmg_error "缺少 proxy.sh，无法配置 Shadowsocks 2022"
                 return 1
             fi
             ;;

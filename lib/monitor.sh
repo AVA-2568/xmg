@@ -56,6 +56,7 @@ xmg_monitor_draw() {
     local state_file="${XMG_STATE_FILE:-${XMG_ETC_DIR:-${XMG_HOME:-/opt/xmg}/etc}/xray/state.env}"
     local warp_env="${XMG_WARP_ENV_FILE:-${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}/warp.env}"
     local r_on="0" r_port="" v_on="0" v_port="" s_on="0" s_port=""
+    local ss2022_on="0" ss2022_listen="" ss2022_port=""
     local w_on="0" w_mode="global" w_geo="auto"
 
     if [ -r "$state_file" ]; then
@@ -75,6 +76,9 @@ xmg_monitor_draw() {
                 PROXY_VLESS_PORT)      v_port="$_sv" ;;
                 PROXY_SOCKS_ENABLED)   s_on="$_sv" ;;
                 PROXY_SOCKS_PORT)      s_port="$_sv" ;;
+                PROXY_SS2022_ENABLED)  ss2022_on="$_sv" ;;
+                PROXY_SS2022_LISTEN)   ss2022_listen="$_sv" ;;
+                PROXY_SS2022_PORT)     ss2022_port="$_sv" ;;
                 WARP_ENABLED)          [ -n "$_sv" ] && w_on="$_sv" ;;
                 WARP_MODE)             [ -n "$_sv" ] && w_mode="$_sv" ;;
                 WARP_GEO_MODE)         [ -n "$_sv" ] && w_geo="$_sv" ;;
@@ -137,8 +141,8 @@ xmg_monitor_draw() {
     xmg_monitor_print_status_line "80/HTTP" "$XMG_STATUS_PORT_80"
     xmg_monitor_print_status_line "443/HTTPS" "$XMG_STATUS_PORT_443"
 
-    local seen_ports=" 80 443 " pair="" p_on="" p_val="" p_lbl="" p_st=""
-    for pair in "REALITY:$r_on:$r_port" "VLESS:$v_on:$v_port" "SOCKS5:$s_on:$s_port"; do
+    local seen_ports=" " pair="" p_on="" p_val="" p_lbl="" p_st=""
+    for pair in "REALITY:$r_on:$r_port" "VLESS:$v_on:$v_port" "SOCKS5:$s_on:$s_port" "SS 2022:$ss2022_on:$ss2022_port"; do
         p_lbl="${pair%%:*}"
         p_on="${pair#*:}"
         p_val="${p_on#*:}"
@@ -157,6 +161,9 @@ xmg_monitor_draw() {
         else
             p_st="unknown"
         fi
+        if [ "$p_lbl" = "SS 2022" ] && [ -n "$ss2022_listen" ]; then
+            p_lbl="${p_lbl} (${ss2022_listen})"
+        fi
         xmg_monitor_print_status_line "${p_val}/${p_lbl}" "$p_st"
     done
     printf '\n'
@@ -171,7 +178,8 @@ xmg_monitor_draw() {
 }
 
 xmg_monitor_loop() {
-    local key=""
+    local key="" saved_int="" saved_term="" saved_exit=""
+    saved_int="$(trap -p INT)"; saved_term="$(trap -p TERM)"; saved_exit="$(trap -p EXIT)"
 
     trap 'xmg_monitor_cleanup; exit 130' INT TERM
     trap 'xmg_monitor_cleanup' EXIT
@@ -210,7 +218,10 @@ xmg_monitor_loop() {
                 q|Q)
                     xmg_monitor_show_cursor
                     xmg_monitor_clear
-                    trap - EXIT
+                    trap - INT TERM EXIT
+                    eval "$saved_int"
+                    eval "$saved_term"
+                    eval "$saved_exit"
                     return 0
                     ;;
                 *)
@@ -224,7 +235,10 @@ xmg_monitor_loop() {
             if [ "$_rc" -le 128 ]; then
                 xmg_monitor_show_cursor
                 xmg_monitor_clear
-                trap - EXIT
+                trap - INT TERM EXIT
+                    eval "$saved_int"
+                    eval "$saved_term"
+                    eval "$saved_exit"
                 return 0
             fi
         fi

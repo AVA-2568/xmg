@@ -6,6 +6,16 @@ t_assert "true 应通过" true
 t_contains "子串命中" "hello world" "lo wo"
 t_not_contains "子串未命中" "hello world" "zzz"
 t_equals "字符串相等" "abc" "abc"
+# 每次子 Bash 只验证一个方向，避免计数相互抵消。
+_SELFTEST_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib.sh"
+_arity_out="$(bash -c 'source "$1"; t_contains; t_contains 缺参 内容; t_not_contains; t_not_contains 缺参 内容; t_equals 缺参 内容; t_equals 多参 内容 内容 多余; t_summary' _ "$_SELFTEST_LIB" 2>&1)"
+t_contains '字符串断言缺参/equals 多参均失败' "$_arity_out" 'PASS=0 FAIL=6'
+_multi_ok="$(bash -c 'source "$1"; t_contains 全部命中 abc a b c; t_not_contains 全部不含 abc x y z; t_summary' _ "$_SELFTEST_LIB" 2>&1)"
+t_contains '多个 needle 全部满足仅计一次 PASS' "$_multi_ok" 'PASS=2 FAIL=0'
+_multi_missing="$(bash -c 'source "$1"; t_contains 最后缺失 abc a b MISSING; t_summary' _ "$_SELFTEST_LIB" 2>&1)"
+t_contains '最后一个 needle 缺失必须失败' "$_multi_missing" 'PASS=0 FAIL=1'
+_multi_forbidden="$(bash -c 'source "$1"; t_not_contains 最后命中 abc x y c; t_summary' _ "$_SELFTEST_LIB" 2>&1)"
+t_contains '最后一个禁止 needle 命中必须失败' "$_multi_forbidden" 'PASS=0 FAIL=1'
 
 # 验证失败会被正确计数。
 # 注意：不能用子 shell 验证——子 shell 内计数器自增不会影响外层，
@@ -84,6 +94,110 @@ t_contains "单参取反命令应判PASS且反向判FAIL" "$_mcD" "PASS=1 FAIL=1
 
 # 回归门禁：生产代码零 sed -i / 零 echo -e，测试代码零相对路径 source lib/
 _PROJ_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# 回归：runner 的每个用例都必须处于干净 shell 环境；前一用例不能泄漏变量、
+# builtin 同名函数、普通函数、errtrace 或 EXIT trap，且其 EXIT 清理应先完成。
+_ri_tmp="$(mktemp -d "${TMPDIR:-/tmp}/xmg-runner-isolation.XXXXXX")"
+RUNNER_FIXTURE_DIR="$_ri_tmp"
+export RUNNER_FIXTURE_DIR
+_ri_a="$_ri_tmp/01-contaminate.sh"
+_ri_b="$_ri_tmp/02-observe.sh"
+cat > "$_ri_a" <<'EOF'
+t_assert "污染用例能建立基线" true
+export RUNNER_LEAK_VAR=from-first-case
+command() { return 0; }
+chmod() { return 0; }
+install_only_function() { :; }
+ordinary_case_function() { :; }
+set -E
+trap 'printf done > "$RUNNER_FIXTURE_DIR/first-exit-ran"' EXIT
+EOF
+cat > "$_ri_b" <<'EOF'
+t_assert "普通导出变量不跨用例" test -z "${RUNNER_LEAK_VAR:-}"
+t_assert "command 函数覆写不跨用例" "! declare -F command >/dev/null"
+t_assert "chmod 函数覆写不跨用例" "! declare -F chmod >/dev/null"
+t_assert "安装脚本普通函数不跨用例" "! declare -F install_only_function >/dev/null"
+t_assert "普通用例函数不跨用例" "! declare -F ordinary_case_function >/dev/null"
+t_assert "errtrace shell option 不跨用例" "! shopt -qo errtrace"
+t_assert "EXIT trap 不跨用例" test -z "$(trap -p EXIT)"
+t_assert "前一用例 EXIT 清理已执行" test -f "$RUNNER_FIXTURE_DIR/first-exit-ran"
+t_assert "runner 导出 TESTS_DIR 到 case" bash -uc 'test -r "$TESTS_DIR/lib.sh"'
+EOF
+_ri_out="$(bash "$_PROJ_ROOT/tests/run.sh" "$_ri_a" "$_ri_b" 2>&1)"
+_ri_rc=$?
+t_equals "runner 隔离回归套件退出码" "$_ri_rc" "0"
+t_contains "runner 隔离回归套件断言全部通过" "$_ri_out" "PASS=10 FAIL=0"
+# 异常用例必须汇总失败：无收据、errexit、EXIT trap 非零，及 trap 隐藏 source 非零。
+printf 'exit 0\n' > "$_ri_tmp/early.sh"
+printf 'set -e\nfalse\n' > "$_ri_tmp/errexit.sh"
+printf "trap 'exit 13' EXIT\n" > "$_ri_tmp/trap.sh"
+printf "trap 'exit 0' EXIT\nreturn 7\n" > "$_ri_tmp/return.sh"
+_ri_bad="$(bash "$_PROJ_ROOT/tests/run.sh" "$_ri_tmp/early.sh" "$_ri_tmp/errexit.sh" "$_ri_tmp/trap.sh" "$_ri_tmp/return.sh" 2>&1)"
+_ri_rc=$?
+t_equals "runner 异常用例退出非零" "$_ri_rc" "1"
+t_contains "runner 汇总所有异常用例" "$_ri_bad" "early.sh: 未产生完整计数" "errexit.sh: 未产生完整计数" "trap.sh: 用例返回 0，进程退出 13" "return.sh: 用例返回 7，进程退出 0" "PASS=0 FAIL=4"
+rm -rf "$_ri_tmp"
+unset RUNNER_FIXTURE_DIR
+
+# 回归：评分器扫描需覆盖带引号 local 命令替换、read 选项、复合语句 eval、
+# 含告警/for/die 文案的真实网络请求，并忽略注释与 runner 的 unset 清理名单。
+_score_fixture="$(mktemp "${TMPDIR:-/tmp}/xmg-score-regression.XXXXXX")"
+cat > "$_score_fixture" <<'EOF'
+score_fixture() {
+    local quoted="$(printf value)"
+    local prefixed="prefix-$(printf value)"
+    local arithmetic=$((1 + 2))
+    local quoted_arithmetic="$((2 + 3))"
+    read -rsn1 -t 1 key
+    read -p 'prompt -r' -r answer
+    read -sr -p 'prompt' secret
+    read -s secret
+    read -p 'prompt' answer
+    result="$(eval printf value)"
+    if eval true; then :; fi
+    curl https://example.invalid || xmg_warn "failed for retry"
+    wget https://example.invalid || die "failed for retry"
+    curl --connect-timeout 5 --max-time 10 https://example.invalid
+    result="$(curl -w '%{http_code}|%{remote_ip}' \
+        --max-time 3 'https://example.invalid/?x=1&y=2')"
+    curl -w ' --max-time 3 ' https://example.invalid
+    wget -T 5 https://example.invalid
+}
+_xmg_score_dead_probe() { :; }
+# _xmg_score_dead_probe is mentioned here only and must remain unused.
+EOF
+PROD_FILES=("$_score_fixture")
+# shellcheck source=../score.sh
+source "$_PROJ_ROOT/tests/score.sh"
+t_equals "评分器识别命令替换并排除算术展开" "$(_score_count_sc2155)" "2"
+t_equals "评分器识别 read -s/-p 并正确解析 -rsn1/提示参数" "$(_score_count_read_without_r)" "2"
+t_equals "评分器识别命令替换与 if 中 eval" "$(_score_count_eval)" "2"
+t_equals "评分器仅识别网络命令自身选项且支持多行/引号" "$(_score_count_network_without_timeout)" "3"
+_score_quotes="$(mktemp "${TMPDIR:-/tmp}/xmg-score-quotes.XXXXXX")"
+cat > "$_score_quotes" <<'EOF'
+quoted_network_fixture() {
+    curl -w '--max-time 2' https://example.invalid
+    curl --max-time 2 'https://example.invalid/?value=--max-time'
+    curl \
+        -sS https://example.invalid \
+        --max-time 3
+    wget --timeout=4 https://example.invalid
+    wget 'https://example.invalid/-T5'
+}
+EOF
+PROD_FILES=("$_score_quotes")
+t_equals "URL/格式字符串中的超时文本不冒充选项" "$(_score_count_network_without_timeout)" "2"
+rm -f "$_score_quotes"
+PROD_FILES=("$_score_fixture")
+t_equals "评分器不把注释算作函数引用" "$(_score_count_dead_functions "$_score_fixture")" "1"
+rm -f "$_score_fixture"
+PROD_FILES=("$_PROJ_ROOT/xmg" "$_PROJ_ROOT/install.sh" "$_PROJ_ROOT"/lib/*.sh)
+
+# 验收脚本的无破坏性自检模式覆盖 /proc socket 解析：TCP 必须为 0A，
+# UDP 必须为 07，并分别识别 IPv4/IPv6 与本地端口字段。
+_accept_test_out="$(bash "$_PROJ_ROOT/tests/acceptance.sh" --selftest 2>&1)"
+_accept_test_rc=$?
+t_equals "验收 socket helper 自检退出码" "$_accept_test_rc" "0"
+t_contains "验收 socket helper 覆盖 TCP/UDP 与 IPv4/IPv6" "$_accept_test_out" "PASS=6 FAIL=0"
 _sed_i_hits="$(grep -rnE '\bsed[[:space:]]+-i\b' "$_PROJ_ROOT/xmg" "$_PROJ_ROOT/install.sh" "$_PROJ_ROOT/lib/" 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
 t_equals "生产代码 sed -i 清零" "$_sed_i_hits" ""
 _echo_e_hits="$(grep -rnE '\becho[[:space:]]+-e\b' "$_PROJ_ROOT/xmg" "$_PROJ_ROOT/install.sh" "$_PROJ_ROOT/lib/" 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
@@ -98,48 +212,32 @@ t_equals "生产代码无用 cat 管道清零" "$_cat_pipe_hits" ""
 _str_pipe_hits="$(grep -rnE '(^|[;&|[:space:]])(echo|printf)[[:space:]]+[^|]*\|[[:space:]]*(grep|awk|sed|tr|cut|wc)\b' "$_PROJ_ROOT/xmg" "$_PROJ_ROOT/install.sh" "$_PROJ_ROOT/lib/" 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | grep -vE '(echo|printf)[[:space:]]+[^|]*\$\([^)]*\|' || true)"
 t_equals "生产代码 echo/printf 字符串管道清零" "$_str_pipe_hits" ""
 
-_no_to_hits=""
-for _pf in "$_PROJ_ROOT/xmg" "$_PROJ_ROOT/install.sh" "$_PROJ_ROOT"/lib/*.sh; do
-    mapfile -t _plines < "$_pf"
-    _plen="${#_plines[@]}"
-    for (( _pi=0; _pi<_plen; _pi++ )); do
-        _pl="${_plines[$_pi]}"
-        [[ "$_pl" =~ ^[[:space:]]*# ]] && continue
-        if [[ "$_pl" =~ (^|[[:space:]\;\&\|\(])(curl|wget)[[:space:]]+ ]]; then
-            [[ "$_pl" == *"command -v"* || "$_pl" == *"--version"* || "$_pl" == *"for "* || "$_pl" == *"xmg_error"* || "$_pl" == *"xmg_warn"* || "$_pl" == *"die "* ]] && continue
-            _pblk="$_pl"
-            [ $((_pi + 1)) -lt "$_plen" ] && _pblk+=$'\n'"${_plines[$((_pi + 1))]}"
-            [ $((_pi + 2)) -lt "$_plen" ] && _pblk+=$'\n'"${_plines[$((_pi + 2))]}"
-            if [[ "$_pblk" != *"--max-time"* && "$_pblk" != *" -m "* && "$_pblk" != *"--timeout"* && "$_pblk" != *" -T "* && "$_pblk" != *"--connect-timeout"* ]]; then
-                _no_to_hits+="${_pf}:$((_pi + 1)) "
-            fi
-        fi
-    done
-done
-t_equals "生产代码网络请求超时保护全覆盖" "$_no_to_hits" ""
+t_equals "生产代码网络请求超时保护全覆盖" "$(_score_count_network_without_timeout)" "0"
 
-_cr_char=$'\r'
-_raw_cr_hits=""
-_t_file_has_cr() {
-    local _cr_file="$1" _cr_line=""
-    while IFS= read -r _cr_line || [ -n "$_cr_line" ]; do
-        case "$_cr_line" in
-            *"$_cr_char"*) return 0 ;;
-        esac
-    done < "$_cr_file"
-    return 1
+# 区分 CRLF 行尾与行内/EOF 裸 CR；不扫描/改写域外文件的正常 CRLF 工作树状态。
+_t_file_cr_kind() {
+    local _cr_line="" _saw_crlf=0
+    while IFS= read -r _cr_line; do
+        if [[ "${_cr_line%$'\r'}" == *$'\r'* ]]; then return 1; fi
+        [[ "$_cr_line" == *$'\r' ]] && _saw_crlf=1
+    done < "$1"
+    [[ "$_cr_line" == *$'\r'* ]] && return 1
+    [ "$_saw_crlf" -eq 1 ] && return 2
+    return 0
 }
-for _cr_file in "$_PROJ_ROOT/xmg" "$_PROJ_ROOT/install.sh"; do
-    if _t_file_has_cr "$_cr_file"; then
-        _raw_cr_hits="${_raw_cr_hits:+$_raw_cr_hits$'\n'}$_cr_file"
-    fi
+_cr_fixture="$(mktemp "${TMPDIR:-/tmp}/xmg-cr-regression.XXXXXX")"
+printf 'CRLF\r\nLF\n' > "$_cr_fixture"
+_t_file_cr_kind "$_cr_fixture"; t_equals 'CRLF 不误判为裸 CR' "$?" '2'
+printf 'inside\rline\n' > "$_cr_fixture"
+_t_file_cr_kind "$_cr_fixture"; t_equals '发现行内裸 CR' "$?" '1'
+printf 'trailing\r' > "$_cr_fixture"
+_t_file_cr_kind "$_cr_fixture"; t_equals '发现 EOF 裸 CR' "$?" '1'
+rm -f "$_cr_fixture"
+_raw_cr_hits=""
+for _cr_file in "$_PROJ_ROOT/xmg" "$_PROJ_ROOT/install.sh" "$_PROJ_ROOT"/lib/*.sh \
+    "$_PROJ_ROOT"/tests/*.sh "$_PROJ_ROOT"/tests/cases/*.sh; do
+    _cr_rc=0; _t_file_cr_kind "$_cr_file" || _cr_rc=$?
+    [ "$_cr_rc" -ne 1 ] || _raw_cr_hits+="$_cr_file"$'\n'
 done
-while IFS= read -r -d '' _cr_file; do
-    if _t_file_has_cr "$_cr_file"; then
-        _raw_cr_hits="${_raw_cr_hits:+$_raw_cr_hits$'\n'}$_cr_file"
-    fi
-done < <(find "$_PROJ_ROOT/lib" "$_PROJ_ROOT/tests/cases" -type f -print0 2>/dev/null)
-unset -f _t_file_has_cr
-unset _cr_char _cr_file _cr_line
-
-t_equals "生产与测试脚本零裸CR控制字符" "$_raw_cr_hits" ""
+t_equals "生产与测试脚本零裸 CR（CRLF 行尾不误报）" "$_raw_cr_hits" ""
+unset -f _t_file_cr_kind

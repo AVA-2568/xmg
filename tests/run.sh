@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 测试入口 — 用法: bash xmg/tests/run.sh [case_file...]
+# 测试入口 — 用法: bash tests/run.sh [case_file...]
+# 每个 case 使用独立 Bash；断言收据与进程退出码分别汇总。
 # shellcheck shell=bash
 unset BASH_ENV ENV 2>/dev/null || true
 set -uo pipefail
@@ -9,71 +10,56 @@ cd "$TESTS_DIR/.." || exit 1
 # shellcheck source=lib.sh
 source "$TESTS_DIR/lib.sh"
 
-_RUN_ORIG_PATH="$PATH"
-_RUN_ORIG_IFS="$IFS"
-_RUN_ORIG_TMPDIR="$TMPDIR"
-
 if [ "$#" -gt 0 ]; then
     CASES=("$@")
 else
     CASES=("$TESTS_DIR"/cases/test_*.sh)
 fi
 
-if [ ! -d "$TESTS_DIR/cases" ]; then
-    mkdir -p "$TESTS_DIR/cases"
-fi
-
-if [ ! -f "${CASES[0]}" ]; then
-    printf '无用例可运行: %s\n' "$TESTS_DIR/cases" >&2
-    exit 1
-fi
-
+_RUN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/xmg-runner.XXXXXX")" || exit 1
+trap 'rm -rf -- "$_RUN_TMP"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+_RUN_INDEX=0
 for case_file in "${CASES[@]}"; do
-    [ -f "$case_file" ] || continue
-    printf '== %s ==\n' "$(basename "$case_file")" >&2
-
-    # 恢复基础环境并清理前序用例导出的 XMG_* / MOCK_* 变量与模块加载守卫
-    export PATH="$_RUN_ORIG_PATH"
-    export TMPDIR="$_RUN_ORIG_TMPDIR"
-    IFS="$_RUN_ORIG_IFS"
-    unset LC_ALL 2>/dev/null || true
-
-    for _xmg_g in "${!XMG_@}"; do
-        unset "$_xmg_g" 2>/dev/null || true
-    done
-    for _mock_g in "${!MOCK_@}"; do
-        unset "$_mock_g" 2>/dev/null || true
-    done
-
-    # 清理模块加载哨兵函数及前序用例可能覆写的全局桩函数，确保每个用例完整重加载所需模块
-    unset -f xmg_svc_supported xmg_info xmg_warn xmg_error xmg_die xmg_color_init \
-             xmg_state_init xmg_state_get xmg_render_config xmg_core_version xmg_core_install \
-             xmg_detect_virt xmg_detect_mem_profile xmg_detect_mem_total_kb xmg_detect_mem_total_mb \
-             xmg_detect_network xmg_detect_container_restricted \
-             xmg_xray_gomemlimit xmg_xray_patch_systemd_unit xmg_service_active_read xmg_ssh_effective \
-             sysctl dd mkswap swapon swapoff chattr ip curl systemctl rc-service rc-update \
-             ufw iptables ip6tables fail2ban-client unbound chronyd ntpd vnstat \
-             die xmg_require_root xmg_confirm _xmg_read xmg_pause 2>/dev/null || true
-    unset PARAMS 2>/dev/null || true
-    while IFS= read -r _run_fn; do
-        case "$_run_fn" in
-            xmg_*|_xmg_*|_state_*|_st_*|_warp_*)
-                unset -f "$_run_fn" 2>/dev/null || true
-                ;;
-        esac
-    done < <(compgen -A function)
-    unset _run_fn 2>/dev/null || true
-
-    # shellcheck source=/dev/null
-    source "$case_file"
-
-    # 若当前用例注册了 EXIT trap，立即执行清理并重置 trap，防止跨用例覆盖或遗留临时目录
-    _case_exit_trap="$(trap -p EXIT | sed -E "s/^trap -- '(.*)' EXIT$/\1/")"
-    if [ -n "$_case_exit_trap" ]; then
-        eval "$_case_exit_trap" 2>/dev/null || true
-        trap - EXIT
+    _RUN_INDEX=$((_RUN_INDEX + 1))
+    if [ ! -f "$case_file" ]; then
+        t_fail "用例不存在: $case_file"
+        continue
+    fi
+    printf '== %s ==\n' "${case_file##*/}" >&2
+    _RUN_RESULT="$_RUN_TMP/$_RUN_INDEX.counts"
+    _RUN_RC=0
+    # if 包住的是新进程；不会像 if source/函数那样屏蔽 case 内的 set -e。
+    # 不安装子进程 EXIT trap，让用例自己的 trap 在进程退出时原生执行。
+    if BASH_ENV= ENV= "$BASH" --noprofile --norc -uo pipefail -c '
+        export TESTS_DIR="${1%/*}"
+        builtin source "$1"
+        readonly _runner_result="$3"
+        builtin source "$2"
+        _runner_case_rc=$?
+        builtin printf "%s %s %s\n" "$TESTS_PASS" "$TESTS_FAIL" "$_runner_case_rc" > "$_runner_result" || builtin exit 1
+        if [ "$_runner_case_rc" -ne 0 ] || [ "$TESTS_FAIL" -ne 0 ]; then
+            builtin exit 1
+        fi
+    ' _ "$TESTS_DIR/lib.sh" "$case_file" "$_RUN_RESULT"; then
+        _RUN_RC=0
+    else
+        _RUN_RC=$?
+    fi
+    _RUN_PASS=""; _RUN_FAIL=""; _RUN_CASE_RC=""; _RUN_EXTRA=""
+    if [ -f "$_RUN_RESULT" ] \
+        && IFS=' ' read -r _RUN_PASS _RUN_FAIL _RUN_CASE_RC _RUN_EXTRA < "$_RUN_RESULT" \
+        && [[ "$_RUN_PASS" =~ ^[0-9]+$ && "$_RUN_FAIL" =~ ^[0-9]+$ && "$_RUN_CASE_RC" =~ ^[0-9]+$ ]] \
+        && [ -z "$_RUN_EXTRA" ]; then
+        TESTS_PASS=$((TESTS_PASS + 10#$_RUN_PASS))
+        TESTS_FAIL=$((TESTS_FAIL + 10#$_RUN_FAIL))
+        # 即使用例的 EXIT trap 执行 exit 0，source 的非零返回值也不能被抹掉。
+        if [ "$_RUN_FAIL" -eq 0 ] && { [ "$_RUN_CASE_RC" -ne 0 ] || [ "$_RUN_RC" -ne 0 ]; }; then
+            t_fail "${case_file##*/}: 用例返回 $_RUN_CASE_RC，进程退出 $_RUN_RC"
+        fi
+    else
+        t_fail "${case_file##*/}: 未产生完整计数，rc=$_RUN_RC（提前 exit/errexit/语法错误）"
     fi
 done
-
-rm -rf "$TESTS_DIR/.tmp" 2>/dev/null || true
 t_summary

@@ -89,9 +89,12 @@ xmg_state_defaults() {
         'PROXY_EXTERNAL_PORT=' \
         'PROXY_VLESS_EXTERNAL_PORT=' \
         'PROXY_REALITY_EXTERNAL_PORT=' \
+        'PROXY_SS2022_EXTERNAL_PORT=' \
         'PROXY_PUBLIC_HOST=' \
         'PROXY_VLESS_DOMAIN=' \
         'PROXY_VLESS_UUID=' \
+        'PROXY_VLESS_ENCRYPTION=' \
+        'PROXY_VLESS_DECRYPTION=' \
         'PROXY_VLESS_PATH=/' \
         'PROXY_VLESS_MODE=auto' \
         'PROXY_VLESS_CERT_SOURCE=user' \
@@ -108,6 +111,11 @@ xmg_state_defaults() {
         'PROXY_REALITY_PRIVATE_KEY=' \
         'PROXY_REALITY_PUBLIC_KEY=' \
         'PROXY_REALITY_SHORT_ID=' \
+        'PROXY_SS2022_ENABLED=0' \
+        "PROXY_SS2022_LISTEN=$def_listen" \
+        'PROXY_SS2022_PORT=8388' \
+        'PROXY_SS2022_METHOD=2022-blake3-aes-128-gcm' \
+        'PROXY_SS2022_PASSWORD=' \
         'XMG_BUFFER_SIZE=4' \
         'XMG_BACKUP_KEEP=5' \
         'XRAY_CHANNEL=preview' \
@@ -269,17 +277,18 @@ xmg_state_init() {
     # 目录里放着 SOCKS5 密码文件：若目录已存在且是 755（历史遗留、手工建过、
     # 或被别的工具改过），跳过后密码文件就落在 755 目录里，同机其他用户可读。
     # chmod 幂等，多一次 fork 换掉这个窗口。
-    chmod 700 "$XMG_XRAY_STATE_DIR" 2>/dev/null || true
+    chmod 700 "$XMG_XRAY_STATE_DIR" 2>/dev/null || return 1
 
     if [ ! -f "$XMG_STATE_FILE" ]; then
-        xmg_state_defaults > "$XMG_STATE_FILE" || {
+        local initial=""
+        initial="$(umask 077; mktemp "$XMG_XRAY_STATE_DIR/.state.XXXXXX")" || return 1
+        if ! xmg_state_defaults > "$initial" || ! chmod 600 "$initial" || ! mv -f "$initial" "$XMG_STATE_FILE"; then
+            rm -f "$initial"
             xmg_error "无法写入初始状态: $XMG_STATE_FILE"
             return 1
-        }
+        fi
     fi
-    # 与目录同理，无条件收紧：state.env 里是密码明文。
-    # 评审只点了目录，但这是同一行代码的同一个毛病——已存在的 644 文件同样该收紧。
-    chmod 600 "$XMG_STATE_FILE" 2>/dev/null || true
+    chmod 600 "$XMG_STATE_FILE" 2>/dev/null || return 1
     xmg_state_load
 }
 
@@ -297,6 +306,11 @@ xmg_state_load() {
             esac
             key="${line%%=*}"
             val="${line#*=}"
+            if ! _xmg_state_key_ok "$key"; then
+                xmg_error "状态文件含非法键名: '$key'"
+                rc=2
+                continue
+            fi
             # 去除 CRLF 残留（Windows 编辑过的 state.env 会带\r）
             XMG_STATE["$key"]="${val%$'\r'}"
         done < "$XMG_STATE_FILE"
@@ -466,26 +480,20 @@ xmg_state_commit_draft() {
             return 1
         }
     fi
-    chmod 700 "$XMG_XRAY_STATE_DIR" 2>/dev/null || true
+    chmod 700 "$XMG_XRAY_STATE_DIR" 2>/dev/null || return 1
 
     local tmp=""
-    tmp="$XMG_XRAY_STATE_DIR/.state.$$"
-    if ( set -o noclobber; : > "$tmp" ) 2>/dev/null; then
-        :
-    else
-        tmp="$XMG_XRAY_STATE_DIR/.state.$$.$RANDOM"
-        ( set -o noclobber; : > "$tmp" ) 2>/dev/null || {
-            xmg_error "无法在 $XMG_XRAY_STATE_DIR 创建临时文件"
-            return 1
-        }
-    fi
+    tmp="$(umask 077; mktemp "$XMG_XRAY_STATE_DIR/.state.XXXXXX")" || {
+        xmg_error "无法在 $XMG_XRAY_STATE_DIR 创建临时文件"
+        return 1
+    }
 
     _xmg_state_render_merged "$tmp" || {
         rm -f "$tmp"
         return 1
     }
 
-    chmod 600 "$tmp" 2>/dev/null || true
+    chmod 600 "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
     mv -f "$tmp" "$XMG_STATE_FILE" || {
         rm -f "$tmp"
         xmg_error "无法替换状态文件: $XMG_STATE_FILE"
@@ -588,39 +596,47 @@ _xmg_state_validate_onoff() {
 }
 
 _xmg_state_validate_positive_int() {
-    local key="${1:-}" val="${2:-}"
-    if [[ ! "$val" =~ ^[0-9]+$ ]] || [ "$val" -lt 1 ]; then
-        xmg_error "$key 必须为正整数: '$val'"
+    local key="${1:-}" val="${2:-}" maximum="${3:-2147483647}"
+    if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+        xmg_error "$key 必须为正整数"
+        return 2
+    fi
+    while [ "${#val}" -gt 1 ] && [ "${val:0:1}" = 0 ]; do val="${val:1}"; done
+    if [ "${#val}" -gt "${#maximum}" ] || [ "$val" -lt 1 ] || [ "$val" -gt "$maximum" ]; then
+        xmg_error "$key 超出范围 1-$maximum"
         return 2
     fi
     return 0
 }
 
 xmg_state_validate() {
-    local socks_on vless_on reality_on _bufsz _bufauto _keep
+    local socks_on vless_on reality_on ss2022_on _bufsz _bufauto _keep
 
     _state_val socks_on PROXY_SOCKS_ENABLED
     _state_val vless_on PROXY_VLESS_ENABLED
     _state_val reality_on PROXY_REALITY_ENABLED
+    _state_val ss2022_on PROXY_SS2022_ENABLED
 
     _xmg_state_validate_onoff PROXY_SOCKS_ENABLED "$socks_on" || return 2
     _xmg_state_validate_onoff PROXY_VLESS_ENABLED "$vless_on" || return 2
     _xmg_state_validate_onoff PROXY_REALITY_ENABLED "$reality_on" || return 2
+    _xmg_state_validate_onoff PROXY_SS2022_ENABLED "$ss2022_on" || return 2
+
 
     # bufferSize 恒为小值，仅校验为正整数；XMG_BUFFER_AUTO 只能为 0 或 1
     _state_val _bufsz XMG_BUFFER_SIZE
-    _xmg_state_validate_positive_int XMG_BUFFER_SIZE "$_bufsz" || return 2
+    _xmg_state_validate_positive_int XMG_BUFFER_SIZE "$_bufsz" 1024 || return 2
     _state_val _bufauto XMG_BUFFER_AUTO
     _xmg_state_validate_onoff XMG_BUFFER_AUTO "$_bufauto" || return 2
     # 备份保留份数
     _state_val _keep XMG_BACKUP_KEEP
-    _xmg_state_validate_positive_int XMG_BACKUP_KEEP "$_keep" || return 2
+    _xmg_state_validate_positive_int XMG_BACKUP_KEEP "$_keep" 100 || return 2
 
     # NAT 外部映射端口：空 = 未声明；非空必须是合法端口。
     # 不校验会让 --external-port abc / 70000 静默落盘，分享链接再悄悄退回内部端口。
     # 优先取方案级（VLESS/REALITY 各自映射），全局 PROXY_EXTERNAL_PORT 作单入站兜底。
     local _ext_key="" _ext_val=""
-    for _ext_key in PROXY_EXTERNAL_PORT PROXY_VLESS_EXTERNAL_PORT PROXY_REALITY_EXTERNAL_PORT; do
+    for _ext_key in PROXY_EXTERNAL_PORT PROXY_VLESS_EXTERNAL_PORT PROXY_REALITY_EXTERNAL_PORT PROXY_SS2022_EXTERNAL_PORT; do
         _state_val _ext_val "$_ext_key"
         if [ -n "$_ext_val" ]; then
             xmg_state_validate_port "$_ext_val" || return 2
@@ -812,8 +828,8 @@ xmg_state_validate() {
         fi
 
         _state_val rpk PROXY_REALITY_PRIVATE_KEY
-        if [ -z "$rpk" ]; then
-            xmg_error "REALITY 启用时 privateKey 不能为空（执行 xmg proxy keygen 生成）"
+        if [[ ! "$rpk" =~ ^([A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$ ]]; then
+            xmg_error "REALITY privateKey 必须是 32 字节 X25519 Base64 密钥（执行 xmg proxy keygen 生成）"
             return 2
         fi
 
@@ -836,12 +852,49 @@ xmg_state_validate() {
         fi
     fi
 
+    if [ "$vless_on" = "1" ]; then
+        local vless_encryption vless_decryption
+        _state_val vless_encryption PROXY_VLESS_ENCRYPTION
+        _state_val vless_decryption PROXY_VLESS_DECRYPTION
+        if [ -z "$vless_encryption" ] || [ -z "$vless_decryption" ] || [ "$vless_decryption" = "none" ]; then
+            xmg_error "VLESS+TLS 必须重新配置有效的 encryption/decryption 配对值（执行 xray vlessenc 生成）"
+            return 2
+        fi
+    fi
+
+    local ss_port ss_listen ss_method ss_password
+    if [ "$ss2022_on" = "1" ]; then
+        _state_val ss_port PROXY_SS2022_PORT
+        xmg_state_validate_port "$ss_port" || return 2
+        _state_val ss_listen PROXY_SS2022_LISTEN
+        xmg_state_validate_ipv4or6 "$ss_listen" || return 2
+        _state_val ss_method PROXY_SS2022_METHOD
+        [ "$ss_method" = "2022-blake3-aes-128-gcm" ] || {
+            xmg_error "当前仅支持 SS 2022 2022-blake3-aes-128-gcm"
+            return 2
+        }
+        _state_val ss_password PROXY_SS2022_PASSWORD
+        if [[ ! "$ss_password" =~ ^[A-Za-z0-9+/]{21}[AQgw]==$ ]]; then
+            xmg_error "SS 2022 AES-128-GCM 密钥必须是 16 字节 Base64；可用 openssl rand -base64 16 生成"
+            return 2
+        fi
+    fi
+
     # 端口冲突：任一两个启用的入站共用同一端口，Xray 会因 bind 失败起不来。
     # TLS 与 REALITY 的 TLS 终结点互斥，只能分端口，不能共用一个 443。
-    local p_socks="" p_vless="" p_reality=""
+    local p_socks="" p_vless="" p_reality="" p_ss2022="" _named_port="" _other_port=""
     [ "$socks_on" = "1" ] && _state_val p_socks PROXY_SOCKS_PORT
     [ "$vless_on" = "1" ] && _state_val p_vless PROXY_VLESS_PORT
     [ "$reality_on" = "1" ] && _state_val p_reality PROXY_REALITY_PORT
+    [ "$ss2022_on" = "1" ] && _state_val p_ss2022 PROXY_SS2022_PORT
+
+    local _port_name="" _port_value=""
+    for _port_name in p_socks p_vless p_reality p_ss2022; do
+        _port_value="${!_port_name}"
+        [ -n "$_port_value" ] || continue
+        while [ "${#_port_value}" -gt 1 ] && [ "${_port_value:0:1}" = 0 ]; do _port_value="${_port_value:1}"; done
+        printf -v "$_port_name" '%s' "$((10#$_port_value))"
+    done
 
     if [ -n "$p_socks" ] && [ -n "$p_vless" ] && [ "$p_socks" = "$p_vless" ]; then
         xmg_error "端口冲突：SOCKS5 与 VLESS 均使用端口 $p_socks，请为其中一个更换端口"
@@ -854,6 +907,16 @@ xmg_state_validate() {
     if [ -n "$p_vless" ] && [ -n "$p_reality" ] && [ "$p_vless" = "$p_reality" ]; then
         xmg_error "端口冲突：VLESS(TLS) 与 REALITY 均使用端口 $p_vless（TLS 终结点不同，必须分端口）"
         return 2
+    fi
+
+    if [ -n "$p_ss2022" ]; then
+        for _named_port in "SOCKS5:$p_socks" "VLESS:$p_vless" "REALITY:$p_reality"; do
+            _other_port="${_named_port#*:}"
+            [ -n "$_other_port" ] && [ "$p_ss2022" = "$_other_port" ] && {
+                xmg_error "端口冲突：SS 2022 与 ${_named_port%%:*} 均使用端口 $p_ss2022"
+                return 2
+            }
+        done
     fi
 
     # WARP 状态校验

@@ -176,7 +176,7 @@ t_assert "authorized_keys 仅有注释无有效公钥时阻断禁用密码" [ "$
 # Case D: authorized_keys 包含有效公钥时允许加固
 cat << 'KEYS_VALID' > "$MOCK_KEYS"
 # Managed by admin
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGo4k9qQyI+b929837498729384729384729384 admin@workstation
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g admin@workstation
 KEYS_VALID
 
 _VALID_KEY_RC="$(bash -c '
@@ -197,3 +197,70 @@ t_equals "存在有效公钥时允许禁用密码登录" "$_VALID_RC" "0"
 export PATH="$_SAVED_PATH"
 unset MOCK_SYS_LOG XMG_SSH_F2B_JAIL_CONF XMG_SSH_SOCKET_DROPIN_CONF XMG_SSH_CONFIG XMG_SSH_DROPIN_CONF XMG_SSH_AUTH_KEYS
 rm -rf "$TMP_SSH_DIR"
+# --- 5. 多空格和制表符 Port 配置解析 ---
+source "$TESTS_DIR/../lib/ssh.sh"
+_SSH_WS_TMP="$(mktemp -d)"
+printf 'Port   2222\n' > "$_SSH_WS_TMP/spaces.conf"
+printf 'Port\t2022\n' > "$_SSH_WS_TMP/tabs.conf"
+_SSH_PORT_SPACES="$(XMG_SSH_CONFIG="$_SSH_WS_TMP/spaces.conf" _xmg_ssh_conf_lookup Port 2>/dev/null || true)"
+_SSH_PORT_TABS="$(XMG_SSH_CONFIG="$_SSH_WS_TMP/tabs.conf" _xmg_ssh_conf_lookup Port 2>/dev/null || true)"
+t_equals "Port 多空格解析为 2222" "$_SSH_PORT_SPACES" "2222"
+t_equals "Port 制表符解析为 2022" "$_SSH_PORT_TABS" "2022"
+
+# --- 6. socket-activated 服务先停 ssh.service 再重启 socket ---
+mkdir -p "$_SSH_WS_TMP/bin"
+cat > "$_SSH_WS_TMP/bin/sshd" <<'MOCK'
+#!/usr/bin/env bash
+[ "$1" = "-t" ] && exit 0
+[ "$1" = "-T" ] && printf 'port 2222\n'
+exit 0
+MOCK
+cat > "$_SSH_WS_TMP/bin/systemctl" <<'MOCK'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "$MOCK_SOCKET_LIFECYCLE_LOG"
+exit 0
+MOCK
+chmod +x "$_SSH_WS_TMP/bin/sshd" "$_SSH_WS_TMP/bin/systemctl"
+: > "$_SSH_WS_TMP/socket.log"
+_SSH_SOCKET_SEQ_RC=0
+PATH="$_SSH_WS_TMP/bin:$PATH" MOCK_SOCKET_LIFECYCLE_LOG="$_SSH_WS_TMP/socket.log" \
+XMG_SSH_HAS_SOCKET=1 XMG_SSH_SOCKET_DROPIN_CONF="$_SSH_WS_TMP/listen.conf" \
+XMG_SSH_CONFIG="$_SSH_WS_TMP/sshd_config" XMG_SSH_DROPIN_CONF="$_SSH_WS_TMP/security.conf" \
+MOCK_INIT=systemd XMG_SYSTEMD_DIR="$_SSH_WS_TMP/systemd" bash -c '
+    source "$1/lib/ssh.sh"
+    xmg_init_use_systemd_units() { return 0; }
+    xmg_ssh_effective() { [ "$1" = port ] && printf 2222 || printf yes; }
+    xmg_ssh_get_port() { printf 2222; }
+    xmg_ssh_apply
+' _ "$TESTS_DIR/.." >/dev/null 2>&1 || _SSH_SOCKET_SEQ_RC=$?
+t_equals "socket 激活端口更新成功" "$_SSH_SOCKET_SEQ_RC" "0"
+_SSH_STOP_LINE="$(grep -nxF 'systemctl stop ssh.service' "$_SSH_WS_TMP/socket.log" | head -n 1 | cut -d: -f1)"
+_SSH_RESTART_LINE="$(grep -nxF 'systemctl restart ssh.socket' "$_SSH_WS_TMP/socket.log" | head -n 1 | cut -d: -f1)"
+t_assert "重启 ssh.socket 前先停止活动 ssh.service" bash -c '[ -n "$1" ] && [ -n "$2" ] && [ "$1" -lt "$2" ]' _ "$_SSH_STOP_LINE" "$_SSH_RESTART_LINE"
+
+# --- 7. SSH 端口回滚恢复原 socket drop-in，原先不存在则删除新增文件 ---
+printf 'ListenStream=22\n# retained\n' > "$_SSH_WS_TMP/original-listen.conf"
+printf 'ListenStream=2222\n' > "$_SSH_WS_TMP/listen.conf"
+: > "$_SSH_WS_TMP/main.bak"
+: > "$_SSH_WS_TMP/dropin.bak"
+cp "$_SSH_WS_TMP/original-listen.conf" "$_SSH_WS_TMP/socket.bak"
+XMG_SSH_SOCKET_DROPIN_CONF="$_SSH_WS_TMP/listen.conf" XMG_SSH_CONFIG="$_SSH_WS_TMP/sshd_config" \
+XMG_SSH_DROPIN_CONF="$_SSH_WS_TMP/security.conf" bash -c '
+    source "$1/lib/ssh.sh"
+    xmg_ssh_apply() { return 0; }
+    _xmg_ssh_restore_conf "$2/dropin.bak" "$2/main.bak" "$2/socket.bak"
+' _ "$TESTS_DIR/.." "$_SSH_WS_TMP" >/dev/null 2>&1
+_SSH_SOCKET_RESTORED="$(cat "$_SSH_WS_TMP/listen.conf")"
+t_equals "回滚恢复 socket drop-in 原内容" "$_SSH_SOCKET_RESTORED" "$(cat "$_SSH_WS_TMP/original-listen.conf")"
+rm -f "$_SSH_WS_TMP/listen.conf"
+XMG_SSH_SOCKET_DROPIN_CONF="$_SSH_WS_TMP/listen.conf" XMG_SSH_CONFIG="$_SSH_WS_TMP/sshd_config" \
+XMG_SSH_DROPIN_CONF="$_SSH_WS_TMP/security.conf" bash -c '
+    source "$1/lib/ssh.sh"
+    xmg_ssh_apply() { return 0; }
+    _xmg_ssh_restore_conf "" "" ""
+' _ "$TESTS_DIR/.." >/dev/null 2>&1
+t_assert "回滚删除本次新增的 socket drop-in" test ! -e "$_SSH_WS_TMP/listen.conf"
+rm -rf "$_SSH_WS_TMP"
+
+# 门禁只允许直接给 awk 提供输入，避免无用 printf 管道。
+t_assert "SSH 无 printf 到 awk 的字符串管道" bash -c '! grep -E "printf.*[|][[:space:]]*awk" "$1"' _ "$SSH_SRC"

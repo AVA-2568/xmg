@@ -170,7 +170,7 @@ t_assert "严重故障显式模拟时返回码为 1" bash -c '
 '
 
 # --- 6. CLI 端到端调用验证 ---
-t_assert "xmg doctor --dry-run CLI 返回 0" env XMG_HOME="$SRC" XMG_LIB_DIR="$SRC/lib" MOCK_XRAY_CONFIG_VALID=1 bash "$MAIN" doctor --dry-run
+t_assert "xmg doctor --dry-run CLI 返回 0" env XMG_HOME="$SRC" XMG_LIB_DIR="$SRC/lib" MOCK_XRAY_CONFIG_VALID=1 MOCK_NET_IPV4=1 MOCK_NET_IPV6=1 MOCK_NET_NAT=0 MOCK_NET_NAT64=0 MOCK_DOH_LATENCY="1ms" bash "$MAIN" doctor --dry-run
 
 # --- 7. Task 4 回归：证书检测与 DoH 延迟接口单元测试 ---
 t_assert "定义 _xmg_doctor_get_cert_status 函数" declare -F _xmg_doctor_get_cert_status
@@ -257,3 +257,74 @@ if [ -n "$_TE_PRE_LIB" ]; then
 else
     unset XMG_LIB_DIR
 fi
+
+# --- 11. doctor 独立加载并在主 shell 加载 state.env ---
+T_DOCTOR_STATE="$(mktemp -d)"
+mkdir -p "$T_DOCTOR_STATE/etc/xray"
+printf 'PROXY_SS2022_ENABLED=1\nPROXY_SS2022_PORT=2443\nWARP_ENABLED=0\nWARP_MODE=global\n' > "$T_DOCTOR_STATE/etc/xray/state.env"
+_DOCTOR_STATE_OUT="$(XMG_HOME="$T_DOCTOR_STATE" XMG_ETC_DIR="$T_DOCTOR_STATE/etc" \
+    XMG_XRAY_STATE_DIR="$T_DOCTOR_STATE/etc/xray" XMG_STATE_FILE="$T_DOCTOR_STATE/etc/xray/state.env" \
+    XMG_LIB_DIR="$SRC/lib" MOCK_NET_IPV4=1 MOCK_NET_IPV6=1 MOCK_NET_NAT=0 MOCK_NET_NAT64=0 \
+    MOCK_XRAY_VERSION='Xray test' MOCK_XRAY_STATUS=running MOCK_XRAY_CONFIG_VALID=1 \
+    MOCK_DOH_LATENCY='1ms (优秀)' bash -c '
+        source "$1/lib/common.sh"; source "$1/lib/detect.sh"; source "$1/lib/system.sh"; source "$1/lib/doctor.sh"
+        xmg_doctor_run --dry-run >/dev/null 2>&1 || true
+        printf "STATE=%s" "$(xmg_state_get PROXY_SS2022_ENABLED 0)"
+    ' _ "$SRC" 2>&1)"
+t_contains "doctor 返回后父 shell 状态包含 SS2022 开关" "$_DOCTOR_STATE_OUT" "STATE=1"
+
+# --- 12. --dry-run 不调用 curl/nslookup 等外部网络探测 ---
+_DOCTOR_NET_LOG="$T_DOCTOR_STATE/network.log"
+: > "$_DOCTOR_NET_LOG"
+_DOCTOR_DRY_OUT="$(MOCK_NET_IPV4=1 MOCK_NET_IPV6=1 MOCK_NET_NAT=0 MOCK_NET_NAT64=0 \
+    MOCK_XRAY_VERSION='Xray test' MOCK_XRAY_STATUS=running MOCK_XRAY_CONFIG_VALID=1 \
+    XMG_TEST_MODE=0 MOCK_DOH_LATENCY= \
+    bash -c '
+        source "$1/lib/common.sh"; source "$1/lib/detect.sh"; source "$1/lib/system.sh"; source "$1/lib/doctor.sh"
+        DOCTOR_NET_LOG="${2#DOCTOR_NET_LOG=}"
+        curl() { printf "curl\\n" >> "$DOCTOR_NET_LOG"; return 0; }
+        nslookup() { printf "nslookup\\n" >> "$DOCTOR_NET_LOG"; return 0; }
+        xmg_doctor_run --dry-run >/dev/null 2>&1 || true
+    ' _ "$SRC" DOCTOR_NET_LOG="$_DOCTOR_NET_LOG" 2>&1)"
+t_equals "doctor dry-run 未产生任何网络探测调用" "$(cat "$_DOCTOR_NET_LOG")" ""
+
+# --- 13. 已配置服务停服/端口未监听时返回 CRITICAL ---
+_DOCTOR_STOP_RC=0
+MOCK_NET_IPV4=1 MOCK_NET_IPV6=1 MOCK_NET_NAT=0 MOCK_NET_NAT64=0 \
+MOCK_XRAY_VERSION='Xray test' MOCK_XRAY_STATUS=stopped MOCK_XRAY_CONFIG_VALID=1 \
+MOCK_DOH_LATENCY='1ms (优秀)' xmg_doctor_run --dry-run >/dev/null 2>&1 || _DOCTOR_STOP_RC=$?
+t_equals "Xray 已配置但停服时 doctor 返回严重故障码 1" "$_DOCTOR_STOP_RC" "1"
+
+# --- 14. doctor UDP、cgroup 可用内存和 state 端口探测 ---
+_DOCTOR_UDP_HEX=""
+printf -v _DOCTOR_UDP_HEX '%04X' 2443
+printf 'sl local_address rem_address st tx_queue:rx_queue tr tm->when retrnsmt uid timeout inode ref pointer drops\n 0: 00000000:%s 00000000:0000 07 0:0 00:0 0 0 0 1 0 0 0 0 0\n' "$_DOCTOR_UDP_HEX" > "$T_DOCTOR_STATE/udp"
+_DOCTOR_UDP_RC=0
+XMG_PROC_NET_UDP_FILE="$T_DOCTOR_STATE/udp" XMG_PROC_NET_UDP6_FILE="$T_DOCTOR_STATE/udp6" \
+    _xmg_doctor_udp_port_listening 2443 || _DOCTOR_UDP_RC=$?
+t_equals "doctor 在 /proc/net/udp 中识别监听端口" "$_DOCTOR_UDP_RC" "0"
+
+printf 'MemTotal: 4194304 kB\nMemAvailable: 3145728 kB\n' > "$T_DOCTOR_STATE/meminfo"
+printf '536870912\n' > "$T_DOCTOR_STATE/memory.max"
+printf '419430400\n' > "$T_DOCTOR_STATE/memory.current"
+_DOCTOR_MEM="$(XMG_MEMINFO_FILE="$T_DOCTOR_STATE/meminfo" XMG_CGROUP_MEMORY_MAX="$T_DOCTOR_STATE/memory.max" \
+    XMG_CGROUP_MEMORY_CURRENT="$T_DOCTOR_STATE/memory.current" XMG_CGROUP_MEMORY_LIMIT="$T_DOCTOR_STATE/no-v1" \
+    _xmg_doctor_get_memory_summary)"
+t_contains "doctor cgroup 内存摘要扣除 memory.current" "$_DOCTOR_MEM" "可用: 112MB"
+t_contains "doctor cgroup 内存摘要不显示 0% 使用率" "$_DOCTOR_MEM" "已用: 78%"
+
+# --- 15. 防火墙通用 iptables 行数不能被误判为已启用 ---
+_DOCTOR_IPT_STATUS="$(bash -c '
+    source "$1/lib/common.sh"; source "$1/lib/detect.sh"; source "$1/lib/system.sh"; source "$1/lib/doctor.sh"
+    command() {
+        if [ "$1" = "-v" ] && { [ "${2:-}" = ufw ] || [ "${2:-}" = nft ]; }; then return 1; fi
+        builtin command "$@"
+    }
+    iptables() {
+        if [ "$1" = "-S" ]; then return 0; fi
+        for ((i=0; i<20; i++)); do printf "rule-%d\\n" "$i"; done
+    }
+    _xmg_doctor_get_firewall_status
+' _ "$SRC" 2>/dev/null)"
+t_equals "普通 iptables 列表行数不代表 XMG 防火墙已启用" "$_DOCTOR_IPT_STATUS" "未启用/未配置"
+rm -rf "$T_DOCTOR_STATE"

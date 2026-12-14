@@ -39,7 +39,7 @@ readlink -f /usr/local/bin/xmg      # 应指向 /opt/xmg/bin/xmg
 
 # 跑一遍仓库内测试（tests/ 不随安装包落盘，需在仓库目录执行）
 bash tests/run.sh
-# 期望：FAIL=0（断言数随用例增长，以实际汇总为准）
+# 判据：进程退出码为 0 且无失败断言；PASS 数量随测试用例变化，不以固定计数验收。
 ```
 
 ---
@@ -62,19 +62,44 @@ xmg proxy apply --socks on --socks-port 1080 --socks-user testuser --socks-pass 
 # 期望：退出码 0，现网配置 /opt/xmg/xray/config.json 自动更新
 ```
 
+SS2022 可独立启用；密钥为 16 字节 Base64，需确保各入站监听端口不冲突：
+
+```bash
+xmg proxy apply --ss2022 on --ss2022-port 8388 --ss2022-password "$(openssl rand -base64 16)"
+xmg proxy link ss2022
+xmg firewall allow             # 纳入已启用 SS2022 入站端口
+xmg proxy disable ss2022       # 停用
+```
+
+NAT 映射另用 `--ss2022-external-port <公网映射端口>`，并同步开放云安全组。
+
 ---
 
-## B. 215MB 极低内存保护与 Go 运行时压制
+## B. 低内存保护与 Go 运行时压制
 
 **3. systemd drop-in 环境变量注入**
 
 ```bash
 cat /etc/systemd/system/xray.service.d/20-xmg.conf
 # 期望看到以下压制参数：
-# Environment="GOMEMLIMIT=64MiB"（215MB 机型示例，实际由脚本按机型计算）
+# GOMEMLIMIT 依有效内存分档，见下表；不能仅按标称总内存推定。
 # Environment="GODEBUG=madvdontneed=1"
 # Environment="GOMAXPROCS=<有效核数，上限 4>"（0.5C 机型为 1）
 ```
+
+有效内存按 `min(总内存, 可用内存 × 1.25)` 计算，`GOMEMLIMIT` 当前档位如下：
+
+| 有效内存 | GOMEMLIMIT |
+|---|---:|
+| 1–96 MiB | 32 MiB |
+| 97–192 MiB | 40 MiB |
+| 193–320 MiB | 48 MiB |
+| 321–512 MiB | 64 MiB |
+| 513–1024 MiB | 100 MiB |
+| >1024 MiB | 150 MiB |
+| 探测值为 0 / 不可用 | 100 MiB |
+
+因此，215 MiB 标称内存且有效值为 193–215 MiB 时应为 48 MiB，不应写死为 64 MiB。systemd 用 drop-in 检查；OpenRC 检查 `/etc/init.d/xray` 中生成的环境变量。
 
 **4. 实际 Xray 进程内存占用（RSS）检查**
 
@@ -104,7 +129,7 @@ xmg core install
 # 执行内核调优
 xmg tune
 # 期望：
-# 1) 在 KVM 上应用完整的 extreme_low 参数（conntrack_max=8192，tcp_rmem/wmem=4MB）；
+# 1) 在 KVM 上应用 extreme_low 参数：conntrack_max=8192，TCP 及 core 收发缓冲上限为 1048576 字节（1 MiB）；
 # 2) 在受限容器（OVZ/LXC）上对只读 sysctl 静默容错或友情提示，脚本绝不中断报错；
 # 3) 创建 Swap 时若磁盘不足或容器不支持 swapon，友好提示并清理临时文件，不触发磁盘占满。
 ```
@@ -134,19 +159,26 @@ grep '"connIdle"' /opt/xmg/xray/config.json
 
 ---
 
-## D2. REALITY 入站与分享链接结构
+## D2. VLESS Encryption、REALITY 入站与分享链接
+
+VLESS+TLS 必须使用 `xray vlessenc` 生成的一组配对值：客户端 `encryption` 与服务端 `decryption` 不可互换。没有有效配对值的旧 VLESS 节点须由用户重新配置并重新生成链接；不提供旧密钥迁移或兼容回退。
 
 ```bash
+xray vlessenc
+xmg proxy apply --vless on --vless-port 443 --vless-domain proxy.example.com \
+  --vless-encryption '<客户端 encryption>' --vless-decryption '<服务端 decryption>'
+xmg proxy link vless
+
+# REALITY 是独立方案，单独配置和取链接
 xmg proxy apply --reality on --reality-port 8443 --reality-sni auto
 xmg xray validate
 xmg proxy link reality
-xmg proxy link vless
 ```
 
 **期望**：
 
 - `config.json` 内 REALITY 入站含 `"security": "reality"` 与 `realitySettings`（`target` / `dest` / `serverNames` / `privateKey` / `shortIds`），且**不含** `certificates`；
-- 链接结构为 `vless://<uuid>@<host>:<port>?encryption=none&security=reality&sni=...&fp=chrome&pbk=...&sid=...&spx=%2F&type=xhttp&path=...&mode=...`；
+- `xmg proxy link vless` 输出的 VLESS+TLS 链接中，`encryption` 是配置时客户端 `encryption` 的 URL 编码值，并与服务端 `decryption` 成对；REALITY 链接单独使用 `security=reality`，包含客户端公钥 `pbk` / `sid` / `spx` 等字段。
 - `<host>` 必须是客户端可达的**公网地址**：NAT/容器机型用 `--public-host` 或 `XMG_PUBLIC_HOST` 显式声明，链接里出现 `10.x` / `172.16-31.x` / `192.168.x` 即为错误；
 - `pbk` 是**公钥**（base64url），不是服务端 `privateKey`；
 - IPv6 主机在链接中带方括号：`@[2001:db8::1]:8443`；
@@ -157,7 +189,8 @@ xmg proxy link vless
 NAT 机型多入站时用方案级端口，避免两条链接共用同一个公网端口：
 
 ```bash
-xmg proxy apply --vless-external-port 20001 --reality-external-port 20002
+xmg proxy apply --vless on --vless-encryption '<客户端 encryption>' --vless-decryption '<服务端 decryption>' \
+  --vless-external-port 20001 --reality on --reality-external-port 20002
 xmg proxy link vless      # 端口应为 20001
 xmg proxy link reality    # 端口应为 20002
 ```
@@ -174,13 +207,14 @@ xmg proxy link reality    # 端口应为 20002
 NAT 机通常分配高位端口（如 10022 SSH, 11080 SOCKS, 10443 VLESS）：
 ```bash
 # 外部通过映射端口验证 SOCKS5
-curl --socks5-user testuser --socks5 testpass123 --socks5-hostname <公网IP>:<公网映射端口> https://cloudflare.com/cdn-cgi/trace
+curl --proxy-user testuser:testpass123 --socks5-hostname <公网IP>:<公网映射端口> https://cloudflare.com/cdn-cgi/trace
 ```
 
 多入站同时启用时，外部映射端口要用方案级参数分别声明（全局 `--external-port` 只适合单入站）：
 
 ```bash
-xmg proxy apply --vless-external-port 10443 --reality-external-port 18443
+xmg proxy apply --vless on --vless-encryption '<客户端 encryption>' --vless-decryption '<服务端 decryption>' \
+  --vless-external-port 10443 --reality on --reality-external-port 18443
 xmg doctor        # NAT 机型未声明外部端口时，输出 [提示] 行
 ```
 
@@ -193,24 +227,18 @@ xmg doctor        # NAT 机型未声明外部端口时，输出 [提示] 行
 
 ---
 
-## 本机已程序化验证范围（开发机断言）
+## 自动化验收入口与结果边界
 
-| 验证项 | 结论 |
+以下为验证入口说明，不表示本清单编写时已执行或通过。PASS/FAIL/SKIP 数随代码、用例和环境变化，不使用固定通过数：
+
+| 验证入口 | 覆盖与边界 |
 |---|---|
-| 全量自动化测试 | `FAIL=0`，退出码 0（断言总数随用例增长，以实际汇总为准） |
-| 全部脚本静态语法 | 所有 `lib/*.sh`、`xmg`、`install.sh` 执行 `bash -n` 零语法错误 |
-| 模块瘦身与解耦 | 彻底剥离 `caddy.sh`、`site.sh`、`third-party.sh`，清单与菜单同步更新 |
-| 环境自省模块 (`detect.sh`) | 架构探测、内存阶梯 (extreme_low)、网络双栈/NAT/NAT64 探测全部覆盖 |
-| 状态两阶段原子提交 | 批量暂存 `stage` + 一次性落盘 `commit_draft`，消灭 N+1 磁盘写放大 |
-| Xray 官方规范补齐 | 注入 `rejectUnknownSni: true`、`domainStrategy` 闭环、`connIdle: 60`、双栈 DoH |
-| REALITY 入站 | XHTTP + REALITY 字段下发、密钥对自动生成、`vless://` 链接含 `pbk`/`sid`/`spx` |
-| 分享链接规范 | query 值完整百分号编码、IPv6 主机加方括号、ACME 证书不附带 `allowInsecure` |
-| 内存压制与解耦 | drop-in 按运行时内存（cgroup 配额）注入 `GOMEMLIMIT` / `GOGC` / `GOMAXPROCS`，`nofile` 按内存分档 |
-| 专属调优 (`tune.sh`) | extreme_low 网络缓冲（4MB）、8192 conntrack、容器安全熔断与 Swap 预检 |
-| 自检诊断工具 (`doctor.sh`) | `xmg doctor` 结构化输出终端自检卡片，含 NAT 外部端口与 Go 参数漂移提示 |
-| 安装自检 (`selftest.sh`) | `xmg selftest` 按发行版/init/防火墙后端切换断言，清单比对可发现升级中断 |
-| Alpine / OpenRC | 发行版/init/包管理器抽象、`/etc/init.d/xray`、`xmg-firewall` 开机重放、unbound DoT |
-| 防火墙联动 | `xmg firewall allow` 自动纳入已启用的 SOCKS5 / VLESS / REALITY 端口 |
+| `bash tests/run.sh` | 仓库单元测试；以实际退出码和汇总为准。 |
+| `bash tests/score.sh` | 工程质量评分并运行测试；`--skip-tests` 会跳过测试，不能据此声称测试通过。 |
+| `bash tests/acceptance.sh --selftest` | 本地 helper/socket fixtures，无需 root；不安装软件、不触碰系统服务/防火墙，不验证真实监听或协议握手。 |
+| `xmg selftest` | 已安装环境的一致性只读检查；不是安装、调优、卸载或客户端协议验收。 |
+| `bash tests/acceptance.sh` | 真实安装、调优、代理配置与卸载流程，需要 root，只在可丢弃 VPS/快照运行；默认跳过防火墙启用。 |
+| `bash tests/acceptance.sh --with-firewall` | 在真实 acceptance 基础上启用/停用防火墙规则，可能影响 SSH，只在可丢弃 VPS/快照运行。 |
 
 ---
 
@@ -234,7 +262,7 @@ bash tests/acceptance.sh
 # 追加防火墙启用验证：会真实启停 ufw / iptables
 bash tests/acceptance.sh --with-firewall
 
-# 离线环境 / 只想看现状
+# 跳过内核下载并保留现场（仍会安装、调优和配置系统；--keep 跳过卸载，不是只读模式）
 bash tests/acceptance.sh --skip-core --keep
 ```
 
@@ -242,12 +270,7 @@ bash tests/acceptance.sh --skip-core --keep
 
 覆盖链路：安装落盘 → `xmg os` 与脚本独立探测结果**一致性比对** → 内核安装与服务注册（systemd unit+drop-in / OpenRC init 脚本，按 init 自动切换）→ 代理配置闭环（含端口实际监听）→ 防火墙（ufw 状态与规则 / iptables `XMG-IN` 链与 IPv6 NDP、DHCPv6 放通）→ 调优持久化 → 卸载残留（含 sysctl/limits/unbound 等系统目录产物）。
 
-输出示例（数值随环境与实际安装状态变化）：
-
-```
-PASS=41  FAIL=0  SKIP=2   (debian / systemd / ufw)
-PASS=44  FAIL=0  SKIP=1   (alpine / openrc / iptables)
-```
+PASS / FAIL / SKIP 计数随实际执行路径和环境变化；请记录本次终端输出与退出码，不要将历史计数当作固定验收标准。
 
 容器内跑 Alpine（任意装了 Docker 的机器）：
 
@@ -288,13 +311,24 @@ grep -E 'GOMEMLIMIT|rc_ulimit|command=' /etc/init.d/xray
 
 期望：二进制落 `/usr/local/bin/xray`；`/etc/init.d/xray` 存在且含 `GOMEMLIMIT=`、`rc_ulimit`；`xray` 已进 `default` 运行级；`xmg xray restart` 走 `rc-service`。
 
-**A3. 代理配置闭环**
+**A3. 代理配置闭环与 SS2022 CLI**
 
 ```bash
-xmg proxy apply --socks on --socks-port 1080 --socks-user u --socks-pass p
+# VLESS+TLS 必须传入同一次 xray vlessenc 生成的配对值；旧节点须重新配置
+xray vlessenc
+xmg proxy apply --vless on --vless-encryption '<客户端 encryption>' --vless-decryption '<服务端 decryption>' --vless-domain proxy.example.com
+xmg proxy link vless
+
+# SS2022：生成 16 字节 Base64 密钥，启用后查看分享链接
+xmg proxy apply --ss2022 on --ss2022-port 8388 --ss2022-password "$(openssl rand -base64 16)"
+xmg proxy link ss2022
+xmg proxy disable ss2022
+
 xmg proxy status
 xmg xray validate
 ```
+
+NAT 映射另用 `--ss2022-external-port <公网映射端口>`；之后 `xmg firewall allow` 会纳入已启用的 SS2022 端口。常用 CLI 别名：`xmg maint inspect`（进程检查）、`xmg tune ntp`（时间同步）、`xmg xray test`（配置校验）。
 
 期望：配置校验通过、服务自动重启成功（失败会双回滚并返回 4）。
 
@@ -302,7 +336,7 @@ xmg xray validate
 
 ```bash
 xmg firewall status          # 后端应显示 iptables
-xmg firewall allow
+xmg firewall allow          # 放行已启用的 SOCKS5 / VLESS / REALITY / SS2022 端口
 xmg firewall enable
 iptables -S XMG-IN
 iptables -S INPUT | grep XMG-IN
@@ -404,7 +438,7 @@ grep queryStrategy /opt/xmg/xray/config.json                        # 期望收�
 
 分流模式（`routing`）不改全局策略——未被 WARP 命中的流量仍需走宿主机原栈。
 
-**分流地理数据验收（`warp enable routing`）**
+**分流地理数据验收（`warp enable routing`）**：仅从官方 `XTLS/Xray-rules-dat` release 获取 `geosite.dat.gz` 与配套 SHA256；禁止使用 v2fly 或其他第三方镜像，下载/校验失败时回退内置硬编码规则。
 
 ```bash
 xmg warp geo status                 # 档位 / 数据文件 / 标签 / 条目数
@@ -417,7 +451,7 @@ jq -r '.routing.rules[]|select(.outboundTag=="warp-out")|.domain|length' /opt/xm
 | --- | --- |
 | 有效内存 ≤128MB（含 80MB 机型） | 档位 `off`，规则仅 57 条 `domain:`，配置里无 `geosite:` |
 | 有效内存 ≥129MB 且下载成功 | 档位 `slim/std/full`，出现 `geosite:openai` 等标签，条数 = 57 + 标签数 |
-| 断网后重跑 `enable routing` | 三个源超时后回退硬编码，写失败标记；24 小时内重跑不再等待 |
+| 官方 geosite 文件或 SHA256 下载/校验失败 | 不访问 v2fly 或其他第三方镜像；使用内置硬编码域名并写失败标记，24 小时内自动重试前不再等待；可用 `xmg warp geo update` 强制重试 |
 | `xmg warp geo clean` + 重启 | 规则回到纯硬编码，AI / 流媒体域名仍走 WARP |
 
 **DNS 服务器地址按可用协议族下发**（`dns.servers`）：

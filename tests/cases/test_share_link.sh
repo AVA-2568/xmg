@@ -67,6 +67,8 @@ t_equals "state 公网地址去掉 IPv6 方括号" "$(_xmg_proxy_server_host)" "
 # --- 2. VLESS + XHTTP + TLS 链接 ---
 cat > "$XMG_STATE_FILE" <<'EOF'
 PROXY_VLESS_ENABLED=1
+PROXY_VLESS_ENCRYPTION=client-encryption-pair
+PROXY_VLESS_DECRYPTION=server-decryption-pair
 PROXY_VLESS_PORT=443
 PROXY_VLESS_DOMAIN=example.com
 PROXY_VLESS_UUID=11111111-2222-3333-4444-555555555555
@@ -96,6 +98,8 @@ t_not_contains "ACME 证书不降级校验" "$_DIRECT" "allowInsecure=1"
 # 用户自签证书（无法判定时按自签处理，保守附带跳过校验）
 cat > "$XMG_STATE_FILE" <<'EOF'
 PROXY_VLESS_ENABLED=1
+PROXY_VLESS_ENCRYPTION=client-encryption-pair
+PROXY_VLESS_DECRYPTION=server-decryption-pair
 PROXY_VLESS_PORT=443
 PROXY_VLESS_DOMAIN=example.com
 PROXY_VLESS_UUID=11111111-2222-3333-4444-555555555555
@@ -107,6 +111,20 @@ EOF
 xmg_state_load
 _ULINK="$(xmg_proxy_vless_link 2>/dev/null | grep '^vless://.*#XMG-VLESS-Direct$' || true)"
 t_contains "无法判定证书时保守附带 allowInsecure" "$_ULINK" "allowInsecure=1"
+
+# --- SS 2022 URI uses the configured NAT endpoint and a base64url credential. ---
+cat > "$XMG_STATE_FILE" <<'EOF'
+PROXY_PUBLIC_HOST=203.0.113.7
+PROXY_SS2022_ENABLED=1
+PROXY_SS2022_PORT=8388
+PROXY_SS2022_EXTERNAL_PORT=20002
+PROXY_SS2022_METHOD=2022-blake3-aes-128-gcm
+PROXY_SS2022_PASSWORD=MDEyMzQ1Njc4OWFiY2RlZg==
+EOF
+xmg_state_load
+_SSLINK="$(xmg_proxy_ss2022_link 2>/dev/null)"
+t_contains "SS2022 链接包含协议、NAT 端口和公网地址" "$_SSLINK" "ss://" "@203.0.113.7:20002#XMG-SS2022"
+t_not_contains "SS2022 URI 不泄漏明文密钥" "$_SSLINK" "MDEyMzQ1Njc4OWFiY2RlZg=="
 
 # --- 3. VLESS + XHTTP + REALITY 链接 ---
 cat > "$XMG_STATE_FILE" <<'EOF'

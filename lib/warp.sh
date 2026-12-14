@@ -454,6 +454,7 @@ xmg_warp_is_ipv6_only() {
 # ===== Cloudflare Anycast 端点池本地低延迟优选 =====
 
 xmg_warp_optimize_endpoint() {
+    _xmg_warp_load_state || return 1
     [ "${XMG_TEST_MODE:-0}" = "1" ] || xmg_require_root
     xmg_info "正在探测当前 VPS 原生网络物理归属地与直连数据中心..."
     xmg_warp_detect_native_geo
@@ -619,6 +620,27 @@ xmg_warp_optimize_endpoint() {
     return 0
 }
 
+# 独立模块入口也必须以磁盘状态为基线，并保留调用方未提交的草稿。
+_xmg_warp_load_state() {
+    local -A pending=()
+    local key=""
+    for key in "${!XMG_STATE_STAGE[@]}"; do pending["$key"]="${XMG_STATE_STAGE[$key]}"; done
+    if [ -f "$XMG_STATE_FILE" ]; then xmg_state_load || return 1; else xmg_state_init || return 1; fi
+    for key in "${!pending[@]}"; do XMG_STATE["$key"]="${pending[$key]}"; done
+}
+
+# 所有含私钥的文件先以 0600 创建，同目录原子替换；权限失败即失败。
+_xmg_warp_write_private() {
+    local target="$1" dir="" tmp=""
+    dir="$(dirname "$target")"
+    (umask 077; mkdir -p "$dir") && chmod 700 "$dir" || return 1
+    tmp="$(umask 077; mktemp "${target}.tmp.XXXXXX")" || return 1
+    if ! cat > "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$target"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
 # ===== Base64 client_id 解码为 WireGuard 3 字节保留字段 (reserved: [r0, r1, r2]) =====
 
 _xmg_warp_decode_client_id() {
@@ -631,20 +653,15 @@ _xmg_warp_decode_client_id() {
     # 1. 优先使用 Python3 (绝大多数现代 Linux 默认包含)
     if command -v python3 >/dev/null 2>&1; then
         local py_res=""
-        py_res="$(python3 -c "
-import base64
+        py_res="$(python3 -c '
+import base64, sys
 try:
-    b = base64.b64decode('$b64')
-    if len(b) >= 3:
-        print(f'{b[0]} {b[1]} {b[2]}')
-    elif len(b) == 0:
-        print('0 0 0')
-    else:
-        pad = list(b) + [0] * (3 - len(b))
-        print(f'{pad[0]} {pad[1]} {pad[2]}')
-except Exception:
-    print('0 0 0')
-" 2>/dev/null || true)"
+    b = base64.b64decode(sys.argv[1], validate=True)
+    b = (b + bytes(3))[:3]
+    print("%d %d %d" % tuple(b))
+except (ValueError, TypeError):
+    print("0 0 0")
+' "$b64" 2>/dev/null || true)"
         if [ -n "$py_res" ]; then
             echo "$py_res"
             return 0
@@ -743,7 +760,7 @@ _xmg_warp_gen_keys() {
     # 2. 次选系统 openssl 原生命令生成 (所有主流 Linux 发行版均标配)
     if command -v openssl >/dev/null 2>&1; then
         local tmp_der=""
-        tmp_der="$(mktemp 2>/dev/null || echo "${XMG_WARP_DIR:-/opt/xmg/warp}/.ossl_$$_$RANDOM.der")"
+        tmp_der="$(umask 077; mktemp)" || return 1
         if openssl genpkey -algorithm x25519 -outform DER -out "$tmp_der" 2>/dev/null; then
             priv="$(tail -c 32 "$tmp_der" 2>/dev/null | base64 2>/dev/null | tr -d '[:space:]' || true)"
             pub="$(openssl pkey -inform DER -in "$tmp_der" -pubout -outform DER 2>/dev/null | tail -c 32 2>/dev/null | base64 2>/dev/null | tr -d '[:space:]' || true)"
@@ -803,7 +820,7 @@ except Exception:
 
 _xmg_warp_register() {
     local force="${1:-0}"
-    mkdir -p "$XMG_WARP_DIR" 2>/dev/null || true
+    (umask 077; mkdir -p "$XMG_WARP_DIR") && chmod 700 "$XMG_WARP_DIR" || return 1
 
     # 若已存在凭据，且非强制重新注册，则核验凭据纯净度与 client_id
     if [ "$force" != "1" ] && [ -f "$XMG_WARP_ACCOUNT_FILE" ]; then
@@ -867,8 +884,8 @@ _xmg_warp_register() {
             attempts=("" "-6")
         fi
 
-        tmp_body="$(mktemp 2>/dev/null || echo "${XMG_WARP_DIR:-/opt/xmg/warp}/.reg_$$_$RANDOM.json")"
-        tmp_err="$(mktemp 2>/dev/null || echo "${XMG_WARP_DIR:-/opt/xmg/warp}/.reg_$$_$RANDOM.err")"
+        tmp_body="$(umask 077; mktemp)" || return 1
+        tmp_err="$(umask 077; mktemp)" || { rm -f "$tmp_body"; return 1; }
 
         local fam_opt="" ep_url=""
         for fam_opt in "${attempts[@]}"; do
@@ -999,7 +1016,7 @@ _xmg_warp_register() {
 
     # 保存纯净凭据至 account.json (严格包含 client_id 与 reserved)
     mkdir -p "$(dirname "$XMG_WARP_ACCOUNT_FILE")"
-    cat > "$XMG_WARP_ACCOUNT_FILE" <<EOF
+    _xmg_warp_write_private "$XMG_WARP_ACCOUNT_FILE" <<EOF || return 1
 {
   "device_id": "$dev_id",
   "token": "$token",
@@ -1014,25 +1031,8 @@ _xmg_warp_register() {
   "reserved": [$r0, $r1, $r2]
 }
 EOF
-    chmod 600 "$XMG_WARP_ACCOUNT_FILE" 2>/dev/null || true
 
-    mkdir -p "$(dirname "$XMG_WARP_ENV_FILE")"
-    # 保留原有的启用标记：register 会被 auto_apply 在 enable 之前调用，
-    # 整体重写会把 WARP_ENABLED/WARP_MODE 一并抹掉，导致配置里 warp-out 还在
-    # 而 status（只读 warp.env）报「未启用」
-    local _keep_flag="" _keep_mode=""
-    if [ -f "$XMG_WARP_ENV_FILE" ]; then
-        _keep_flag="$(grep -E '^WARP_ENABLED=' "$XMG_WARP_ENV_FILE" 2>/dev/null | tail -n 1 || true)"
-        _keep_mode="$(grep -E '^WARP_MODE=' "$XMG_WARP_ENV_FILE" 2>/dev/null | tail -n 1 || true)"
-    fi
-    cat > "$XMG_WARP_ENV_FILE" <<EOF
-WARP_DEV_ID="$dev_id"
-WARP_ADDR_V4="$addr_v4"
-WARP_ADDR_V6="$addr_v6"
-EOF
-    [ -n "$_keep_flag" ] && printf '%s\n' "$_keep_flag" >> "$XMG_WARP_ENV_FILE"
-    [ -n "$_keep_mode" ] && printf '%s\n' "$_keep_mode" >> "$XMG_WARP_ENV_FILE"
-    chmod 600 "$XMG_WARP_ENV_FILE" 2>/dev/null || true
+    _xmg_warp_env_set "WARP_DEV_ID=$dev_id" "WARP_ADDR_V4=$addr_v4" "WARP_ADDR_V6=$addr_v6" || return 1
 
     xmg_info "WARP 账号注册成功 (分配虚拟 IPv4: $addr_v4, 鉴权保留字段: [$r0, $r1, $r2])"
     return 0
@@ -1066,9 +1066,7 @@ xmg_warp_import() {
         return 1
     fi
 
-    mkdir -p "$XMG_WARP_DIR"
-    cp -f "$src" "$XMG_WARP_ACCOUNT_FILE"
-    chmod 600 "$XMG_WARP_ACCOUNT_FILE" 2>/dev/null || true
+    _xmg_warp_write_private "$XMG_WARP_ACCOUNT_FILE" < "$src" || return 1
 
     local cur_res
     cur_res="$(grep -o '"reserved"[[:space:]]*:[[:space:]]*\[[^]]*\]' "$XMG_WARP_ACCOUNT_FILE" 2>/dev/null || true)"
@@ -1082,12 +1080,13 @@ xmg_warp_import() {
             [ -n "$r1" ] || r1="0"
             [ -n "$r2" ] || r2="0"
             if command -v jq >/dev/null 2>&1; then
-                local tmp_acc="${XMG_WARP_ACCOUNT_FILE}.tmp.$$"
-                if jq ".reserved = [$r0, $r1, $r2]" "$XMG_WARP_ACCOUNT_FILE" > "$tmp_acc" 2>/dev/null; then
-                    chmod 600 "$tmp_acc" 2>/dev/null || true
-                    mv -f "$tmp_acc" "$XMG_WARP_ACCOUNT_FILE"
+                local tmp_acc=""
+                tmp_acc="$(umask 077; mktemp "${XMG_WARP_ACCOUNT_FILE}.tmp.XXXXXX")" || return 1
+                if jq ".reserved = [$r0, $r1, $r2]" "$XMG_WARP_ACCOUNT_FILE" > "$tmp_acc" 2>/dev/null                     && chmod 600 "$tmp_acc" && mv -f "$tmp_acc" "$XMG_WARP_ACCOUNT_FILE"; then
+                    :
                 else
                     rm -f "$tmp_acc" 2>/dev/null || true
+                    return 1
                 fi
             fi
         fi
@@ -1169,8 +1168,7 @@ EOF
 )"
 
     if [ -n "$target_file" ]; then
-        mkdir -p "$(dirname "$target_file")"
-        echo "$xray_json" > "$target_file"
+        _xmg_warp_write_private "$target_file" <<< "$xray_json" || return 1
         xmg_info "Xray WireGuard 出站配置片段已写入: $target_file"
     else
         echo "$xray_json"
@@ -1243,16 +1241,10 @@ _xmg_warp_backup_config() {
     else
         bak_dir="${XMG_HOME:-/opt/xmg}/backups"
     fi
-    mkdir -p "$bak_dir" 2>/dev/null || true
-    local bname="${cfg##*/}"
-    local base_bak="$bak_dir/${bname}.warp.bak.$(date +%Y%m%d%H%M%S).$$"
-    local _seq=0
-    local bak_file="${base_bak}_0"
-    while [ -e "$bak_file" ]; do
-        _seq=$((_seq + 1))
-        bak_file="${base_bak}_${_seq}"
-    done
-    cp -f "$cfg" "$bak_file" 2>/dev/null || true
+    (umask 077; mkdir -p "$bak_dir") && chmod 700 "$bak_dir" || return 1
+    local bname="${cfg##*/}" bak_file=""
+    bak_file="$(umask 077; mktemp "$bak_dir/${bname}.warp.bak.$(date +%Y%m%d%H%M%S).XXXXXX")" || return 1
+    if ! cat "$cfg" > "$bak_file" || ! chmod 600 "$bak_file"; then rm -f "$bak_file"; return 1; fi
 
     local keep="${XMG_BACKUP_KEEP:-5}"
     case "$keep" in ''|*[!0-9]*) keep=5 ;; esac
@@ -1290,8 +1282,7 @@ _xmg_warp_account_set_ep() {
         fi
         _out="${_out}${_line}${_nl}"
     done < "$XMG_WARP_ACCOUNT_FILE"
-    printf '%s' "$_out" > "$XMG_WARP_ACCOUNT_FILE" 2>/dev/null || true
-    chmod 600 "$XMG_WARP_ACCOUNT_FILE" 2>/dev/null || true
+    _xmg_warp_write_private "$XMG_WARP_ACCOUNT_FILE" <<< "$_out"
 }
 
 # 恢复一次启停操作开始前的状态暂存区和内存状态。
@@ -1314,12 +1305,13 @@ _xmg_warp_abort_transaction() {
     _xmg_warp_restore_file "$env_file" "$env_snapshot" "$env_existed" 2>/dev/null || true
     _xmg_warp_restore_stage_snapshot "$stage_snapshot"
     rm -f "$config_snapshot" "$state_snapshot" "$env_snapshot" 2>/dev/null || true
+    rmdir "${config_snapshot%/*}" 2>/dev/null || true
 }
 
 _xmg_warp_snapshot_file() {
     local path="$1" snapshot="$2"
     if [ -f "$path" ]; then
-        cp -p "$path" "$snapshot" || return 1
+        (umask 077; cat "$path" > "$snapshot") && chmod 600 "$snapshot" || return 1
         printf present
     else
         printf absent
@@ -1329,7 +1321,7 @@ _xmg_warp_snapshot_file() {
 _xmg_warp_restore_file() {
     local path="$1" snapshot="$2" existed="$3"
     if [ "$existed" = present ]; then
-        cp -p "$snapshot" "$path"
+        _xmg_warp_write_private "$path" < "$snapshot"
     else
         rm -f "$path"
     fi
@@ -1338,21 +1330,25 @@ _xmg_warp_restore_file() {
 _xmg_warp_env_set() {
     local env_file="$XMG_WARP_ENV_FILE" env_dir tmp
     env_dir="$(dirname "$env_file")"
-    mkdir -p "$env_dir" 2>/dev/null || return 1
-    tmp="$(mktemp "${env_file}.tmp.XXXXXX")" || return 1
+    (umask 077; mkdir -p "$env_dir") && chmod 700 "$env_dir" || return 1
+    tmp="$(umask 077; mktemp "${env_file}.tmp.XXXXXX")" || return 1
     local -A _updates=()
     local -a _order=()
     local _kv="" _k="" _v="" _line="" _lk="" _out="" _nl=$'\n'
     for _kv in "$@"; do
         _k="${_kv%%=*}"
         _v="${_kv#*=}"
+        if [[ ! "$_k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || [[ "$_v" == *$'\n'* || "$_v" == *$'\r'* ]]; then
+            rm -f "$tmp"
+            return 1
+        fi
         _updates["$_k"]="$_v"
         _order+=("$_k")
     done
     if [ -f "$env_file" ]; then
         while IFS= read -r _line || [ -n "$_line" ]; do
             _lk="${_line%%=*}"
-            if [ -n "${_updates[$_lk]+set}" ]; then continue; fi
+            if [ -n "$_lk" ] && [ -n "${_updates[$_lk]+set}" ]; then continue; fi
             [ -n "$_line" ] && _out="${_out}${_line}${_nl}"
         done < "$env_file"
     fi
@@ -1449,7 +1445,7 @@ _xmg_warp_get_account_vars() {
 #   2. 官方 install-release.sh 的 DAT_PATH 默认就是 /usr/local/share/xray，
 #      这也是 Xray 内核查找资源文件的默认目录，无需额外设 XRAY_LOCATION_ASSET。
 #   体积取舍：geosite.dat 解压后约 7.7MB，压缩包 2.4MB；geosite-expand.dat 解压 100MB+，
-#   低配机一律不用。官方源失败时回退 v2fly dlc.dat（2.4MB，标签集兼容）。
+#   低配机一律不用。官方源下载或摘要校验失败时明确报错。
 
 xmg_warp_geo_dir() {
     printf '%s' "${XMG_XRAY_ASSET_DIR:-/usr/local/share/xray}"
@@ -1464,7 +1460,7 @@ _xmg_warp_geo_size() {
     printf '%s' "$sz"
 }
 
-# 下载器：curl 优先，wget 兜底；镜像用于 GitHub 直连受限的机房
+# 官方源下载器：使用本机可用的 curl 或 wget。
 _xmg_warp_geo_get() {
     local url="$1" out="$2" timeout="${3:-120}"
     if command -v curl >/dev/null 2>&1; then
@@ -1487,70 +1483,35 @@ _xmg_warp_sha256() {
     printf '%s' "${h,,}"
 }
 
-# 官方源：geosite.dat.gz（2.4MB）→ gzip 解压 → 原子替换
+# 官方源：只有资产和 SHA256 均验证成功后才替换现有数据。
 _xmg_warp_geo_fetch_official() {
-    local out="$1"
-    local base="https://github.com/XTLS/Xray-rules-dat/releases/latest/download"
-    local gz="${out}.gz.$$"
-    local sumf="${gz}.sum"
-    local un="${out}.xmg-new.$$"
-    local u='' sum='' calc='' sz=0
-
-    for u in "$base" "https://ghfast.top/$base" "https://mirror.ghproxy.com/$base"; do
-        rm -f "$gz" "$sumf" "$un" 2>/dev/null || true
-        _xmg_warp_geo_get "$u/geosite.dat.gz" "$gz" 150 || continue
-        _xmg_warp_geo_get "$u/geosite.dat.gz.sha256sum" "$sumf" 30 || true
-
-        # 压缩包至少 1MB，挡掉 404 页面与被截断的半包
-        [ "$(_xmg_warp_geo_size "$gz")" -ge 1048576 ] || continue
-
-        if [ -s "$sumf" ]; then
-            sum="$(awk '{print $1; exit}' "$sumf" 2>/dev/null | tr 'A-F' 'a-f')"
-            calc="$(_xmg_warp_sha256 "$gz")"
-            if [ -n "$sum" ] && [ -n "$calc" ] && [ "$sum" != "$calc" ]; then
-                xmg_warn "地理数据 sha256 校验不匹配，换下一个源重试..."
-                continue
-            fi
-        fi
-
-        if gzip -dc "$gz" > "$un" 2>/dev/null; then
-            sz="$(_xmg_warp_geo_size "$un")"
-            if [ "$sz" -ge 1048576 ] && [ "$sz" -le 20971520 ]; then
-                if mv -f "$un" "$out" 2>/dev/null; then
-                    rm -f "$gz" "$sumf" 2>/dev/null || true
-                    return 0
+    local out="$1" base="https://github.com/XTLS/Xray-rules-dat/releases/latest/download"
+    local stage="" sum="" calc="" sz=0 rc=1
+    stage="$(umask 077; mktemp -d "${out}.download.XXXXXX")" || return 1
+    if _xmg_warp_geo_get "$base/geosite.dat.gz" "$stage/geosite.dat.gz" 150 \
+        && _xmg_warp_geo_get "$base/geosite.dat.gz.sha256sum" "$stage/sha256" 30; then
+        read -r sum _ < "$stage/sha256" || true
+        sum="${sum,,}"
+        calc="$(_xmg_warp_sha256 "$stage/geosite.dat.gz")"
+        if [[ "$sum" =~ ^[0-9a-f]{64}$ ]] && [ "$sum" = "$calc" ]; then
+            if gzip -dc "$stage/geosite.dat.gz" > "$stage/geosite.dat" 2>/dev/null; then
+                sz="$(_xmg_warp_geo_size "$stage/geosite.dat")"
+                if [ "$sz" -ge 1048576 ] && [ "$sz" -le 20971520 ] \
+                    && chmod 644 "$stage/geosite.dat" && mv -f "$stage/geosite.dat" "$out"; then
+                    rc=0
                 fi
             fi
+        else
+            xmg_error "官方地理数据 SHA256 校验失败，保留现有数据"
         fi
-    done
-    rm -f "$gz" "$sumf" "$un" 2>/dev/null || true
-    return 1
-}
-
-# 备用源：v2fly dlc.dat（未压缩 2.4MB，标签集与 Xray 官方兼容）
-_xmg_warp_geo_fetch_v2fly() {
-    local out="$1"
-    local base="https://github.com/v2fly/domain-list-community/releases/latest/download"
-    local un="${out}.xmg-new.$$"
-    local u='' sz=0
-
-    for u in "$base" "https://ghfast.top/$base" "https://mirror.ghproxy.com/$base"; do
-        rm -f "$un" 2>/dev/null || true
-        _xmg_warp_geo_get "$u/dlc.dat" "$un" 150 || continue
-        sz="$(_xmg_warp_geo_size "$un")"
-        if [ "$sz" -ge 1048576 ] && [ "$sz" -le 8388608 ]; then
-            mv -f "$un" "$out" 2>/dev/null && return 0
-        fi
-    done
-    rm -f "$un" 2>/dev/null || true
-    return 1
+    fi
+    rm -rf "$stage"
+    return "$rc"
 }
 
 _xmg_warp_geo_download() {
-    local out="$1"
-    _xmg_warp_geo_fetch_official "$out" && return 0
-    xmg_warn "官方地理数据源不可用，回退 v2fly 社区数据源..."
-    _xmg_warp_geo_fetch_v2fly "$out" && return 0
+    _xmg_warp_geo_fetch_official "$1" && return 0
+    xmg_error "官方地理数据下载或校验失败，未使用第三方镜像"
     return 1
 }
 
@@ -1644,6 +1605,7 @@ _xmg_warp_render_managed_config() {
 # ===== 启用 Xray 原生 WireGuard 出站 =====
 
 xmg_warp_enable() {
+    _xmg_warp_load_state || return 1
     local mode="${1:-global}"
     local geo_want=""
     local -A _warp_stage_before=()
@@ -1741,7 +1703,9 @@ xmg_warp_enable() {
     # 服务被拉起后读的是另一份配置，表现为「改了却没生效，必须手工重启」
     [ -n "$xray_cfg" ] && export XMG_XRAY_CONFIG="$xray_cfg"
 
-    local bak="" txn_cfg="${xray_cfg}.warp-txn.$$" txn_state="${XMG_STATE_FILE}.warp-txn.$$" txn_env="${XMG_WARP_ENV_FILE}.warp-txn.$$"
+    local bak="" txn_dir="" txn_cfg="" txn_state="" txn_env=""
+    txn_dir="$(umask 077; mktemp -d "$XMG_WARP_DIR/.warp-txn.XXXXXX")" || return 1
+    txn_cfg="$txn_dir/config"; txn_state="$txn_dir/state"; txn_env="$txn_dir/env"
     local txn_cfg_existed txn_state_existed txn_env_existed
     txn_cfg_existed="$(_xmg_warp_snapshot_file "$xray_cfg" "$txn_cfg")" || return 1
     txn_state_existed="$(_xmg_warp_snapshot_file "$XMG_STATE_FILE" "$txn_state")" || { rm -f "$txn_cfg"; return 1; }
@@ -1759,7 +1723,11 @@ xmg_warp_enable() {
 
         bak="$(_xmg_warp_backup_config "$xray_cfg")"
         [ -n "$bak" ] && xmg_info "已安全备份当前原始 Xray 配置至: $bak"
-        local tmp_cfg="${xray_cfg}.tmp.$$.json"
+        local tmp_cfg=""
+        tmp_cfg="$(umask 077; mktemp "${xray_cfg}.tmp.XXXXXX.json")" || {
+            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+            return 1
+        }
         local merged_ok=0
 
         local ssh_p=22
@@ -1769,7 +1737,7 @@ xmg_warp_enable() {
         [[ "$ssh_p" =~ ^[0-9]+$ ]] && [ "$ssh_p" -gt 0 ] && [ "$ssh_p" -le 65535 ] || ssh_p=22
 
         if [ "${XMG_WARP_NO_JQ:-0}" != "1" ] && command -v jq >/dev/null 2>&1; then
-            local jq_file="${xray_cfg}.tmp.$$.jq"
+            local jq_file="$txn_dir/merge.jq"
             if [ "$mode" = "routing" ]; then
                 local _wtun="" _wfb=0 _wcond="[]" v6_fallback_rule=""
                 _wtun="$(_xmg_warp_tunnel_family "$WARP_ACC_IPV4" "$WARP_ACC_IPV6")"
@@ -2060,7 +2028,7 @@ EOF_GLOBAL_JQ
             return 1
         }
     fi
-    rm -f "$txn_cfg" "$txn_state" "$txn_env" 2>/dev/null || true
+    # 事务快照保留到服务重启确认成功。
 
     # 6. 清理任何可能存在的第三方 wireproxy 残留服务
     if [ "${XMG_TEST_MODE:-0}" != "1" ] && _warp_can_manage_service; then
@@ -2082,29 +2050,16 @@ EOF_GLOBAL_JQ
             _warp_warn_manual_restart "生效"
         elif ! _warp_restart_xray 2>/dev/null; then
             xmg_error "重启 $s_name 服务失败，正在自动回滚 WARP 配置..."
-            if [ -n "${bak:-}" ] && [ -f "$bak" ]; then
-                cp -f "$bak" "$xray_cfg" 2>/dev/null || true
-                if [ -n "${alt_cfg:-}" ] && [ "$alt_cfg" != "$xray_cfg" ]; then
-                    cp -f "$bak" "$alt_cfg" 2>/dev/null || true
-                fi
-                _warp_restart_xray 2>/dev/null || true
-            fi
-            # 状态/env 必须与配置一起回退：否则 state 声称已启用，下一次 proxy apply
-            # 会按 state 把 warp-out 重新渲染回来，形成"回滚了但又生效"的鬼状态。
-            _xmg_warp_env_set "WARP_ENABLED=0"
-            if declare -F xmg_state_stage >/dev/null 2>&1; then
-                xmg_state_stage WARP_ENABLED 0
-                if declare -F xmg_state_commit_draft >/dev/null 2>&1; then
-                    xmg_state_commit_draft >/dev/null 2>&1 || true
-                fi
-            fi
             _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+            _warp_restart_xray 2>/dev/null || xmg_warn "恢复原配置后服务仍未启动，请执行 xmg xray diag"
             return 1
         else
             xmg_info "已成功重启 $s_name 服务并确认运行健康 (active)"
         fi
     fi
 
+    rm -f "$txn_cfg" "$txn_state" "$txn_env"
+    rmdir "$txn_dir" 2>/dev/null || true
     xmg_info "Xray WARP 出站已成功启用 (出站标签: warp-out, 模式: $mode)"
     xmg_info "配置片段位置: $XMG_WARP_XRAY_OUTBOUND"
     xmg_info "宿主机 100% 零侵入、零网卡接管、零系统路由改动，SSH 物理级绝对防断网！"
@@ -2347,6 +2302,7 @@ _xmg_warp_restore_stack_strategy() {
 # ===== 停用 Xray 原生 WireGuard 出站 =====
 
 xmg_warp_disable() {
+    _xmg_warp_load_state || return 1
     local -A _warp_stage_before=()
     if declare -p XMG_STATE_STAGE >/dev/null 2>&1; then
         local _stage_key
@@ -2371,20 +2327,30 @@ xmg_warp_disable() {
     # 服务被拉起后读的是另一份配置，表现为「改了却没生效，必须手工重启」
     [ -n "$xray_cfg" ] && export XMG_XRAY_CONFIG="$xray_cfg"
 
-    local bak="" txn_cfg="${xray_cfg}.warp-txn.$$" txn_state="${XMG_STATE_FILE}.warp-txn.$$" txn_env="${XMG_WARP_ENV_FILE}.warp-txn.$$"
+    local bak="" txn_dir="" txn_cfg="" txn_state="" txn_env=""
     local txn_cfg_existed txn_state_existed txn_env_existed
-    txn_cfg_existed="$(_xmg_warp_snapshot_file "$xray_cfg" "$txn_cfg")" || return 1
-    txn_state_existed="$(_xmg_warp_snapshot_file "$XMG_STATE_FILE" "$txn_state")" || { rm -f "$txn_cfg"; return 1; }
-    txn_env_existed="$(_xmg_warp_snapshot_file "$XMG_WARP_ENV_FILE" "$txn_env")" || { rm -f "$txn_cfg" "$txn_state"; return 1; }
+    mkdir -p "$XMG_WARP_DIR" || return 1
+    txn_dir="$(umask 077; mktemp -d "$XMG_WARP_DIR/.warp-txn.XXXXXX")" || return 1
+    txn_cfg="$txn_dir/config"; txn_state="$txn_dir/state"; txn_env="$txn_dir/env"
+    txn_cfg_existed="$(_xmg_warp_snapshot_file "$xray_cfg" "$txn_cfg")" || { rmdir "$txn_dir"; return 1; }
+    txn_state_existed="$(_xmg_warp_snapshot_file "$XMG_STATE_FILE" "$txn_state")" || { rm -f "$txn_cfg"; rmdir "$txn_dir"; return 1; }
+    txn_env_existed="$(_xmg_warp_snapshot_file "$XMG_WARP_ENV_FILE" "$txn_env")" || { rm -f "$txn_cfg" "$txn_state"; rmdir "$txn_dir"; return 1; }
 
     if [ -f "$xray_cfg" ]; then
         bak="$(_xmg_warp_backup_config "$xray_cfg")"
         [ -n "$bak" ] && xmg_info "已安全备份当前原始 Xray 配置至: $bak"
-        local tmp_cfg="${xray_cfg}.tmp.$$.json"
+        local tmp_cfg="" jq_file=""
+        tmp_cfg="$(umask 077; mktemp "$(dirname "$xray_cfg")/.xray.warp.XXXXXX")" || {
+            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+            return 1
+        }
         local removed_ok=0
 
         if [ "${XMG_WARP_NO_JQ:-0}" != "1" ] && command -v jq >/dev/null 2>&1; then
-            local jq_file="${xray_cfg}.tmp.$$.jq"
+            jq_file="$(umask 077; mktemp "$(dirname "$xray_cfg")/.xray.jq.XXXXXX")" || {
+                rm -f "$tmp_cfg"; _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+                return 1
+            }
             cat > "$jq_file" << 'EOF_DISABLE_JQ'
 (.outbounds = [ (.outbounds // [])[] | select(.tag != "warp-out") ]) |
 (if (.routing and .routing.rules) then
@@ -2485,7 +2451,10 @@ EOF_DISABLE_JQ
             elif _warp_restart_xray >/dev/null 2>&1; then
                 xmg_info "已成功重启 $s_name 服务应用变更"
             else
-                xmg_warn "$s_name 重启失败，请执行 xmg xray restart 确认状态"
+                xmg_error "$s_name 重启失败，正在恢复停用前的 WARP 配置与状态..."
+                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+                _warp_restart_xray 2>/dev/null || xmg_warn "已恢复停用前配置，但 $s_name 仍未启动，请执行 xmg xray diag"
+                return 1
             fi
         fi
     fi
@@ -2495,6 +2464,7 @@ EOF_DISABLE_JQ
         return 1
     }
     rm -f "$txn_cfg" "$txn_state" "$txn_env" 2>/dev/null || true
+    rmdir "$txn_dir" 2>/dev/null || true
 
     xmg_info "Xray WARP 出站已关闭 (warp-out 已停用，已恢复直连出站)"
     return 0
@@ -2744,6 +2714,7 @@ xmg_warp_status() {
 # ===== 地理数据管理 =====
 # xmg warp geo [status|update|clean]
 xmg_warp_geo_cmd() {
+    _xmg_warp_load_state || return 1
     local action="${1:-status}"
     local dir="" f="" want="" eff="" sz=0
 
@@ -2841,9 +2812,11 @@ xmg_warp_geo_cmd() {
 
 _XMG_WARP_EPHEMERAL_PID=""
 _XMG_WARP_EPHEMERAL_DIR=""
+_XMG_WARP_EPHEMERAL_URL=""
 
 _xmg_warp_stop_ephemeral_socks() {
-    if [ -n "${_XMG_WARP_EPHEMERAL_PID:-}" ]; then
+    _XMG_WARP_EPHEMERAL_URL=""
+    if [[ "${_XMG_WARP_EPHEMERAL_PID:-}" =~ ^[0-9]+$ ]] && [ "$_XMG_WARP_EPHEMERAL_PID" -gt 1 ]; then
         kill "$_XMG_WARP_EPHEMERAL_PID" 2>/dev/null || true
         wait "$_XMG_WARP_EPHEMERAL_PID" 2>/dev/null || true
         _XMG_WARP_EPHEMERAL_PID=""
@@ -2870,8 +2843,7 @@ _xmg_warp_start_ephemeral_socks() {
     [ -n "$xray_bin" ] && [ -x "$xray_bin" ] || return 1
 
     local tdir="" tport=""
-    tdir="$(mktemp -d 2>/dev/null || echo "${XMG_WARP_DIR:-/opt/xmg/warp}/.eph_$$_$RANDOM")"
-    mkdir -p "$tdir" 2>/dev/null || return 1
+    tdir="$(umask 077; mktemp -d)" || return 1
 
     if command -v python3 >/dev/null 2>&1; then
         tport="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || true)"
@@ -2885,7 +2857,7 @@ _xmg_warp_start_ephemeral_socks() {
         return 1
     fi
 
-    cat > "$tdir/config.json" <<EOF
+    _xmg_warp_write_private "$tdir/config.json" <<EOF || { rm -rf "$tdir"; return 1; }
 {
   "log": { "loglevel": "none" },
   "inbounds": [
@@ -2914,8 +2886,7 @@ EOF
     local i=0
     while [ "$i" -lt 20 ]; do
         if curl -x "socks5h://127.0.0.1:${tport}" -s --connect-timeout 1 --max-time 1 https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1; then
-            printf 'socks5h://127.0.0.1:%s
-' "$tport"
+            _XMG_WARP_EPHEMERAL_URL="socks5h://127.0.0.1:${tport}"
             return 0
         fi
         kill -0 "$_XMG_WARP_EPHEMERAL_PID" 2>/dev/null || break
@@ -2929,6 +2900,7 @@ EOF
 
 # ===== 获取本机 Xray SOCKS5 代理地址（供实测 WARP 出站） =====
 _xmg_warp_local_socks_proxy_url() {
+    _xmg_warp_load_state || return 1
     local cfg="" listen="" port="" user="" pass=""
     cfg="$(_xmg_warp_find_xray_config 2>/dev/null || true)"
 
@@ -2975,7 +2947,10 @@ _xmg_warp_local_socks_proxy_url() {
 
 # ===== 流媒体与 IP 清洁度测试 =====
 
-xmg_warp_test_unlock() {
+xmg_warp_test_unlock() (
+    trap '_xmg_warp_stop_ephemeral_socks' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     echo "==================== WARP 流媒体与 IP 清洁度测试 ===================="
     echo "正在测试常见平台连通性与解锁状态，请稍候..."
     echo
@@ -3023,7 +2998,7 @@ xmg_warp_test_unlock() {
     fi
 
     if [ -z "$proxy_url" ] && [ -f "$XMG_WARP_ACCOUNT_FILE" ]; then
-        proxy_url="$(_xmg_warp_start_ephemeral_socks 2>/dev/null || true)"
+        if _xmg_warp_start_ephemeral_socks 2>/dev/null; then proxy_url="$_XMG_WARP_EPHEMERAL_URL"; fi
         if [ -n "$proxy_url" ]; then
             used_ephemeral=1
             curl_proxy_args=(-x "$proxy_url")
@@ -3093,7 +3068,7 @@ xmg_warp_test_unlock() {
     # 4. Google 搜索验证码防风控
     printf "测试 Google 搜索风控状态    : "
     local g_tmp="" g_code="" g_res=""
-    g_tmp="$(mktemp 2>/dev/null || echo "${XMG_WARP_DIR:-/opt/xmg/warp}/.g_$$_$RANDOM.html")"
+    g_tmp="$(umask 077; mktemp)" || return 1
     g_code="$(curl "${curl_proxy_args[@]}" -sSL -A "$ua" --connect-timeout 5 --max-time 8 -o "$g_tmp" -w "%{http_code}" "https://www.google.com/search?q=test" 2>/dev/null || echo "000")"
     g_res="$(cat "$g_tmp" 2>/dev/null || true)"
     rm -f "$g_tmp" 2>/dev/null || true
@@ -3117,7 +3092,7 @@ xmg_warp_test_unlock() {
     _xmg_warp_save_probe_cache "$_tu_summary"
 
     echo "=================================================================="
-}
+)
 
 # ===== 非阻塞探测缓存与懒加载 UI 原语 =====
 

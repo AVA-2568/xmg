@@ -390,3 +390,48 @@ t_contains "sysctl 以 key=value 形式下发" "$_SYSCTL_CALLS" "fs.file-max=104
 t_not_contains "下发给 sysctl 的参数不含空格" "$_SYSCTL_CALLS" "fs.file-max = "
 t_contains "内核不存在的键按跳过处理" "$_SYSCTL_OUT" "已跳过"
 rm -rf "$T_SYSCTL"
+
+# --- 12. pidfile 内容必须严格校验、排除 PID 1 并核对 /proc comm ---
+_T_OS_PID="$(mktemp -d)"
+mkdir -p "$_T_OS_PID/run" "$_T_OS_PID/proc/123" "$_T_OS_PID/proc/124" "$_T_OS_PID/proc/125"
+printf 'xray\n' > "$_T_OS_PID/proc/123/comm"
+printf 'sshd\n' > "$_T_OS_PID/proc/124/comm"
+printf '123oops\n' > "$_T_OS_PID/run/xray.pid"
+_T_OS_KILL_LOG="$_T_OS_PID/kills.log"
+: > "$_T_OS_KILL_LOG"
+MOCK_INIT=openrc XMG_PID_DIR="$_T_OS_PID/run" XMG_PROC_ROOT="$_T_OS_PID/proc" KILL_LOG="$_T_OS_KILL_LOG" \
+    bash -c '
+        source "$1/lib/os.sh"
+        xmg_os_detect() { XMG_INIT_SYSTEM=openrc; }
+        kill() { printf "%s\n" "$*" >> "$KILL_LOG"; return 0; }
+        xmg_svc_kill_force xray
+    ' _ "$SRC" KILL_LOG="$_T_OS_KILL_LOG" 2>/dev/null
+t_equals "非数字 pidfile 不会触发任何 kill" "$(cat "$_T_OS_KILL_LOG")" ""
+printf '1\n' > "$_T_OS_PID/run/xray.pid"
+MOCK_INIT=openrc XMG_PID_DIR="$_T_OS_PID/run" XMG_PROC_ROOT="$_T_OS_PID/proc" KILL_LOG="$_T_OS_KILL_LOG" \
+    bash -c 'source "$1/lib/os.sh"; xmg_os_detect() { XMG_INIT_SYSTEM=openrc; }; kill() { printf "%s\n" "$*" >> "$KILL_LOG"; return 0; }; xmg_svc_kill_force xray' _ "$SRC" 2>/dev/null
+t_equals "PID 1 不会被强制结束" "$(cat "$_T_OS_PID/kills.log")" ""
+printf '124\n' > "$_T_OS_PID/run/xray.pid"
+MOCK_INIT=openrc XMG_PID_DIR="$_T_OS_PID/run" XMG_PROC_ROOT="$_T_OS_PID/proc" KILL_LOG="$_T_OS_KILL_LOG" \
+    bash -c 'source "$1/lib/os.sh"; xmg_os_detect() { XMG_INIT_SYSTEM=openrc; }; kill() { printf "%s\n" "$*" >> "$KILL_LOG"; return 0; }; xmg_svc_kill_force xray' _ "$SRC" 2>/dev/null
+t_equals "comm 与服务名不符时不发送信号" "$(cat "$_T_OS_PID/kills.log")" ""
+printf '123\n' > "$_T_OS_PID/run/xray.pid"
+MOCK_INIT=openrc XMG_PID_DIR="$_T_OS_PID/run" XMG_PROC_ROOT="$_T_OS_PID/proc" KILL_LOG="$_T_OS_KILL_LOG" \
+    bash -c 'source "$1/lib/os.sh"; xmg_os_detect() { XMG_INIT_SYSTEM=openrc; }; kill() { printf "%s\n" "$*" >> "$KILL_LOG"; return 0; }; xmg_svc_kill_force xray' _ "$SRC" 2>/dev/null
+t_equals "PID 与 /proc comm 匹配时只发 SIGKILL" "$(cat "$_T_OS_PID/kills.log")" "-9 123"
+rm -rf "$_T_OS_PID"
+
+# --- 13. systemctl 列表提前匹配时 pipefail 不应丢失 sshd 服务名 ---
+_T_OS_PIPE="$(MOCK_INIT=systemd XMG_OS_DETECTED=0 bash -c '
+    set -o pipefail
+    source "$1/lib/os.sh"
+    systemctl() {
+        if [ "$1" = "list-unit-files" ]; then
+            printf "sshd.service enabled\\n"
+            for ((i=0; i<50000; i++)); do printf "other-%d.service enabled\\n" "$i"; done
+        fi
+        return 0
+    }
+    xmg_svc_name ssh
+' _ "$SRC" 2>/dev/null)"
+t_equals "pipefail 下服务单位探测不受 grep 提前退出影响" "$_T_OS_PIPE" "sshd"

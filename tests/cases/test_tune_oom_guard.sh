@@ -32,6 +32,8 @@ export XMG_TUNE_SYSCTL_SWAP_CONF="$XMG_TMP/99-xmg-swap.conf"
 export XMG_TUNE_LIMITS_CONF="$XMG_TMP/99-xmg-nofile.conf"
 export XMG_TUNE_SYSTEMD_LIMITS_CONF="$XMG_TMP/99-xmg-limits.conf"
 export XMG_BACKUP_DIR="$XMG_TMP/backups"
+export XMG_TUNE_SYSCTL_MAIN_CONF="$XMG_TMP/sysctl.conf"
+systemctl() { return 0; }
 
 # 覆盖交互与特权约束
 xmg_require_root() { return 0; }
@@ -45,27 +47,34 @@ t_equals "256MB 识别为 extreme_low 档位" "$(xmg_tune_mem_profile 256)" "ext
 
 xmg_tune_net_optimize >/dev/null 2>&1
 NET_CONF="$(cat "$XMG_TUNE_SYSCTL_NET_CONF" 2>/dev/null || true)"
+SWAP_CONF="$(cat "$XMG_TUNE_SYSCTL_SWAP_CONF" 2>/dev/null || true)"
+t_assert "网络调优不得压低全局 fs.file-max" bash -c '! grep -Eq "^[[:space:]]*fs[.]file-max[[:space:]]*=" "$1"' _ "$XMG_TUNE_SYSCTL_NET_CONF"
+t_not_contains "swappiness 不在网络配置中留下第二权威值" "$NET_CONF" "vm.swappiness"
 
 t_contains "extreme_low 下 rmem_max 收敛为 1MB" "$NET_CONF" "net.core.rmem_max = 1048576"
 t_contains "extreme_low 下 wmem_max 收敛为 1MB" "$NET_CONF" "net.core.wmem_max = 1048576"
 t_contains "extreme_low 下 tcp_rmem 尾部上限为 1MB" "$NET_CONF" "net.ipv4.tcp_rmem = 4096 87380 1048576"
 t_contains "extreme_low 下 tcp_wmem 尾部上限为 1MB" "$NET_CONF" "net.ipv4.tcp_wmem = 4096 16384 1048576"
 t_contains "extreme_low 下显式配置 net.ipv4.tcp_mem" "$NET_CONF" "net.ipv4.tcp_mem = 3072 4096 6144"
-t_contains "extreme_low 挂载 Swap 时 swappiness 为 60" "$NET_CONF" "vm.swappiness = 60"
+t_contains "extreme_low 挂载 Swap 时 swappiness 为 60" "$SWAP_CONF" "vm.swappiness = 60"
 
 # 2.2 小内存无 Swap 时 swappiness 为 10
 export MOCK_MEM_TOTAL_MB=256
 export MOCK_SWAP_TOTAL_MB=0
 xmg_tune_net_optimize >/dev/null 2>&1
 NET_CONF_NOSWAP="$(cat "$XMG_TUNE_SYSCTL_NET_CONF" 2>/dev/null || true)"
-t_contains "extreme_low 无 Swap 时 swappiness 保持 10" "$NET_CONF_NOSWAP" "vm.swappiness = 10"
+SWAP_CONF_NOSWAP="$(cat "$XMG_TUNE_SYSCTL_SWAP_CONF" 2>/dev/null || true)"
+t_contains "extreme_low 无 Swap 时 swappiness 保持 10" "$SWAP_CONF_NOSWAP" "vm.swappiness = 10"
+t_not_contains "无 Swap 网络配置无 swappiness 冲突" "$NET_CONF_NOSWAP" "vm.swappiness"
 
 # 2.3 高配机（带 Swap）swappiness 保持 10
 export MOCK_MEM_TOTAL_MB=4096
 export MOCK_SWAP_TOTAL_MB=2048
 xmg_tune_net_optimize >/dev/null 2>&1
 NET_CONF_HIGH="$(cat "$XMG_TUNE_SYSCTL_NET_CONF" 2>/dev/null || true)"
-t_contains "高配机 swappiness 保持 10" "$NET_CONF_HIGH" "vm.swappiness = 10"
+SWAP_CONF_HIGH="$(cat "$XMG_TUNE_SYSCTL_SWAP_CONF" 2>/dev/null || true)"
+t_contains "高配机 swappiness 保持 10" "$SWAP_CONF_HIGH" "vm.swappiness = 10"
+t_not_contains "高配网络配置无 swappiness 冲突" "$NET_CONF_HIGH" "vm.swappiness"
 t_not_contains "高配机不写入 extreme_low 专用的低 tcp_mem" "$NET_CONF_HIGH" "net.ipv4.tcp_mem = 3072 4096 6144"
 
 # 2.3.1 high 档按实际内存连续缩放，消除 >2GB 一刀切
@@ -245,3 +254,51 @@ t_assert "严重故障时 doctor 判定为 1" bash -c '
 # 清理临时文件
 rm -rf "$XMG_TMP"
 unset MOCK_MEM_TOTAL_MB MOCK_SWAP_TOTAL_MB MOCK_NET_IPV4 MOCK_NET_IPV6
+
+# --- 7. 回归：set -Eeuo pipefail 下不支持的 sysctl 键应作为跳过而非提前退出 ---
+_TUNE_ERREXIT_DIR="$(mktemp -d)"
+printf 'vm.not_supported_for_xmg_test = 1\n' > "$_TUNE_ERREXIT_DIR/tune.conf"
+_TUNE_ERREXIT_OUT="$(bash -c '
+    set -Eeuo pipefail
+    source "$1/lib/common.sh"
+    source "$1/lib/detect.sh"
+    source "$1/lib/tune.sh"
+    xmg_detect_container_restricted() { return 0; }
+    xmg_tune_sysctl_persist() { return 0; }
+    XMG_PROC_SYS_ROOT="$2/proc" xmg_tune_sysctl_apply "$2/tune.conf"
+    printf "survived"
+' _ "$SRC" "$_TUNE_ERREXIT_DIR" 2>&1)"
+_TUNE_ERREXIT_RC=$?
+t_equals "sysctl 不支持项在 errexit 下被正常跳过" "$_TUNE_ERREXIT_RC" "0"
+t_contains "sysctl apply 完成而未被 set -e 中断" "$_TUNE_ERREXIT_OUT" "survived"
+rm -rf "$_TUNE_ERREXIT_DIR"
+
+# 低磁盘边界：所有分支均预留 512MB；OpenRC 仅清除 XMG 的旧权威值。
+_TUNE_BOUNDARY="$(mktemp -d)"
+bash -c '
+    source "$1/lib/tune.sh"
+    xmg_tune_disk_avail_mb() { printf "%s" "$available"; }
+    for available in 301 512 600 768 1199 1200; do
+        if value=$(xmg_tune_swap_calc_size 1024 /unused 2>/dev/null); then
+            printf "%s:%s\n" "$available" "$value"
+        else printf "%s:rejected\n" "$available"; fi
+    done
+' _ "$SRC" > "$_TUNE_BOUNDARY/disk"
+t_equals "低磁盘计算始终保留 512MB" "$(cat "$_TUNE_BOUNDARY/disk")" $'301:rejected\n512:rejected\n600:88\n768:256\n1199:256\n1200:688'
+mkdir -p "$_TUNE_BOUNDARY/openrc"
+printf 'vm.swappiness = 10\nnet.core.somaxconn = 128\n' > "$_TUNE_BOUNDARY/openrc/99-xmg-tune.conf"
+printf '# keep user setting\nvm.swappiness = 25\n# >>> xmg:99-xmg-tune.conf >>>\nvm.swappiness = 10\nnet.core.somaxconn = 128\n# <<< xmg:99-xmg-tune.conf <<<\n' > "$_TUNE_BOUNDARY/openrc/sysctl.conf"
+_TUNE_OPENRC_RC=0
+XMG_TUNE_SYSCTL_NET_CONF="$_TUNE_BOUNDARY/openrc/99-xmg-tune.conf" XMG_TUNE_SYSCTL_SWAP_CONF="$_TUNE_BOUNDARY/openrc/99-xmg-swap.conf" XMG_TUNE_SYSCTL_MAIN_CONF="$_TUNE_BOUNDARY/openrc/sysctl.conf" bash -c '
+    source "$1/lib/tune.sh"
+    xmg_init_use_systemd_units() { return 1; }
+    _xmg_tune_clear_legacy_swappiness || exit 1
+    printf "vm.swappiness = 60\n" > "$XMG_TUNE_SYSCTL_SWAP_CONF"
+    xmg_tune_sysctl_persist "$XMG_TUNE_SYSCTL_SWAP_CONF"
+' _ "$SRC" >/dev/null 2>&1 || _TUNE_OPENRC_RC=$?
+t_equals "OpenRC swappiness 更新成功" "$_TUNE_OPENRC_RC" 0
+t_not_contains "旧 tune 文件删除重复 swappiness" "$(cat "$_TUNE_BOUNDARY/openrc/99-xmg-tune.conf")" "vm.swappiness"
+t_not_contains "OpenRC 旧标记块不覆盖 swap 值" "$(cat "$_TUNE_BOUNDARY/openrc/sysctl.conf")" "vm.swappiness = 10"
+t_contains "OpenRC 保留用户区块外设置" "$(cat "$_TUNE_BOUNDARY/openrc/sysctl.conf")" "vm.swappiness = 25"
+t_contains "OpenRC swap 区块持久化新值" "$(cat "$_TUNE_BOUNDARY/openrc/sysctl.conf")" "vm.swappiness = 60"
+rm -rf "$_TUNE_BOUNDARY"

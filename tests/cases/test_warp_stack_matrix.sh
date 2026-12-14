@@ -184,6 +184,8 @@ XMG_STATE_STAGE[PROXY_SOCKS_PASS]=p
 XMG_STATE_STAGE[PROXY_VLESS_ENABLED]=1
 XMG_STATE_STAGE[PROXY_VLESS_PORT]=443
 XMG_STATE_STAGE[PROXY_VLESS_DOMAIN]=example.com
+XMG_STATE_STAGE[PROXY_VLESS_ENCRYPTION]=client-encryption-pair
+XMG_STATE_STAGE[PROXY_VLESS_DECRYPTION]=server-decryption-pair
 XMG_STATE_STAGE[PROXY_VLESS_UUID]="11111111-2222-3333-4444-555555555555"
 XMG_STATE_STAGE[PROXY_VLESS_CERT_FILE]="$XMG_TMP/c.crt"
 XMG_STATE_STAGE[PROXY_VLESS_KEY_FILE]="$XMG_TMP/k.key"
@@ -250,6 +252,8 @@ _v4_off_json="$(
     xmg_state_set PROXY_VLESS_ENABLED 1
     xmg_state_set PROXY_VLESS_PORT 443
     xmg_state_set PROXY_VLESS_DOMAIN "example.com"
+xmg_state_set PROXY_VLESS_ENCRYPTION "client-encryption-pair"
+xmg_state_set PROXY_VLESS_DECRYPTION "server-decryption-pair"
     xmg_state_set PROXY_VLESS_UUID "11111111-1111-4111-8111-111111111111"
     xmg_state_set PROXY_VLESS_CERT_FILE "$_v4_sym_dir/certs/c.crt"
     xmg_state_set PROXY_VLESS_KEY_FILE "$_v4_sym_dir/certs/c.key"
@@ -273,4 +277,35 @@ _v4_rt_json="$(
 )"
 t_equals "纯IPv4+WARP routing 时 direct 出站锁定 UseIPv4" "$(printf '%s' "$_v4_rt_json" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.domainStrategy')" "UseIPv4"
 t_equals "纯IPv4渲染阶段域名 WARP_ENDPOINT 自动收敛为 IPv4 字面量" "$(printf '%s' "$_v4_rt_json" | jq -r '.outbounds[] | select(.tag=="warp-out") | .settings.peers[0].endpoint')" "162.159.192.1:2408"
+
+# IPv6 的尾部 :0 属于地址时不得误改成端口 2408；显式方括号端点保留真实端口。
+_v6_zero_ep_json="$(
+    export XMG_TEST_MODE=1 XMG_HOME="$_v4_sym_dir" XMG_ETC_DIR="$_v4_sym_dir/etc"
+    export XMG_STATE_FILE="$_v4_sym_dir/etc/xray/state.env" XMG_XRAY_CONFIG="$_v4_sym_dir/xray/config.json"
+    export MOCK_NET_IPV4=0 MOCK_NET_IPV6=1 XMG_NET_IPV4=0 XMG_NET_IPV6=1 XMG_NET_STACK=ipv6_only
+    xmg_state_init
+    xmg_state_set WARP_ENABLED 1
+    xmg_state_set WARP_MODE global
+    xmg_state_set WARP_ENDPOINT "2606:4700:d0::0"
+    xmg_state_set WARP_PRIVATE_KEY "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    xmg_state_set WARP_IPV4 "172.16.0.2"
+    xmg_state_set WARP_IPV6 "2606:4700:110:8972:7cb3:bc95:c470:cfa4"
+    xmg_render_config 0 1
+)"
+t_equals "裸 IPv6 WARP endpoint 尾随 ::0 仍作为地址并补默认端口" "$(printf '%s' "$_v6_zero_ep_json" | jq -r '.outbounds[] | select(.tag=="warp-out") | .settings.peers[0].endpoint')" "[2606:4700:d0::0]:2408"
+
+_v4_v6_ep_json="$(
+    export XMG_TEST_MODE=1 XMG_HOME="$_v4_sym_dir" XMG_ETC_DIR="$_v4_sym_dir/etc"
+    export XMG_STATE_FILE="$_v4_sym_dir/etc/xray/state.env" XMG_XRAY_CONFIG="$_v4_sym_dir/xray/config.json"
+    export MOCK_NET_IPV4=1 MOCK_NET_IPV6=0 XMG_NET_IPV4=1 XMG_NET_IPV6=0 XMG_NET_STACK=ipv4_only
+    xmg_state_init
+    xmg_state_set WARP_ENABLED 1
+    xmg_state_set WARP_MODE global
+    xmg_state_set WARP_ENDPOINT "[2606:4700:d0::a29f:c001]:51820"
+    xmg_state_set WARP_PRIVATE_KEY "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+    xmg_state_set WARP_IPV4 "172.16.0.2"
+    xmg_state_set WARP_IPV6 "2606:4700:110:8972:7cb3:bc95:c470:cfa4"
+    xmg_render_config 0 1
+)"
+t_equals "纯IPv4宿主机将 IPv6 WARP endpoint 转为 IPv4 并保留端口" "$(printf '%s' "$_v4_v6_ep_json" | jq -r '.outbounds[] | select(.tag=="warp-out") | .settings.peers[0].endpoint')" "162.159.192.1:51820"
 rm -rf "$_v4_sym_dir"

@@ -156,3 +156,139 @@ t_assert "drop-in 覆盖文件已移除" "[ ! -f '$_conf_file' ]"
 unset _rc _out _dropin _td _conf_file _conf_content XMG_SYSTEMD_DIR MOCK_MEM_TOTAL_KB MOCK_CPU_CORES
 # 复位到默认路径：本文件后面会把它指向临时 meminfo，不能泄漏给同 shell 的后续用例
 export XMG_MEMINFO_FILE="/proc/meminfo"
+
+# --- 审查回归：安全临时目录、官方源唯一性与 SHA256 摘要 ---
+_core_tmp_base="$XMG_TMP/core-work"
+mkdir -p "$_core_tmp_base"
+_core_private_dir="$(xmg_core_make_workdir "$_core_tmp_base" 2>/dev/null)"
+_core_tmp_rc=$?
+t_equals "核心暂存目录创建成功" "$_core_tmp_rc" "0"
+t_assert "核心暂存目录位于专用父目录下" "[[ '$_core_private_dir' == '$_core_tmp_base'/xmg-core.* ]]"
+_core_perm_probe="$_core_tmp_base/permission-probe"
+mkdir -p "$_core_perm_probe"
+chmod 700 "$_core_perm_probe"
+if [ "$(stat -c '%a' "$_core_perm_probe" 2>/dev/null)" = 700 ]; then
+    t_equals "核心暂存目录权限为 700" "$(stat -c '%a' "$_core_private_dir" 2>/dev/null)" "700"
+else
+    t_assert "不支持 POSIX 权限的文件系统仍使用独占暂存目录" test -d "$_core_private_dir"
+fi
+unset _core_perm_probe
+
+_core_parent_survives="$(_core_core_mktemp_fail() { mktemp() { return 1; }; xmg_core_make_workdir "$1" 2>/dev/null; }; _core_core_mktemp_fail "$_core_tmp_base")"
+_core_fail_rc=$?
+t_assert "mktemp 失败不得回退或输出父目录" "[ $_core_fail_rc -ne 0 ] && [ -z '$_core_parent_survives' ] && [ -d '$_core_tmp_base' ]"
+
+printf 'official archive fixture\n' > "$_core_tmp_base/archive.zip"
+_core_hash="$(sha256sum "$_core_tmp_base/archive.zip" | awk '{print $1}')"
+printf 'SHA2-256= %s\nSHA2-512= %064d\n' "$_core_hash" 0 > "$_core_tmp_base/archive.zip.dgst"
+xmg_core_verify_sha256 "$_core_tmp_base/archive.zip" "$_core_tmp_base/archive.zip.dgst" >/dev/null 2>&1
+_core_digest_rc=$?
+t_equals "官方 SHA2-256 摘要正确时通过" "$_core_digest_rc" "0"
+printf 'SHA2-256= %064d\n' 0 > "$_core_tmp_base/archive.zip.dgst"
+xmg_core_verify_sha256 "$_core_tmp_base/archive.zip" "$_core_tmp_base/archive.zip.dgst" >/dev/null 2>&1
+_core_digest_rc=$?
+t_assert "摘要不匹配时拒绝安装" "[ $_core_digest_rc -ne 0 ]"
+
+_core_url_log="$_core_tmp_base/download-urls"
+: > "$_core_url_log"
+curl() {
+    local arg=""
+    for arg in "$@"; do case "$arg" in https://*) printf '%s\n' "$arg" >> "$_core_url_log" ;; esac; done
+    return 22
+}
+_xmg_core_download 'https://github.com/XTLS/Xray-core/releases/download/v1.2.3/Xray-linux-64.zip' "$_core_tmp_base/download.zip" >/dev/null 2>&1
+_core_download_rc=$?
+unset -f curl
+t_assert "核心官方源下载失败返回非零" test "$_core_download_rc" -ne 0
+t_equals "官方下载失败时不尝试其他镜像" "$(cat "$_core_url_log")" "https://github.com/XTLS/Xray-core/releases/download/v1.2.3/Xray-linux-64.zip"
+_core_source="$(cat "$TESTS_DIR/../lib/core.sh")"
+t_not_contains "core.sh 不包含第三方镜像域名" "$_core_source" "ghfast.top"
+t_not_contains "core.sh 不包含备用镜像域名" "$_core_source" "ghproxy"
+rm -rf -- "$_core_private_dir" "$_core_tmp_base"
+unset _core_tmp_base _core_private_dir _core_tmp_rc _core_parent_survives _core_fail_rc _core_hash _core_digest_rc _core_url_log _core_download_rc _core_source
+
+# 同一摘要重复/冲突、哈希工具失败、非法版本必须 fail closed。
+_core_reg_dir="$XMG_TMP/core-regression"
+mkdir -p "$_core_reg_dir"
+printf 'archive bytes\n' > "$_core_reg_dir/xray.zip"
+_core_reg_hash="$(sha256sum "$_core_reg_dir/xray.zip")"
+_core_reg_hash="${_core_reg_hash%% *}"
+printf 'SHA2-256(Xray-linux-64.zip)= %s\n' "$_core_reg_hash" > "$_core_reg_dir/xray.zip.dgst"
+_core_reg_rc=0
+xmg_core_verify_sha256 "$_core_reg_dir/xray.zip" "$_core_reg_dir/xray.zip.dgst" 'Xray-linux-64.zip' || _core_reg_rc=$?
+t_equals "接受官方 OpenSSL 带资产名的 SHA2-256 格式" "$_core_reg_rc" "0"
+printf 'SHA2-256= %s\nSHA2-256= %064d\n' "$_core_reg_hash" 0 > "$_core_reg_dir/xray.zip.dgst"
+_core_reg_rc=0
+xmg_core_verify_sha256 "$_core_reg_dir/xray.zip" "$_core_reg_dir/xray.zip.dgst" >/dev/null 2>&1 || _core_reg_rc=$?
+t_assert "拒绝存在多个 SHA256 声明的歧义摘要" "[ $_core_reg_rc -ne 0 ]"
+printf 'SHA2-256= %s\n' "$_core_reg_hash" > "$_core_reg_dir/xray.zip.dgst"
+_core_reg_rc=0
+( sha256sum() { printf '%s  %s\n' "$_core_reg_hash" "$1"; return 71; }; xmg_core_verify_sha256 "$_core_reg_dir/xray.zip" "$_core_reg_dir/xray.zip.dgst" ) >/dev/null 2>&1 || _core_reg_rc=$?
+t_assert "哈希工具输出正确摘要但执行失败时仍拒绝" "[ $_core_reg_rc -ne 0 ]"
+xmg_state_set XRAY_CHANNEL stable
+_core_reg_rc=0
+xmg_core_channel_set pinned 'v1.2.3/../../bad' >/dev/null 2>&1 || _core_reg_rc=$?
+t_assert "非法 pinned tag 在写入状态前拒绝" "[ $_core_reg_rc -ne 0 ] && [ \"$(xmg_state_get XRAY_CHANNEL)\" = stable ]"
+_core_reg_rc=0
+( xmg_state_get() { printf '%s' 'v1.2.3/../../bad'; }; xmg_core_resolve_tag pinned ) >/dev/null 2>&1 || _core_reg_rc=$?
+t_assert "native 路径同样拒绝非法 pinned tag" "[ $_core_reg_rc -ne 0 ]"
+_core_reg_rc=0
+( _xmg_core_download 'https://third-party.invalid/xray.zip' "$_core_reg_dir/untrusted.zip" ) >/dev/null 2>&1 || _core_reg_rc=$?
+t_assert "内核下载函数拒绝非官方 URL" "[ $_core_reg_rc -ne 0 ]"
+# 最小文件桩：完整走已校验资产安装与失败回滚，不写 /usr/local。
+_core_native_out="$(
+    export XMG_CORE_BIN_TARGET="$_core_reg_dir/live/xray" XMG_CORE_GEODATA=0
+    mkdir -p "$(dirname "$XMG_CORE_BIN_TARGET")"
+    printf '#!/bin/sh\necho old-kernel\n' > "$XMG_CORE_BIN_TARGET"
+    chmod 0755 "$XMG_CORE_BIN_TARGET"
+    xmg_core_arch_slug() { printf 64; }
+    xmg_core_resolve_tag() { printf v1.2.3; }
+    xmg_core_resolve_tmpdir() { printf '%s\n' "$_core_reg_dir"; }
+    _xmg_core_download() { printf fixture > "$2"; }
+    xmg_core_verify_sha256() { return 0; }
+    _xmg_core_unzip() { printf '#!/bin/sh\necho new-kernel\n' > "$2/xray"; }
+    xmg_core_install_native pinned >/dev/null 2>&1
+    printf 'FIRST=%s\n' "$?"
+    "$XMG_CORE_BIN_TARGET" version
+    _xmg_core_unzip() { printf '#!/bin/sh\nexit 73\n' > "$2/xray"; }
+    _native_fail=0
+    xmg_core_install_native pinned >/dev/null 2>&1 || _native_fail=$?
+    printf 'BAD=%s\n' "$_native_fail"
+    "$XMG_CORE_BIN_TARGET" version
+)"
+t_contains "已校验 native 资产可替换临时目标" "$_core_native_out" 'FIRST=0'
+t_contains "native 安装实际运行候选内核" "$_core_native_out" 'new-kernel'
+t_not_contains "不能运行的候选不得报告安装成功" "$_core_native_out" 'BAD=0'
+t_equals "坏内核不会覆盖已安装内核" "$(printf '%s\n' "$_core_native_out" | tail -n 1)" 'new-kernel'
+# 外层安装事务失败时，二进制与 geodata 必须一并恢复；完全使用临时路径。
+_core_geo_out="$(
+    _groot="$_core_reg_dir/geodata-rollback"
+    mkdir -p "$_groot/tmp" "$_groot/live" "$_groot/share/xray"
+    export XMG_CORE_BIN_TARGET="$_groot/live/xray" XMG_CORE_GEODATA_DIR="$_groot/share/xray" XMG_CORE_GEODATA=1 XMG_XRAY_CONFIG="$_groot/no-config.json"
+    printf 'old-kernel\n' > "$XMG_CORE_BIN_TARGET"
+    printf 'old-geoip\n' > "$XMG_CORE_GEODATA_DIR/geoip.dat"
+    xmg_require_root() { return 0; }
+    xmg_core_memcheck() { return 0; }
+    xmg_core_resolve_tmpdir() { printf '%s\n' "$_groot/tmp"; }
+    xmg_state_load() { return 0; }
+    xmg_state_get() { case "${1:-}" in XRAY_CHANNEL) printf stable ;; PROXY_VLESS_ENABLED) printf 0 ;; *) printf '%s' "${2:-}" ;; esac; }
+    xmg_core_install_native() {
+        printf 'new-kernel\n' > "$XMG_CORE_BIN_TARGET"
+        printf 'new-geoip\n' > "$XMG_CORE_GEODATA_DIR/geoip.dat"
+        printf 'new-geosite\n' > "$XMG_CORE_GEODATA_DIR/geosite.dat"
+        return 73
+    }
+    xmg_core_patch_systemd_unit() { return 0; }
+    xmg_svc_reload_manager() { return 0; }
+    xmg_svc_supported() { return 1; }
+    _install_rc=0
+    xmg_core_install >/dev/null 2>&1 || _install_rc=$?
+    printf 'RC=%s\nBIN=%s\nGEOIP=%s\n' "$_install_rc" "$(cat "$XMG_CORE_BIN_TARGET")" "$(cat "$XMG_CORE_GEODATA_DIR/geoip.dat")"
+    if [ -e "$XMG_CORE_GEODATA_DIR/geosite.dat" ]; then printf 'GEOSITE=PRESENT\n'; else printf 'GEOSITE=ABSENT\n'; fi
+)"
+t_contains "native 安装失败返回错误" "$_core_geo_out" 'RC=4'
+t_contains "native 安装失败回滚旧二进制" "$_core_geo_out" 'BIN=old-kernel'
+t_contains "native 安装失败回滚旧 geoip" "$_core_geo_out" 'GEOIP=old-geoip'
+t_contains "回滚移除首次新增 geosite 文件" "$_core_geo_out" 'GEOSITE=ABSENT'
+unset _core_geo_out
+unset _core_reg_dir _core_reg_hash _core_reg_rc _core_native_out

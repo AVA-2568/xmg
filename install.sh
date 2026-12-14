@@ -107,7 +107,10 @@ ensure_dependencies() {
         return 0
     fi
 
-    yellow "检测到未安装的基础依赖: ${missing[*]}，正在配置系统运行环境..."
+    local missing_text=""
+    printf -v missing_text '%s ' "${missing[@]}"
+    missing_text="${missing_text% }"
+    yellow "检测到未安装的基础依赖: $missing_text，正在配置系统运行环境..."
     if cmd_exists apt-get; then
         export DEBIAN_FRONTEND=noninteractive
         export NEEDRESTART_MODE=a
@@ -156,51 +159,22 @@ manifest_local_path() {
 }
 
 install_dirs() {
-    # 创建统一目录结构，mkdir -p 可以重复执行，保证安装脚本幂等
-    mkdir -p \
-        "$XMG_BIN_DIR" \
-        "$XMG_LIB_DIR" \
-        "$XMG_ETC_DIR" \
-        "$XMG_ETC_DIR/xray" \
-        "$XMG_RUN_DIR" \
-        "$XMG_LOG_DIR" \
-        "$XMG_BACKUP_DIR" \
-        "$XMG_XRAY_DIR" \
-        "$XMG_HOME/templates" \
-        "$(dirname "$XMG_LINK")"
-
-    # 设置基础权限，避免普通用户误写核心目录
-    chmod 755 \
-        "$XMG_HOME" \
-        "$XMG_BIN_DIR" \
-        "$XMG_LIB_DIR" \
-        "$XMG_RUN_DIR" \
-        "$XMG_LOG_DIR"
-
-    # 敏感配置及备份目录强化为 700 权限
-    chmod 700 \
-        "$XMG_ETC_DIR" \
-        "$XMG_ETC_DIR/xray" \
-        "$XMG_BACKUP_DIR" \
-        "$XMG_XRAY_DIR"
+    mkdir -p -- \
+        "$XMG_BIN_DIR" "$XMG_LIB_DIR" "$XMG_ETC_DIR" "$XMG_ETC_DIR/xray" \
+        "$XMG_RUN_DIR" "$XMG_LOG_DIR" "$XMG_BACKUP_DIR" "$XMG_XRAY_DIR" \
+        "$XMG_HOME/templates" "$(dirname "$XMG_LINK")" || return 1
+    chmod 755 -- "$XMG_HOME" "$XMG_BIN_DIR" "$XMG_LIB_DIR" "$XMG_RUN_DIR" "$XMG_LOG_DIR" || return 1
+    chmod 700 -- "$XMG_ETC_DIR" "$XMG_ETC_DIR/xray" "$XMG_BACKUP_DIR" "$XMG_XRAY_DIR" || return 1
 }
 
 manifest_entry_validate() {
-    local entry="$1"
-
+    local entry="${1:-}"
+    [[ "$entry" != *..* ]] || return 1
     case "$entry" in
-        ""|"/"*|*".."*|*"/../"*|*"/.."|"../"*)
-            return 1
-            ;;
-    esac
-
-    case "$entry" in
-        xmg|lib/*.sh|xmg.files|templates/*.json)
-            return 0
-            ;;
-        *)
-            return 1
-            ;;
+        xmg|xmg.files) return 0 ;;
+        lib/*.sh) [[ "${entry#lib/}" != */* ]] ;;
+        templates/*.json) [[ "${entry#templates/}" != */* ]] ;;
+        *) return 1 ;;
     esac
 }
 
@@ -256,166 +230,186 @@ manifest_entry_local_src() {
     printf '%s/%s\n' "$SCRIPT_DIR" "$entry"
 }
 
-read_manifest_file() {
-    local manifest="$1"
-    local line=""
-
-    [ -r "$manifest" ] || die "模块清单不存在或不可读: $manifest"
+# Parse and validate the complete manifest in the current shell. This avoids
+# process substitution, whose producer failure is otherwise lost by callers.
+_xmg_install_manifest_load() {
+    local manifest="${1:-}" line="" entry=""
+    local -A seen=()
+    XMG_INSTALL_MANIFEST_ENTRIES=()
+    [ -r "$manifest" ] || { red "模块清单不存在或不可读: $manifest"; return 1; }
 
     while IFS= read -r line || [ -n "$line" ]; do
-        # 去掉首尾空白
+        line="${line%$'\r'}"
         line="${line#"${line%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
-
-        # 跳过空行和注释
         [ -z "$line" ] && continue
-
-        case "$line" in
-            \#*)
-                continue
-                ;;
-        esac
-
-        manifest_entry_validate "$line" || die "不安全的清单条目: $line"
-        printf '%s\n' "$line"
+        case "$line" in \#*) continue ;; esac
+        if ! manifest_entry_validate "$line"; then red "不安全的清单条目: $line"; return 1; fi
+        if [ -n "${seen[$line]+x}" ]; then red "清单条目重复: $line"; return 1; fi
+        seen[$line]=1
+        XMG_INSTALL_MANIFEST_ENTRIES+=("$line")
     done < "$manifest"
-}
 
-download_to_temp() {
-    local url="$1"
-    local tmp=""
-
-    cmd_exists curl || die "curl 不存在，请先安装 curl"
-
-    tmp="$(mktemp)" || die "创建临时文件失败"
-
-    local urls=(
-        "$url"
-        "https://ghfast.top/$url"
-        "https://mirror.ghproxy.com/$url"
-    )
-
-    local success=0
-    for u in "${urls[@]}"; do
-        if curl -fsSL --connect-timeout 8 --max-time 20 "$u" -o "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
-            success=1
-            break
-        fi
+    [ "${#XMG_INSTALL_MANIFEST_ENTRIES[@]}" -gt 0 ] || { red "模块清单为空"; return 1; }
+    local has_xmg=0 has_common=0 has_manifest=0
+    for entry in "${XMG_INSTALL_MANIFEST_ENTRIES[@]}"; do
+        case "$entry" in
+            xmg) has_xmg=1 ;;
+            lib/common.sh) has_common=1 ;;
+            xmg.files) has_manifest=1 ;;
+        esac
     done
-
-    if [ "$success" -ne 1 ]; then
-        rm -f -- "$tmp"
-        die "下载失败: $url (若为纯 IPv6 VPS 请检查 DNS64 或配置 WARP IPv4 出口)"
-    fi
-
-    printf '%s\n' "$tmp"
-}
-
-install_one_file() {
-    local src="$1"
-    local dst="$2"
-    local mode="$3"
-
-    # BusyBox 环境的 install 参数支持不完整，优先用 coreutils 语义，
-    # 失败则退化为 cp + chmod（Alpine 最小系统常见）
-    if command -v install >/dev/null 2>&1; then
-        if install -m "$mode" -o root -g root "$src" "$dst" 2>/dev/null; then
-            return 0
-        fi
-        if install -m "$mode" "$src" "$dst" 2>/dev/null; then
-            return 0
-        fi
-    fi
-
-    cp -f "$src" "$dst" || die "安装失败: $dst"
-    chmod "$mode" "$dst" 2>/dev/null || die "设置权限失败: $dst"
-    chown root:root "$dst" 2>/dev/null || true
+    [ "$has_xmg" -eq 1 ] && [ "$has_common" -eq 1 ] && [ "$has_manifest" -eq 1 ] || {
+        red "清单必须包含 xmg、lib/common.sh 与 xmg.files"
+        return 1
+    }
     return 0
 }
 
-install_command_link() {
-    # 如果旧命令入口存在，先删除入口文件或软链接
-    # 注意：这里只删除 /usr/local/bin/xmg，不删除 /opt/xmg 真实文件
-    if [ -e "$XMG_LINK" ] || [ -L "$XMG_LINK" ]; then
-        rm -f -- "$XMG_LINK" || die "删除旧命令入口失败: $XMG_LINK"
+_xmg_install_manifest_sources_validate() {
+    local manifest="${1:-}" root="${2:-}" entry="" src=""
+    [ -d "$root" ] || return 1
+    _xmg_install_manifest_load "$manifest" || return 1
+    for entry in "${XMG_INSTALL_MANIFEST_ENTRIES[@]}"; do
+        src="$root/$entry"
+        [ -f "$src" ] || { red "安装清单引用的文件不存在: $entry"; return 1; }
+        case "$entry" in
+            xmg|lib/*.sh)
+                if ! bash -n "$src" >/dev/null 2>&1; then
+                    red "Bash 语法校验失败，拒绝安装: $entry"
+                    return 1
+                fi
+                ;;
+        esac
+    done
+    return 0
+}
+download_to_temp() {
+    local url="${1:-}" tmp=""
+    cmd_exists curl || { red "curl 不存在，请先安装 curl"; return 1; }
+    [ -n "$url" ] || { red "下载 URL 为空"; return 1; }
+    tmp="$(mktemp)" || { red "创建临时文件失败"; return 1; }
+    if ! curl -fsSL --connect-timeout 8 --max-time 20 "$url" -o "$tmp" 2>/dev/null || [ ! -s "$tmp" ]; then
+        rm -f -- "$tmp"
+        red "官方源下载失败: $url (未尝试第三方镜像或备用源)"
+        return 1
     fi
+    printf '%s\n' "$tmp"
+}
+install_one_file() {
+    local src="${1:-}" dst="${2:-}" mode="${3:-}" staged=""
+    [ -f "$src" ] && [ -n "$dst" ] && [ -n "$mode" ] || return 1
+    mkdir -p -- "$(dirname "$dst")" || return 1
+    staged="$(mktemp "${dst}.xmg-install.XXXXXX")" || { red "无法创建安装暂存文件: $dst"; return 1; }
+    if ! cp -f -- "$src" "$staged"; then
+        rm -f -- "$staged"
+        red "暂存安装文件失败: $dst"
+        return 1
+    fi
+    if ! chmod "$mode" "$staged"; then
+        rm -f -- "$staged"
+        red "设置暂存文件权限失败: $dst"
+        return 1
+    fi
+    chown root:root "$staged" 2>/dev/null || true
+    if ! mv -f -- "$staged" "$dst"; then
+        rm -f -- "$staged"
+        red "原子替换安装文件失败: $dst"
+        return 1
+    fi
+    return 0
+}
+install_command_link() {
+    local staged=""
+    [ -x "$XMG_BIN" ] || { red "主程序不可执行: $XMG_BIN"; return 1; }
+    mkdir -p -- "$(dirname "$XMG_LINK")" || return 1
+    staged="$(mktemp -d "$(dirname "$XMG_LINK")/.xmg-link.XXXXXX")" || return 1
+    if ! ln -s -- "$XMG_BIN" "$staged/xmg" || ! mv -f -- "$staged/xmg" "$XMG_LINK"; then
+        rm -rf -- "$staged"
+        red "原子替换命令入口失败: $XMG_LINK"
+        return 1
+    fi
+    rmdir -- "$staged"
+}
 
-    # 创建新的命令入口软链接
-    ln -s "$XMG_BIN" "$XMG_LINK" || die "创建命令入口失败: $XMG_LINK -> $XMG_BIN"
-
-    # 确保主程序可执行
-    chmod 755 "$XMG_BIN" || die "设置主程序执行权限失败: $XMG_BIN"
+# 备份本次全部目标；任何文件或入口提交失败都恢复旧集合。
+_xmg_install_commit_sources() {
+    local root="${1:-}" entry="" src="" dst="" mode="" target="" i=0 rc=0 staged="" txn=""
+    local -a targets=() sources=() modes=() snapshots=() existed=()
+    _xmg_install_manifest_sources_validate "$root/xmg.files" "$root" || return 1
+    for entry in "${XMG_INSTALL_MANIFEST_ENTRIES[@]}"; do
+        src="$root/$entry"; dst="$(manifest_entry_dest "$entry")"; mode="$(manifest_entry_mode "$entry")"
+        targets+=("$dst"); sources+=("$src"); modes+=("$mode")
+        if [[ "$entry" == templates/*.json ]]; then
+            targets+=("$XMG_HOME/templates/${entry##*/}"); sources+=("$src"); modes+=("$mode")
+        fi
+    done
+    install_dirs || return 1
+    txn="$(mktemp -d "${TMPDIR:-/tmp}/xmg-install-rollback.XXXXXX")" || return 1
+    for i in "${!targets[@]}"; do
+        target="${targets[$i]}"; snapshots[$i]="$txn/$i"
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            [ -f "$target" ] || [ -L "$target" ] || { red "安装目标不是普通文件: $target"; rm -rf -- "$txn"; return 1; }
+            cp -a -- "$target" "${snapshots[$i]}" || { rm -rf -- "$txn"; return 1; }
+            existed[$i]=1
+        else
+            existed[$i]=0
+        fi
+    done
+    for i in "${!targets[@]}"; do
+        install_one_file "${sources[$i]}" "${targets[$i]}" "${modes[$i]}" || { rc=1; break; }
+    done
+    if [ "$rc" -eq 0 ]; then install_command_link || rc=$?; fi
+    if [ "$rc" -ne 0 ]; then
+        local restore_rc=0
+        for i in "${!targets[@]}"; do
+            target="${targets[$i]}"
+            if [ "${existed[$i]}" = 1 ]; then
+                staged="$(mktemp -d "$(dirname "$target")/.xmg-restore.XXXXXX")" || { restore_rc=1; continue; }
+                if ! cp -a -- "${snapshots[$i]}" "$staged/file" || ! mv -f -- "$staged/file" "$target"; then restore_rc=1; fi
+                rm -rf -- "$staged"
+            else
+                rm -f -- "$target" || restore_rc=1
+            fi
+        done
+        if [ "$restore_rc" -eq 0 ]; then rm -rf -- "$txn"; else red "安装回滚不完整；保留快照: $txn"; fi
+        return 1
+    fi
+    rm -rf -- "$txn"
+    return 0
 }
 
 install_local() {
     local manifest=""
-    local entry=""
-    local src=""
-    local dst=""
-    local mode=""
-
-    ensure_jq
-
+    ensure_jq || return 1
     manifest="$(manifest_local_path)"
-
-    [ -f "$SCRIPT_DIR/xmg" ] || return 1
-    [ -d "$SCRIPT_DIR/lib" ] || return 1
-    [ -f "$manifest" ] || return 1
-
-    install_dirs
-
-    while IFS= read -r entry; do
-        src="$(manifest_entry_local_src "$entry")"
-        [ -f "$src" ] || die "缺少本地文件: $entry"
-
-        dst="$(manifest_entry_dest "$entry")"
-        mode="$(manifest_entry_mode "$entry")"
-
-        install_one_file "$src" "$dst" "$mode"
-        if [[ "$entry" == templates/*.json ]]; then
-            install_one_file "$src" "$XMG_HOME/templates/${entry##*/}" "$mode"
-        fi
-    done < <(read_manifest_file "$manifest")
-
-    install_command_link
-
-    return 0
+    [ -f "$SCRIPT_DIR/xmg" ] && [ -d "$SCRIPT_DIR/lib" ] && [ -f "$manifest" ] || return 1
+    _xmg_install_manifest_sources_validate "$manifest" "$SCRIPT_DIR" || return 1
+    _xmg_install_commit_sources "$SCRIPT_DIR"
 }
-
 install_remote() {
-    local manifest_tmp=""
-    local entry=""
-    local src_tmp=""
-    local dst=""
-    local mode=""
-    local url=""
-
-    ensure_jq
-
-    install_dirs
-
-    echo "远程源: $XMG_BASE_URL"
-
-    manifest_tmp="$(download_to_temp "$XMG_BASE_URL/xmg.files")"
-
-    while IFS= read -r entry; do
+    local manifest_tmp="" stage_dir="" entry="" src_tmp="" staged_src="" url="" rc=0
+    ensure_jq || return 1
+    manifest_tmp="$(download_to_temp "$XMG_BASE_URL/xmg.files")" || return 1
+    stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/xmg-install.XXXXXX")" || { rm -f -- "$manifest_tmp"; return 1; }
+    if ! mkdir -p -- "$stage_dir/lib" "$stage_dir/templates" || ! cp -f -- "$manifest_tmp" "$stage_dir/xmg.files"; then
+        rm -rf -- "$stage_dir"; rm -f -- "$manifest_tmp"; return 1
+    fi
+    if ! _xmg_install_manifest_load "$manifest_tmp"; then rm -rf -- "$stage_dir"; rm -f -- "$manifest_tmp"; return 1; fi
+    for entry in "${XMG_INSTALL_MANIFEST_ENTRIES[@]}"; do
+        [ "$entry" = xmg.files ] && continue
         url="$XMG_BASE_URL/$entry"
-        dst="$(manifest_entry_dest "$entry")"
-        mode="$(manifest_entry_mode "$entry")"
-
-        src_tmp="$(download_to_temp "$url")"
-        install_one_file "$src_tmp" "$dst" "$mode"
-        if [[ "$entry" == templates/*.json ]]; then
-            install_one_file "$src_tmp" "$XMG_HOME/templates/${entry##*/}" "$mode"
+        src_tmp="$(download_to_temp "$url")" || { rm -rf -- "$stage_dir"; rm -f -- "$manifest_tmp"; return 1; }
+        staged_src="$stage_dir/$entry"
+        if ! mkdir -p -- "$(dirname -- "$staged_src")" || ! cp -f -- "$src_tmp" "$staged_src"; then
+            rm -rf -- "$stage_dir"; rm -f -- "$manifest_tmp" "$src_tmp"; return 1
         fi
         rm -f -- "$src_tmp"
-    done < <(read_manifest_file "$manifest_tmp")
-
-    rm -f -- "$manifest_tmp"
-
-    install_command_link
+    done
+    _xmg_install_commit_sources "$stage_dir" || rc=$?
+    rm -rf -- "$stage_dir"; rm -f -- "$manifest_tmp"
+    return "$rc"
 }
-
 verify_install() {
     local manifest=""
     local manifest_tmp=""
@@ -434,16 +428,20 @@ verify_install() {
         used_local=0
     fi
 
-    while IFS= read -r entry; do
+    if ! _xmg_install_manifest_load "$manifest"; then
+        [ "$used_local" -eq 0 ] && rm -f -- "$manifest_tmp"
+        red "安装清单校验失败"
+        return 1
+    fi
+    for entry in "${XMG_INSTALL_MANIFEST_ENTRIES[@]}"; do
         dst="$(manifest_entry_dest "$entry")"
-
         if [ ! -r "$dst" ]; then
             red "[MISS] $dst"
             missing=$((missing + 1))
         else
             green "[OK]   $dst"
         fi
-    done < <(read_manifest_file "$manifest")
+    done
 
     if [ "$used_local" -eq 0 ]; then
         rm -f -- "$manifest_tmp"
@@ -474,7 +472,7 @@ auto_refresh_on_upgrade() {
     [ -x "$XMG_BIN" ] || return 0
     [ -f "$state_f" ] || [ -f "$warp_env" ] || return 0
 
-    local w_on="" w_mode="" w_geo="" has_managed_inbound=0 _k="" _v=""
+    local w_on="" w_mode="" w_geo="" vless_on=0 has_managed_inbound=0 _k="" _v=""
     if [ -f "$state_f" ]; then
         while IFS='=' read -r _k _v || [ -n "$_k" ]; do
             _v="${_v%$'\r'}"
@@ -484,7 +482,10 @@ auto_refresh_on_upgrade() {
                 WARP_ENABLED)  w_on="$_v" ;;
                 WARP_MODE)     w_mode="$_v" ;;
                 WARP_GEO_MODE) w_geo="$_v" ;;
-                PROXY_SOCKS_ENABLED|PROXY_VLESS_ENABLED|PROXY_REALITY_ENABLED)
+                PROXY_VLESS_ENABLED)
+                    [ "$_v" = "1" ] && { has_managed_inbound=1; vless_on=1; }
+                    ;;
+                PROXY_SOCKS_ENABLED|PROXY_REALITY_ENABLED|PROXY_SS2022_ENABLED)
                     [ "$_v" = "1" ] && has_managed_inbound=1
                     ;;
             esac
@@ -506,6 +507,11 @@ auto_refresh_on_upgrade() {
         global|routing) ;;
         *) w_mode="global" ;;
     esac
+
+    if [ "$vless_on" = "1" ]; then
+        yellow "检测到已有 VLESS+TLS 节点；升级不会自动迁移、重渲染或重启。请先重新配置节点，再手动执行 xmg xray restart。"
+        return 0
+    fi
 
     echo
     green "检测到已有配置，正在按新版本同步状态、全量重渲染并单次重启 Xray 核心..."
@@ -552,11 +558,12 @@ main() {
     ensure_dependencies
     echo
 
-    if install_local; then
+    if [ -f "$SCRIPT_DIR/xmg" ] || [ -d "$SCRIPT_DIR/lib" ] || [ -f "$(manifest_local_path)" ]; then
+        install_local || return $?
         green "已从本地源码安装 XMG"
     else
-        yellow "未检测到完整本地源码，尝试从 GitHub Raw 安装"
-        install_remote
+        yellow "未检测到本地源码，尝试从 GitHub Raw 安装"
+        install_remote || return $?
         green "已从 GitHub Raw 安装 XMG"
     fi
 
