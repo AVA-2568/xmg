@@ -104,8 +104,6 @@ xmg_state_defaults() {
         "PROXY_REALITY_LISTEN=$def_listen" \
         'PROXY_REALITY_PORT=8443' \
         'PROXY_REALITY_UUID=' \
-        'PROXY_REALITY_PATH=/xhttp' \
-        'PROXY_REALITY_MODE=auto' \
         'PROXY_REALITY_DEST=mirrors.ocf.berkeley.edu:443' \
         'PROXY_REALITY_SNI=mirrors.ocf.berkeley.edu' \
         'PROXY_REALITY_PRIVATE_KEY=' \
@@ -116,9 +114,9 @@ xmg_state_defaults() {
         'PROXY_SS2022_PORT=8388' \
         'PROXY_SS2022_METHOD=2022-blake3-aes-128-gcm' \
         'PROXY_SS2022_PASSWORD=' \
-        'XMG_BUFFER_SIZE=4' \
+        'XMG_BUFFER_SIZE=16' \
         'XMG_BACKUP_KEEP=5' \
-        'XRAY_CHANNEL=preview' \
+        'XRAY_CHANNEL=stable' \
         'XRAY_PINNED_VERSION=' \
         'WARP_ENABLED=0' \
         'WARP_MODE=global' \
@@ -161,11 +159,11 @@ xmg_state_adaptive_buffer_size() {
         fi
     fi
     case "$prof" in
-        extreme_low) printf '4\n' ;;
-        low)         printf '32\n' ;;
-        mid)         printf '128\n' ;;
+        extreme_low) printf '16\n' ;;
+        low)         printf '64\n' ;;
+        mid)         printf '256\n' ;;
         high)        printf '512\n' ;;
-        *)           printf '32\n' ;;
+        *)           printf '64\n' ;;
     esac
 }
 
@@ -795,7 +793,7 @@ xmg_state_validate() {
     fi
 
     if [ "$reality_on" = "1" ]; then
-        local rport rlisten ruuid rpath rmode rdest rsni rpk rsid
+        local rport rlisten ruuid rdest rsni rpk rsid
         _state_val rport PROXY_REALITY_PORT
         xmg_state_validate_port "$rport" || return 2
 
@@ -812,15 +810,6 @@ xmg_state_validate() {
             xmg_error "REALITY UUID 格式非法：既不是合法 UUID，长度也未小于 30 字节（当前 ${#ruuid}）"
             return 2
         fi
-
-        _state_val rpath PROXY_REALITY_PATH
-        if [ "${rpath:0:1}" != "/" ]; then
-            xmg_error "REALITY path 必须以 / 开头: '$rpath'"
-            return 2
-        fi
-
-        _state_val rmode PROXY_REALITY_MODE
-        xmg_state_validate_mode "$rmode" || return 2
 
         # dest 是 REALITY 的回落目标（伪装站），形如 host:port / [v6]:port
         _state_val rdest PROXY_REALITY_DEST

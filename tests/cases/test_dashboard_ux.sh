@@ -580,7 +580,8 @@ _du_missing_xray_out="$(
     ' <<< $'1\n0\n' 2>&1
 )" || _du_missing_xray_rc=$?
 t_equals "xmg_menu_core_xray 在 state.env 缺失时运行返回 0" "$_du_missing_xray_rc" "0"
-t_contains "xmg_menu_core_xray 在 state.env 缺失时默认 preview 参数" "$_du_missing_xray_out" "MISSING_ARGS=[--beta]"
+t_contains "xmg_menu_core_xray 在 state.env 缺失时默认 stable 参数" "$_du_missing_xray_out" "MISSING_ARGS=[]"
+t_not_contains "xmg_menu_core_xray 在 state.env 缺失时不得回退为 --beta" "$_du_missing_xray_out" "MISSING_ARGS=[--beta]"
 t_assert "_xmg_menu_load_xray_state 不得在 state.env 缺失时创建文件" test ! -e "$_du_missing_xray_state"
 
 _du_sigpipe_dir="$_DU_TMP/sigpipe_bin"

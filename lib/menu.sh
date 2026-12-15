@@ -696,13 +696,13 @@ xmg_menu_core_xray() {
     local choice=""
 
     while true; do
-        local xbin="" xver="未安装" chan="preview" xst="unknown"
+        local xbin="" xver="未安装" chan="stable" xst="unknown"
         if xbin="$(_xmg_menu_find_xray_bin 2>/dev/null)"; then
             xver="$("$xbin" version 2>/dev/null | head -n 1 || true)"
             [ -n "$xver" ] || xver="已安装"
         fi
-        chan="$(_xmg_menu_read_kv "$state_file" XRAY_CHANNEL 2>/dev/null || printf 'preview')"
-        [ -n "$chan" ] || chan="preview"
+        chan="$(_xmg_menu_read_kv "$state_file" XRAY_CHANNEL 2>/dev/null || printf 'stable')"
+        [ -n "$chan" ] || chan="stable"
         if declare -F xmg_service_active_read >/dev/null 2>&1; then
             xst="$(xmg_service_active_read "${XMG_XRAY_SERVICE:-xray}" 2>/dev/null || printf 'unknown')"
         fi
@@ -740,18 +740,18 @@ xmg_menu_core_xray() {
                 if _xmg_menu_ensure_func core.sh xmg_core_channel_set; then
                     _xmg_menu_load_xray_state
                     local ch_sel="" ver_tag=""
-                    if _xmg_menu_prompt ch_sel "选择通道 [1=preview, 2=stable, 3=pinned 指定版本]" "1" 0; then
+                    if _xmg_menu_prompt ch_sel "选择通道 [1=stable, 2=preview, 3=pinned 指定版本]" "1" 0; then
                         case "$ch_sel" in
-                            1|preview)
-                                xmg_core_channel_set preview || true
-                                if _xmg_menu_confirm "是否立即按 preview 通道安装/更新内核?" Y; then
+                            1|stable)
+                                xmg_core_channel_set stable || true
+                                if _xmg_menu_confirm "是否立即按 stable 通道安装/更新内核?" Y; then
                                     _xmg_menu_load_xray_state
                                     xmg_core_install || true
                                 fi
                                 ;;
-                            2|stable)
-                                xmg_core_channel_set stable || true
-                                if _xmg_menu_confirm "是否立即按 stable 通道安装/更新内核?" Y; then
+                            2|preview)
+                                xmg_core_channel_set preview || true
+                                if _xmg_menu_confirm "是否立即按 preview 通道安装/更新内核?" Y; then
                                     _xmg_menu_load_xray_state
                                     xmg_core_install || true
                                 fi
@@ -1169,7 +1169,7 @@ xmg_onboarding_wizard() {
     # 步骤 3/4: 选择并部署代理方案
     echo
     echo "步骤 3/4 [选择代理方案]:"
-    echo "  1. VLESS + XHTTP + REALITY (免证书，推荐；自动优选同区域名)"
+    echo "  1. VLESS + RAW + REALITY + Vision (免证书，推荐；自动优选同区域名)"
     echo "  2. VLESS + XHTTP + TLS (需自有域名，支持 ACME/CF Full)"
     echo "  3. SOCKS5 (仅用户名密码认证)"
     echo "  4. Shadowsocks 2022 (强加密)"

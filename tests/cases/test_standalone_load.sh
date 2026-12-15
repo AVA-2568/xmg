@@ -56,7 +56,7 @@ _RES_CORE="$(bash -c '
 ')"
 _CORE_RC=$?
 t_equals "core.sh 独立加载并执行 status 成功" "$_CORE_RC" "0"
-t_contains "core status 输出包含内核通道" "$_RES_CORE" "内核通道: preview"
+t_contains "core status 输出包含内核通道" "$_RES_CORE" "内核通道: stable"
 
 # --- 3. pipefail 环境下 xmg_core_version 无 SIGPIPE 退出码异常 ---
 _RES_VERSION="$(bash -c '

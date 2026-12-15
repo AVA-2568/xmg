@@ -54,8 +54,8 @@ xmg_state_init
 t_equals "默认值 VLESS 关闭" "$(xmg_state_get PROXY_VLESS_ENABLED)" "0"
 t_equals "默认值 mode" "$(xmg_state_get PROXY_VLESS_MODE)" "auto"
 t_equals "默认值 path" "$(xmg_state_get PROXY_VLESS_PATH)" "/"
-t_equals "默认值 bufferSize" "$(xmg_state_get XMG_BUFFER_SIZE)" "4"
-t_equals "默认值内核通道" "$(xmg_state_get XRAY_CHANNEL)" "preview"
+t_equals "默认值 bufferSize" "$(xmg_state_get XMG_BUFFER_SIZE)" "16"
+t_equals "默认值内核通道" "$(xmg_state_get XRAY_CHANNEL)" "stable"
 t_equals "默认值备份保留份数" "$(xmg_state_get XMG_BACKUP_KEEP)" "5"
 t_equals "默认值 VLESS 端口" "$(xmg_state_get PROXY_VLESS_PORT)" "443"
 t_equals "默认值证书来源" "$(xmg_state_get PROXY_VLESS_CERT_SOURCE)" "user"
@@ -115,8 +115,32 @@ t_equals "重复写入不得留下重复键" "$(grep -c '^PROXY_SOCKS_USER=' "$X
 # --- state_all 输出全部键 ---
 _all="$(xmg_state_all)"
 t_contains "state_all 含 SOCKS 端口" "$_all" "PROXY_SOCKS_PORT=1080"
-t_contains "state_all 含内核通道" "$_all" "XRAY_CHANNEL=preview"
+t_contains "state_all 含内核通道" "$_all" "XRAY_CHANNEL=stable"
 t_assert "state_all 行数应与默认键数一致" test "$(printf '%s\n' "$_all" | wc -l)" -eq "$(xmg_state_defaults | wc -l)"
+
+# --- 旧版 state.env 兼容性（含已废弃 REALITY xhttp 键） ---
+_LEGACY_STATE_FILE="$XMG_TMP/legacy_state.env"
+cat > "$_LEGACY_STATE_FILE" <<'EOF'
+PROXY_REALITY_ENABLED=1
+PROXY_REALITY_LISTEN=0.0.0.0
+PROXY_REALITY_PORT=8443
+PROXY_REALITY_UUID=11111111-2222-3333-4444-555555555555
+PROXY_REALITY_PATH=/xhttp
+PROXY_REALITY_MODE=auto
+PROXY_REALITY_DEST=mirrors.ocf.berkeley.edu:443
+PROXY_REALITY_SNI=mirrors.ocf.berkeley.edu
+PROXY_REALITY_PRIVATE_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=
+PROXY_REALITY_PUBLIC_KEY=HZhx5Hg7Zgv2lLe8Ivr3nC8v1FqPHvdKCmUIYcMli8I
+PROXY_REALITY_SHORT_ID=ab12
+EOF
+_SAVED_STATE_FILE_LEGACY="$XMG_STATE_FILE"
+export XMG_STATE_FILE="$_LEGACY_STATE_FILE"
+xmg_state_load 2>/dev/null; t_equals "旧版 state.env 含 REALITY xhttp 键载入返回 0" "$?" "0"
+xmg_state_validate 2>/dev/null; t_equals "旧版 state.env 含 REALITY xhttp 键校验返回 0" "$?" "0"
+t_equals "旧版 state.env 的 PROXY_REALITY_PATH 仍可读入 XMG_STATE" "$(xmg_state_get PROXY_REALITY_PATH)" "/xhttp"
+export XMG_STATE_FILE="$_SAVED_STATE_FILE_LEGACY"
+xmg_state_load >/dev/null 2>&1
+unset _LEGACY_STATE_FILE _SAVED_STATE_FILE_LEGACY
 
 # --- 端口校验 ---
 # 注意：不要写成 t_assert "..." test "$?" -ne 0 —— 那样 $? 在函数执行前
