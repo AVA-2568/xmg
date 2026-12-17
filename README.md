@@ -62,27 +62,27 @@ xmg proxy link ss2022
 - **健康自检体检 (`xmg doctor`)**：
   一键生成结构化终端卡片，秒级排查环境虚拟化、内存阶梯、发行版/Init/包管理器、单双栈网络/NAT、内核 BBR/缓冲、Xray 服务状态与 Go 内存抑制 / `bufferSize` 分档漂移非致命提示（提示 `xmg proxy apply --buffer-size auto` 同步）、DNS 解析连通性、WARP 与防火墙/SSH/NTP 状态。
 - **Xray 内核与运行时管理 (`xmg core` / `xmg xray`)**：
-  - 支持 `preview`（默认）/ `stable` / `pinned` 三通道；
+  - 支持 `stable`（默认）/ `preview` / `pinned` 三通道；
   - 针对小内存机型优化临时目录，防 tmpfs 内存爆破 OOM；
   - 自动在 systemd drop-in（`20-xmg.conf`）或 Alpine OpenRC（`/etc/init.d/xray`）注入 `GOMEMLIMIT`、`GODEBUG=madvdontneed=1`、`GOMAXPROCS`、`GOGC` 抑制与 `nofile` 限制；
   - 215MB 极小内存直接放行安装并自适应抑制策略；
   - 控制台「3. 内核与 Xray 服务」支持按当前机型重同步三系统运行时与自适应 `bufferSize`。
 - **代理方案配置与 REALITY 域名引擎 (`xmg proxy`)**（6 项精简面板 + 独立属性编辑器 + 幂等 CLI）：
-  - **VLESS + XHTTP + REALITY**：免证书方案，同时下发官方字段 `target` 与兼容别名 `dest`、`serverNames` / `privateKey` / `shortIds`；内置 `xmg proxy reality-sni [list|next|set|check]` 与交互式「更换 REALITY 伪装域名」面板，覆盖 JP/SG/HK/US 四区无 CDN 大流量独立源站测速池（同国优先 > 同区 > 跨区兜底），自动拦截 GFW SNI 黑名单、`.cn`/`CN` 国内目标（符合官方「国外网站」最低标准）与共享 CDN（响应头 + ASN/Org + DNS CNAME），验真 TLSv1.3 + HTTP/2 (`h2`) + X25519（兼容 OpenSSL 3.2+）+ 短证书链（`<=3` 层）+ HTTP 2xx，并展示 OCSP Stapling 加分项、地区匹配度与大流量特征评估；支持 `--region` / `--dest` / `--force` / `--enable` 及 `apply --exclude`；切换 SNI 时自动保护自定义 `dest`（仅在跟随旧主 SNI 时联动更新）；UUID 与 X25519 密钥对均支持自动生成，`xmg proxy link reality` 输出标准 `vless://` 链接（`security=reality` + `pbk` / `sid` / `spx`）。
+  - **VLESS + RAW + REALITY + Vision**：免证书方案，采用底层 `network: "raw"` + `rawSettings` + `xtls-rprx-vision` 流控（兼顾高吞吐与小鸡低开销），同时下发官方字段 `target` 与兼容别名 `dest`、`serverNames` / `privateKey` / `shortIds`；支持按 VPS 内存/网络栈自动适配 `policy.levels.0`（`connIdle` `180/240/300s` 与 `bufferSize` `16/64/256/512 KB`）、入站/直连 `sockopt` TCP 保活、双栈 `happyEyeballs` 及内置 DNS 乐观缓存（`serveStale: true`）；内置 `xmg proxy reality-sni [list|next|set|check]` 与交互式「更换 REALITY 伪装域名」面板，覆盖 JP/SG/HK/US 四区无 CDN 大流量独立源站测速池（同国优先 > 同区 > 跨区兜底），自动拦截 GFW SNI 黑名单、`.cn`/`CN` 国内目标（符合官方「国外网站」最低标准）与共享 CDN（响应头 + ASN/Org + DNS CNAME），验真 TLSv1.3 + HTTP/2 (`h2`) + X25519（兼容 OpenSSL 3.2+）+ 短证书链（`<=3` 层）+ HTTP 2xx，并展示 OCSP Stapling 加分项、地区匹配度与大流量特征评估；支持 `--region` / `--dest` / `--force` / `--enable` 及 `apply --exclude`；切换 SNI 时自动保护自定义 `dest`（仅在跟随旧主 SNI 时联动更新）；UUID 与 X25519 密钥对均支持自动生成，`xmg proxy link reality` 输出全客户端通用的 `vless://` 链接（`type=tcp&headerType=none&flow=xtls-rprx-vision` + `security=reality` + `pbk` / `sid` / `spx`）。
   - **VLESS + XHTTP + TLS**：严格遵循最新官方规范（`"network": "xhttp"`、默认 `mode: "auto"`，可选 `auto`/`packet-up`/`stream-up`/`stream-one`）；注入 `"rejectUnknownSni": true` 防源站探测；出站显式声明 `domainStrategy` 闭环内置 DoH；UUID 留空自动生成；向导/编辑卡片将 ACME/自签证书操作延迟到最终保存时生效，并提示切勿将 Cloudflare CDN 小黄云域名填入全局 `PROXY_PUBLIC_HOST` 以免污染并行 REALITY 链接。
   - **SOCKS5**：公网或本地入口，`auth: password` 认证（密码至少 8 位且不可与用户名相同），支持 `127.0.0.1` / `0.0.0.0` 监听及 `--socks-udp on|off` UDP 转发开关；状态概览与链接摘要密码严格脱敏为 `****`（明文仅通过 `xmg proxy export` 或高级菜单导出 `state.export.env` 查看）。
-  - **多协议并行与端口防冲突**：四种入站（SOCKS5 / VLESS+TLS / REALITY / SS 2022）可同时启用共存，交互向导/编辑自动检测已启用端口冲突并推荐空闲端口；支持 `--buffer-size auto|<KB>` 自适应设置 `policy.levels.0.bufferSize`（`4/32/128/512` KB）；状态批处理经单一两阶段原子事务落盘；应用后如防火墙已启用但存在未放行代理端口，自动提示一键同步放行。
+  - **多协议并行与端口防冲突**：四种入站（SOCKS5 / VLESS+TLS / REALITY / SS 2022）可同时启用共存，交互向导/编辑自动检测已启用端口冲突并推荐空闲端口；支持 `--buffer-size auto|<KB>` 自适应设置 `policy.levels.0.bufferSize`（`16/64/256/512` KB）；状态批处理经单一两阶段原子事务落盘；应用后如防火墙已启用但存在未放行代理端口，自动提示一键同步放行。
   - **分享链接编码规范**：query 值按 RFC 3986 完整百分号编码（path 含空格 / `?` / `&` / 中文不再截断），ACME 证书不附带 `allowInsecure`，仅自签/未知证书放宽校验。
 - **专属系统调优 (`xmg tune`)**：
   - **一键推荐优化 (`xmg tune auto`)**：串联开启 BBR + FQ、按机型内存分档内核网络参数与 `nofile limits`、系统时区与时间同步，并在 `extreme_low`（`<=256MB`）且无 Swap 的非受限环境上交互引导创建 512M 轻量 Swap；
-  - **四阶内核网络缓冲优化**：`extreme_low` (`<=256MB`) 档位设 `conntrack_max=8192`、1MB TCP 缓冲与 `tcp_mem` 硬保护，收敛突发连接内存峰值；受限容器静默容错；
+  - **四阶内核网络缓冲优化**：`extreme_low` (`<=256MB`) 档位设 `conntrack_max=8192`、1MB TCP 缓冲与 `tcp_mem` 硬保护，按档位配置 UDP/Socket 默认缓冲与 `tcp_keepalive_time=180s`（间隔 `15s`）收敛突发峰值并避免长连接断连；受限容器静默容错；
   - 一键 BBR + FQ（内核 4.9+）；
   - nofile limits（PAM limits.d + systemd DefaultLimitNOFILE）；
   - 防磁盘打满的 Swap 管理（创建前预检根分区剩余空间，不足自动缩减；Btrfs 自动禁用 COW；容器环境无法 `swapon` 平滑友好降级）；
   - 双层 DNS 优化（系统层 DoT 853 自动回退 53 + Xray 内置 DoH 境外解析）。
 - **WARP 原生出站与 GEO 分流 (`xmg warp`)**：
   - Xray 进程内原生 WireGuard 出站（`noKernelTun: true`），零网卡、零路由修改，SSH 物理级不失联；
-  - 交互面板采用纯本地状态 + `.last_probe` 最近出口缓存，支持全局清洁接管（`global`）与 AI/流媒体智能分流（`routing`，按有效内存与 CPU 核数自动选择 `auto/off/slim/std/full` GEO 档位），并内置独立 GEO 管理与凭据高级子菜单。
+  - 交互面板采用纯本地状态 + `.last_probe` 最近出口缓存，支持全局清洁接管（`global`）与 AI/流媒体智能分流（`routing`，按有效内存与 CPU 核数自动选择 `auto/off/slim/std/full` GEO 档位），支持自适应 WireGuard MTU（独立内核 IPv4 端点 `1420` / 容器与 IPv6 端点 `1280`）与 3 包测速零丢包优先选点，并内置独立 GEO 管理与凭据高级子菜单。
 - **系统安全、分级维护与生命周期**：
   - 防火墙双后端（Debian/Ubuntu 使用 `ufw`，Alpine/无 ufw 环境使用 `iptables` 私有链 `XMG-IN` + `xmg-firewall` 开机重放），`xmg firewall allow` 自动放行当前 SSH 端口与全部已启用代理端口（含 SOCKS5 UDP）；
   - SSH 端口安全修改（防锁死自检与回滚）、禁用/恢复密码登录（无密钥时拒绝禁用）、`fail2ban` 一键部署；
@@ -106,7 +106,7 @@ xmg proxy apply --vless on --vless-port 443 --vless-domain example.com \
   --vless-encryption '<客户端 encryption>' --vless-decryption '<服务端 decryption>' # UUID 可自动生成或用 --vless-uuid 指定
 xmg proxy apply --reality on --reality-port 8443 --reality-sni auto      # 免证书，按地区(JP/SG/HK/US)优选无 CDN 独立源站并生成密钥对
 xmg proxy apply --reality on --reality-sni auto --exclude mirrors.ocf.berkeley.edu  # 自动优选时排除指定域名（逗号分隔）
-xmg proxy apply --buffer-size auto                                       # 按机型内存(4/32/128/512 KB)自适应 bufferSize（或传正整数 KB）
+xmg proxy apply --buffer-size auto                                       # 按机型内存(16/64/256/512 KB)自适应 bufferSize（或传正整数 KB）
 xmg proxy apply --reality on --public-host 203.0.113.9                   # NAT/容器机型：显式声明客户端可达的公网直连地址
 xmg proxy apply --external-port 20000                                    # NAT 机型声明映射后的公网端口（单入站兜底）
 xmg proxy apply --vless on --vless-domain example.com --vless-encryption '<客户端 encryption>' --vless-decryption '<服务端 decryption>' --vless-external-port 20001 --reality on --reality-external-port 20002 # 多入站分别声明 NAT 外部端口
@@ -126,7 +126,7 @@ xmg proxy reality-sni check <domain>                                     # 只�
 
 # 内核与服务生命周期
 xmg core status
-xmg core install                      # 按记录通道安装/更新内核（preview / stable / pinned）
+xmg core install                      # 按记录通道安装/更新内核（stable / preview / pinned）
 xmg core version
 xmg core menu                         # 切换通道或指定版本
 xmg xray [start|stop|restart|reload|status|validate|test|diag|menu]

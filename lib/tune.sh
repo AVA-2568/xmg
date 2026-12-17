@@ -565,6 +565,8 @@ xmg_tune_net_optimize() {
     local profile=""
     local conntrack_max=""
     local buf_max=""
+    local buf_default=""
+    local udp_min=""
     local backlog=""
     local syn_backlog=""
     local tw_buckets=""
@@ -579,6 +581,8 @@ xmg_tune_net_optimize() {
         extreme_low)
             conntrack_max=8192
             buf_max=1048576
+            buf_default=262144
+            udp_min=8192
             backlog=2048
             syn_backlog=1024
             tw_buckets=4096
@@ -586,6 +590,8 @@ xmg_tune_net_optimize() {
         low)
             conntrack_max=32768
             buf_max=16777216
+            buf_default=524288
+            udp_min=16384
             backlog=8192
             syn_backlog=4096
             tw_buckets=16384
@@ -593,6 +599,8 @@ xmg_tune_net_optimize() {
         mid)
             conntrack_max=131072
             buf_max=33554432
+            buf_default=1048576
+            udp_min=16384
             backlog=16384
             syn_backlog=8192
             tw_buckets=32768
@@ -609,6 +617,8 @@ xmg_tune_net_optimize() {
             fi
             tw_buckets=$((conntrack_max / 8))
             buf_max=33554432
+            buf_default=1048576
+            udp_min=16384
             backlog=16384
             syn_backlog=8192
             ;;
@@ -640,10 +650,14 @@ xmg_tune_net_optimize() {
         echo "# --- 连接队列与缓冲区 ---"
         echo "net.core.somaxconn = $backlog"
         echo "net.core.netdev_max_backlog = $backlog"
+        echo "net.core.rmem_default = $buf_default"
+        echo "net.core.wmem_default = $buf_default"
         echo "net.core.rmem_max = $buf_max"
         echo "net.core.wmem_max = $buf_max"
         echo "net.ipv4.tcp_rmem = 4096 87380 $buf_max"
         echo "net.ipv4.tcp_wmem = 4096 16384 $buf_max"
+        echo "net.ipv4.udp_rmem_min = $udp_min"
+        echo "net.ipv4.udp_wmem_min = $udp_min"
         if [ "$profile" = "extreme_low" ]; then
             echo "# 历史基线对照: net.core.rmem_max = 4194304 / net.core.wmem_max = 4194304"
             echo "# 历史基线对照: net.ipv4.tcp_rmem = 4096 87380 4194304 / net.ipv4.tcp_wmem = 4096 16384 4194304"
@@ -659,8 +673,8 @@ xmg_tune_net_optimize() {
         echo "net.ipv4.tcp_fin_timeout = 15"
         echo "net.ipv4.tcp_tw_reuse = 1"
         echo "net.ipv4.tcp_max_tw_buckets = $tw_buckets"
-        echo "net.ipv4.tcp_keepalive_time = 600"
-        echo "net.ipv4.tcp_keepalive_intvl = 30"
+        echo "net.ipv4.tcp_keepalive_time = 180"
+        echo "net.ipv4.tcp_keepalive_intvl = 15"
         echo "net.ipv4.tcp_keepalive_probes = 5"
         echo
         # conntrack 参数仅在模块可用时写入，避免 sysctl 报错

@@ -56,6 +56,12 @@ t_contains "extreme_low 下 wmem_max 收敛为 1MB" "$NET_CONF" "net.core.wmem_m
 t_contains "extreme_low 下 tcp_rmem 尾部上限为 1MB" "$NET_CONF" "net.ipv4.tcp_rmem = 4096 87380 1048576"
 t_contains "extreme_low 下 tcp_wmem 尾部上限为 1MB" "$NET_CONF" "net.ipv4.tcp_wmem = 4096 16384 1048576"
 t_contains "extreme_low 下显式配置 net.ipv4.tcp_mem" "$NET_CONF" "net.ipv4.tcp_mem = 3072 4096 6144"
+t_contains "extreme_low 下 rmem_default 为 262144" "$NET_CONF" "net.core.rmem_default = 262144"
+t_contains "extreme_low 下 wmem_default 为 262144" "$NET_CONF" "net.core.wmem_default = 262144"
+t_contains "extreme_low 下 udp_rmem_min 为 8192" "$NET_CONF" "net.ipv4.udp_rmem_min = 8192"
+t_contains "extreme_low 下 udp_wmem_min 为 8192" "$NET_CONF" "net.ipv4.udp_wmem_min = 8192"
+t_contains "tcp_keepalive_time 收敛为 180" "$NET_CONF" "net.ipv4.tcp_keepalive_time = 180"
+t_contains "tcp_keepalive_intvl 收敛为 15" "$NET_CONF" "net.ipv4.tcp_keepalive_intvl = 15"
 t_contains "extreme_low 挂载 Swap 时 swappiness 为 60" "$SWAP_CONF" "vm.swappiness = 60"
 
 # 2.2 小内存无 Swap 时 swappiness 为 10
@@ -76,6 +82,18 @@ SWAP_CONF_HIGH="$(cat "$XMG_TUNE_SYSCTL_SWAP_CONF" 2>/dev/null || true)"
 t_contains "高配机 swappiness 保持 10" "$SWAP_CONF_HIGH" "vm.swappiness = 10"
 t_not_contains "高配网络配置无 swappiness 冲突" "$NET_CONF_HIGH" "vm.swappiness"
 t_not_contains "高配机不写入 extreme_low 专用的低 tcp_mem" "$NET_CONF_HIGH" "net.ipv4.tcp_mem = 3072 4096 6144"
+t_contains "high 档位 rmem_default 为 1048576" "$NET_CONF_HIGH" "net.core.rmem_default = 1048576"
+t_contains "high 档位 udp_rmem_min 为 16384" "$NET_CONF_HIGH" "net.ipv4.udp_rmem_min = 16384"
+
+# 2.3.0 low 档位 (512MB) UDP 与默认缓冲
+export MOCK_MEM_TOTAL_MB=512
+xmg_tune_net_optimize >/dev/null 2>&1
+NET_CONF_LOW="$(cat "$XMG_TUNE_SYSCTL_NET_CONF" 2>/dev/null || true)"
+t_contains "low 档位 rmem_default 为 524288" "$NET_CONF_LOW" "net.core.rmem_default = 524288"
+t_contains "low 档位 wmem_default 为 524288" "$NET_CONF_LOW" "net.core.wmem_default = 524288"
+t_contains "low 档位 udp_rmem_min 为 16384" "$NET_CONF_LOW" "net.ipv4.udp_rmem_min = 16384"
+t_contains "low 档位 udp_wmem_min 为 16384" "$NET_CONF_LOW" "net.ipv4.udp_wmem_min = 16384"
+export MOCK_MEM_TOTAL_MB=4096
 
 # 2.3.1 high 档按实际内存连续缩放，消除 >2GB 一刀切
 export MOCK_MEM_TOTAL_MB=3072
@@ -272,6 +290,30 @@ _TUNE_ERREXIT_RC=$?
 t_equals "sysctl 不支持项在 errexit 下被正常跳过" "$_TUNE_ERREXIT_RC" "0"
 t_contains "sysctl apply 完成而未被 set -e 中断" "$_TUNE_ERREXIT_OUT" "survived"
 rm -rf "$_TUNE_ERREXIT_DIR"
+
+# 精简容器缺失可选 UDP sysctl 键时静默计为跳过并返回 0（Review Focus #5）
+_TUNE_PARTIAL_DIR="$(mktemp -d)"
+mkdir -p "$_TUNE_PARTIAL_DIR/proc/net/core" "$_TUNE_PARTIAL_DIR/proc/net/ipv4"
+: > "$_TUNE_PARTIAL_DIR/proc/net/core/somaxconn"
+: > "$_TUNE_PARTIAL_DIR/proc/net/ipv4/tcp_keepalive_time"
+cat > "$_TUNE_PARTIAL_DIR/net.conf" <<'EOF_PARTIAL_SYSCTL'
+net.core.somaxconn = 2048
+net.ipv4.udp_rmem_min = 8192
+net.ipv4.udp_wmem_min = 8192
+net.ipv4.tcp_keepalive_time = 180
+EOF_PARTIAL_SYSCTL
+_TUNE_PARTIAL_RC=0
+bash -c '
+    set -Eeuo pipefail
+    source "$1/lib/common.sh"
+    source "$1/lib/detect.sh"
+    source "$1/lib/tune.sh"
+    xmg_detect_container_restricted() { return 1; }
+    sysctl() { return 0; }
+    XMG_PROC_SYS_ROOT="$2/proc" xmg_tune_sysctl_apply "$2/net.conf"
+' _ "$SRC" "$_TUNE_PARTIAL_DIR" >/dev/null 2>&1 || _TUNE_PARTIAL_RC=$?
+t_equals "容器缺失 udp_rmem_min/udp_wmem_min 时 sysctl_apply 安全跳过并返回 0" "$_TUNE_PARTIAL_RC" "0"
+rm -rf "$_TUNE_PARTIAL_DIR"
 
 # 低磁盘边界：所有分支均预留 512MB；OpenRC 仅清除 XMG 的旧权威值。
 _TUNE_BOUNDARY="$(mktemp -d)"
