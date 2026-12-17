@@ -642,3 +642,69 @@ EOF_DISABLE_ROLLBACK_CFG
         "$(find "$XMG_WARP_DIR" -maxdepth 1 -type d -name '.warp-txn.*' | wc -l | tr -d ' ')"
 )"
 t_equals "WARP 停用重启失败返回失败且完整恢复事务" "$_wd_rollback_out" "rc=1 calls=2 enabled=1 disk_enabled=1 env_enabled=1 has_warp_out=1 txn_dirs=0"
+
+# ==================================================================
+# 7. 自适应 MTU（KVM/IPv4=1420 vs Docker/IPv6=1280）与 3 包优选（零丢包优先）
+# ==================================================================
+export XMG_MOCK_WARP_STACK="dual_stack"
+_w_mtu_kvm="$(MOCK_VIRT=kvm xmg_warp_export_xray_outbound)"
+t_contains "双栈 IPv4 端点在 KVM 下导出 mtu: 1420" "$_w_mtu_kvm" '"mtu": 1420'
+_w_mtu_docker="$(MOCK_VIRT=docker xmg_warp_export_xray_outbound)"
+t_contains "双栈 IPv4 端点在 Docker 下导出 mtu: 1280" "$_w_mtu_docker" '"mtu": 1280'
+export XMG_MOCK_WARP_STACK="ipv6_only"
+_w_mtu_v6_kvm="$(MOCK_VIRT=kvm xmg_warp_export_xray_outbound)"
+t_contains "纯 IPv6 端点即使 MOCK_VIRT=kvm 仍保守 mtu: 1280" "$_w_mtu_v6_kvm" '"mtu": 1280'
+export XMG_MOCK_WARP_STACK="dual_stack"
+
+_w_opt_out="$(
+    export XMG_TEST_MODE=0
+    unset XMG_MOCK_WARP_OPTIMIZED_EP
+    export XMG_MOCK_WARP_STACK="dual_stack"
+    export XMG_WARP_ACCOUNT_FILE="$XMG_TMP/opt_acc1.json"
+    printf '{"endpoint_v4":"162.159.192.1:2408"}\n' > "$XMG_WARP_ACCOUNT_FILE"
+    xmg_require_root() { return 0; }
+    xmg_warp_detect_native_geo() { XMG_WARP_NATIVE_LOC="US"; XMG_WARP_NATIVE_COLO="LAX"; }
+    ping() {
+        local host="${!#}"
+        case "$host" in
+            162.159.192.1)
+                printf '3 packets transmitted, 2 received, 33%% packet loss, time 200ms\nrtt min/avg/max/mdev = 10.0/12.0/15.0/2.0 ms\n'
+                return 0
+                ;;
+            162.159.193.1)
+                printf '3 packets transmitted, 3 packets received, 0%% packet loss\nround-trip min/avg/max = 30.0/35.0/40.0 ms\n'
+                return 0
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    }
+    curl() { return 1; }
+    xmg_warp_optimize_endpoint | tail -n 1
+)"
+t_equals "3包测速优先选择 0% 丢包端点 (162.159.193.1:2408) 而非低RTT高丢包" "$_w_opt_out" "162.159.193.1:2408"
+
+_w_curl_fb_out="$(
+    export XMG_TEST_MODE=0
+    unset XMG_MOCK_WARP_OPTIMIZED_EP
+    export XMG_MOCK_WARP_STACK="dual_stack"
+    export XMG_WARP_ACCOUNT_FILE="$XMG_TMP/opt_acc2.json"
+    printf '{"endpoint_v4":"162.159.192.1:2408"}\n' > "$XMG_WARP_ACCOUNT_FILE"
+    xmg_require_root() { return 0; }
+    xmg_warp_detect_native_geo() { XMG_WARP_NATIVE_LOC="US"; XMG_WARP_NATIVE_COLO="LAX"; }
+    ping() {
+        printf '3 packets transmitted, 0 received, 100%% packet loss, time 2000ms\n'
+        return 1
+    }
+    curl() {
+        local url="${!#}"
+        case "$url" in
+            http://188.114.96.1:80) printf '0.025\n'; return 0 ;;
+            http://162.159.192.1:80) printf '0.080\n'; return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    xmg_warp_optimize_endpoint | tail -n 1
+)"
+t_equals "ping 100% 丢包时降级 curl TCP 测速并选出最快可达端点" "$_w_curl_fb_out" "188.114.96.1:2408"

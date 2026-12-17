@@ -453,6 +453,32 @@ xmg_warp_is_ipv6_only() {
 
 # ===== Cloudflare Anycast 端点池本地低延迟优选 =====
 
+# 解析 ping 输出，提取 "<整数丢包率>|<平均RTT_ms>"；100% 丢包或无法解析返回 1
+_xmg_warp_parse_ping_stats() {
+    local ping_out="${1:-}"
+    local loss="" rtt=""
+
+    if [[ "$ping_out" =~ ([0-9]+)(\.[0-9]+)?%[[:space:]]*packet[[:space:]]+loss ]]; then
+        loss="${BASH_REMATCH[1]}"
+    else
+        return 1
+    fi
+    [[ "$loss" =~ ^[0-9]+$ ]] && [ "$loss" -lt 100 ] || return 1
+
+    if [[ "$ping_out" =~ min/avg/max[^=]*=[[:space:]]*[0-9.]+/([0-9.]+) ]]; then
+        rtt="${BASH_REMATCH[1]}"
+    elif [[ "$ping_out" =~ [0-9]+\.[0-9]+/([0-9]+\.[0-9]+) ]]; then
+        rtt="${BASH_REMATCH[1]}"
+    fi
+    [ -n "$rtt" ] || return 1
+
+    rtt="$(awk -v t="$rtt" 'BEGIN { printf "%.0f", t }' 2>/dev/null || echo "999")"
+    [[ "$rtt" =~ ^[0-9]+$ ]] || rtt=999
+    [ "$rtt" -le 0 ] && rtt=1
+    printf '%s|%s\n' "$loss" "$rtt"
+    return 0
+}
+
 xmg_warp_optimize_endpoint() {
     _xmg_warp_load_state || return 1
     [ "${XMG_TEST_MODE:-0}" = "1" ] || xmg_require_root
@@ -513,27 +539,30 @@ xmg_warp_optimize_endpoint() {
     fi
 
     local best_ep=""
+    local best_loss=101
     local best_rtt=999999
     local ep=""
+    local has_ping=0
+    if command -v ping >/dev/null 2>&1 || { [ "$is_v6" -eq 1 ] && command -v ping6 >/dev/null 2>&1; }; then
+        has_ping=1
+    fi
 
     for ep in "${candidates[@]}"; do
         local host="${ep%:*}"
         host="${host#[}"
         host="${host%]}"
-        local rtt=""
+        local rtt="" ep_loss=100
 
-        if command -v ping >/dev/null 2>&1 || { [ "$is_v6" -eq 1 ] && command -v ping6 >/dev/null 2>&1; }; then
-            local ping_cmd="ping -c 1 -W 1"
-            [ "$is_v6" -eq 1 ] && ping_cmd="ping -6 -c 1 -W 1"
-            local ping_out=""
+        if [ "$has_ping" -eq 1 ]; then
+            local ping_cmd="ping -c 3 -W 1 -i 0.2"
+            [ "$is_v6" -eq 1 ] && ping_cmd="ping -6 -c 3 -W 1 -i 0.2"
+            local ping_out="" stats=""
             ping_out="$($ping_cmd "$host" 2>/dev/null || true)"
             if [ -z "$ping_out" ] && [ "$is_v6" -eq 1 ] && command -v ping6 >/dev/null 2>&1; then
-                ping_out="$(ping6 -c 1 -W 1 "$host" 2>/dev/null || true)"
+                ping_out="$(ping6 -c 3 -W 1 -i 0.2 "$host" 2>/dev/null || true)"
             fi
-            if [[ "$ping_out" =~ min/avg/max[^=]*=[[:space:]]*([0-9.]+) ]]; then
-                rtt="${BASH_REMATCH[1]}"
-            elif [[ "$ping_out" =~ [0-9]+\.[0-9]+/([0-9]+\.[0-9]+) ]]; then
-                rtt="${BASH_REMATCH[1]}"
+            if stats="$(_xmg_warp_parse_ping_stats "$ping_out")"; then
+                IFS='|' read -r ep_loss rtt <<< "$stats"
             fi
         fi
 
@@ -545,20 +574,20 @@ xmg_warp_optimize_endpoint() {
             rtt="$(curl -s -o /dev/null -w "%{time_connect}\n" --connect-timeout 1 --max-time 2 "$test_url" 2>/dev/null || true)"
             if [ -n "$rtt" ] && [ "$rtt" != "0.000" ] && [ "$rtt" != "0.000000" ]; then
                 rtt="$(awk -v t="$rtt" 'BEGIN { printf "%.0f", t * 1000 }' 2>/dev/null || echo "999")"
+                [ "$rtt" -le 0 ] 2>/dev/null && rtt=1
+                [ "$has_ping" -eq 1 ] && ep_loss=1 || ep_loss=0
             else
                 rtt=""
             fi
-        else
-            rtt="$(awk -v t="$rtt" 'BEGIN { printf "%.0f", t }' 2>/dev/null || echo "999")"
-            [ "$rtt" = "0" ] && rtt="1"
         fi
 
-        if [ -n "$rtt" ] && [ "$rtt" -gt 0 ] && [ "$rtt" -lt "$best_rtt" ]; then
+        if [ -n "$rtt" ] && [ "$rtt" -gt 0 ] && { [ "$ep_loss" -lt "$best_loss" ] || { [ "$ep_loss" -eq "$best_loss" ] && [ "$rtt" -lt "$best_rtt" ]; }; }; then
+            best_loss="$ep_loss"
             best_rtt="$rtt"
             best_ep="$ep"
-            printf "  - 测试端点 %-36s: 延迟 %4d ms [目前最优]\n" "$ep" "$rtt"
+            printf "  - 测试端点 %-36s: 丢包 %3d%% | 延迟 %4d ms [目前最优]\n" "$ep" "$ep_loss" "$rtt"
         elif [ -n "$rtt" ] && [ "$rtt" -gt 0 ]; then
-            printf "  - 测试端点 %-36s: 延迟 %4d ms\n" "$ep" "$rtt"
+            printf "  - 测试端点 %-36s: 丢包 %3d%% | 延迟 %4d ms\n" "$ep" "$ep_loss" "$rtt"
         else
             printf "  - 测试端点 %-36s: 超时 / 不可达\n" "$ep"
         fi
@@ -572,7 +601,7 @@ xmg_warp_optimize_endpoint() {
         fi
         xmg_warn "端点探测未能获得更低延迟，使用默认端点: $best_ep"
     else
-        xmg_info "优选完成！选定最佳本地端点: $best_ep (延迟: ${best_rtt}ms)"
+        xmg_info "优选完成！选定最佳本地端点: $best_ep (丢包: ${best_loss}%, 延迟: ${best_rtt}ms)"
     fi
 
     # 更新 account.json 中的端点 (若存在)
@@ -1135,6 +1164,11 @@ xmg_warp_export_xray_outbound() {
         fi
     fi
 
+    local w_mtu="1280"
+    if declare -F _xmg_warp_adaptive_mtu >/dev/null 2>&1; then
+        w_mtu="$(_xmg_warp_adaptive_mtu "$endpoint")"
+    fi
+
     local xray_json=""
     xray_json="$(cat <<EOF
 {
@@ -1158,7 +1192,7 @@ xmg_warp_export_xray_outbound() {
     ],
     "reserved": $reserved_json,
     "noKernelTun": true,
-    "mtu": 1280,
+    "mtu": $w_mtu,
     "remoteDNS": [
       $(printf '%b' "$w_dns")
     ]
