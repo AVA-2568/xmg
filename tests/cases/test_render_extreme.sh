@@ -78,7 +78,7 @@ out_num="$(_xmg_render_config_bash 1 1 "/opt/xmg/log/error.log" "" false "0.0.0.
 
 t_not_contains "绝不输出裸逗号 port: ," "$out_num" '"port": ,'
 t_not_contains "绝不输出裸逗号 bufferSize: ," "$out_num" '"bufferSize": ,'
-t_contains "bufferSize 为空安全兜底为 4" "$out_num" '"bufferSize": 4'
+t_contains "bufferSize 为空安全兜底为 16" "$out_num" '"bufferSize": 16'
 t_contains "SOCKS 端口为空安全兜底为 1080" "$out_num" '"port": 1080'
 t_contains "VLESS 端口为空安全兜底为 443" "$out_num" '"port": 443'
 t_assert "数字保底兜底后 JSON 语法完全合法" _is_valid_json "$out_num"

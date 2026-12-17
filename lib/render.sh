@@ -84,15 +84,18 @@ _XMG_DEFAULT_CONFIG_TEMPLATE='{
       "https+local://8.8.8.8/dns-query",
       "localhost"
     ],
-    "queryStrategy": "UseIP"
+    "queryStrategy": "UseIP",
+    "disableCache": false,
+    "serveStale": true,
+    "serveExpiredTTL": 3600
   },
   "policy": {
     "levels": {
       "0": {
-        "connIdle": 60,
-        "uplinkOnly": 0,
-        "downlinkOnly": 0,
-        "bufferSize": 4
+        "connIdle": 300,
+        "uplinkOnly": 2,
+        "downlinkOnly": 5,
+        "bufferSize": 16
       }
     }
   },
@@ -115,7 +118,16 @@ _XMG_DEFAULT_CONFIG_TEMPLATE='{
       },
       "streamSettings": {
         "sockopt": {
-          "domainStrategy": "UseIP"
+          "domainStrategy": "UseIP",
+          "tcpKeepAliveIdle": 45,
+          "tcpKeepAliveInterval": 15,
+          "tcpUserTimeout": 10000,
+          "happyEyeballs": {
+            "tryDelayMs": 250,
+            "prioritizeIPv6": false,
+            "interleave": 1,
+            "maxConcurrentTry": 2
+          }
         }
       }
     },
@@ -630,7 +642,70 @@ _xmg_warp_need_ip_match() {
     return 1
 }
 
-# ===== REALITY 入站（VLESS + XHTTP + REALITY）=====
+# ===== 自适应策略与 WARP MTU 辅助（jq 与纯 Bash 双路径共用）=====
+# 输出: connIdle|uplinkOnly|downlinkOnly|he_max_concurrent
+_xmg_render_policy_params() {
+    local bufsz="${1:-16}"
+    local buf_auto="" prof=""
+
+    buf_auto="$(_xmg_render_get_val XMG_BUFFER_AUTO 1)"
+    if [ "$buf_auto" = "1" ] && [ "${XMG_TEST_MODE:-0}" != "1" ] && declare -F xmg_detect_mem_profile >/dev/null 2>&1; then
+        prof="$(xmg_detect_mem_profile 2>/dev/null || printf 'low')"
+    else
+        [[ "$bufsz" =~ ^[0-9]+$ ]] || bufsz=16
+        if [ "$bufsz" -le 16 ]; then
+            prof="extreme_low"
+        elif [ "$bufsz" -le 64 ]; then
+            prof="low"
+        else
+            prof="mid"
+        fi
+    fi
+
+    case "$prof" in
+        extreme_low) printf '180|1|2|2\n' ;;
+        low)         printf '240|1|3|4\n' ;;
+        *)           printf '300|2|5|4\n' ;;
+    esac
+}
+
+# 按归一化 WARP endpoint 与虚拟化类型计算最优 WireGuard MTU
+_xmg_warp_adaptive_mtu() {
+    local endpoint="${1:-}" virt="unknown"
+
+    if [[ "$endpoint" == *'['* ]]; then
+        printf '1280\n'
+        return 0
+    fi
+
+    if { [ "${XMG_TEST_MODE:-0}" != "1" ] || [ -n "${MOCK_VIRT:-}" ]; } && declare -F xmg_detect_virt >/dev/null 2>&1; then
+        virt="$(xmg_detect_virt 2>/dev/null || printf 'unknown')"
+    fi
+
+    case "$virt" in
+        kvm|vmware|xen|hyperv|virtualbox|baremetal|none) printf '1420\n' ;;
+        *) printf '1280\n' ;;
+    esac
+}
+
+# 生成 direct (freedom) 出站 sockopt JSON（双栈与未知栈按默认启用 happyEyeballs，确认单栈绝不启用）
+_xmg_render_direct_sockopt_json() {
+    local out_strat="${1:-UseIP}" is_ipv6_only="${2:-false}" he_max="${3:-2}"
+    local esc_strat=""
+
+    _xmg_json_escape_into esc_strat "$out_strat"
+    [[ "$he_max" =~ ^[0-9]+$ ]] && [ "$he_max" -ge 1 ] || he_max=2
+
+    if [ "$out_strat" = "UseIP" ] && [ "$is_ipv6_only" != "true" ]; then
+        printf '{\n          "domainStrategy": "%s",\n          "tcpKeepAliveIdle": 45,\n          "tcpKeepAliveInterval": 15,\n          "tcpUserTimeout": 10000,\n          "happyEyeballs": {\n            "tryDelayMs": 250,\n            "prioritizeIPv6": false,\n            "interleave": 1,\n            "maxConcurrentTry": %s\n          }\n        }' \
+            "$esc_strat" "$he_max"
+    else
+        printf '{\n          "domainStrategy": "%s",\n          "tcpKeepAliveIdle": 45,\n          "tcpKeepAliveInterval": 15,\n          "tcpUserTimeout": 10000\n        }' \
+            "$esc_strat"
+    fi
+}
+
+# ===== REALITY 入站（VLESS + RAW + REALITY + Vision）=====
 # REALITY 不需要证书：对 target 站点做真实 TLS 握手，靠 privateKey/shortId 区分客户端。
 # serverNames 支持逗号分隔多值 —— 这就是「同一端口服务多个域名」的真实端口复用。
 _xmg_render_json_str_array() {
@@ -658,14 +733,12 @@ _xmg_render_json_str_array() {
 
 # 生成 REALITY 入站的 JSON 片段（已缩进到 inbounds 数组元素层级）
 _xmg_render_reality_inbound_json() {
-    local listen="$1" port="$2" uuid="$3" path="$4" mode="$5"
-    local dest="$6" sni="$7" privkey="$8" shortid="$9"
-    local esc_listen esc_uuid esc_path esc_mode esc_dest esc_privkey esc_sid
+    local listen="$1" port="$2" uuid="$3"
+    local dest="$4" sni="$5" privkey="$6" shortid="$7"
+    local esc_listen esc_uuid esc_dest esc_privkey esc_sid
 
     _xmg_json_escape_into esc_listen "$listen"
     _xmg_json_escape_into esc_uuid "$uuid"
-    _xmg_json_escape_into esc_path "$path"
-    _xmg_json_escape_into esc_mode "$mode"
     _xmg_json_escape_into esc_dest "$dest"
     _xmg_json_escape_into esc_privkey "$privkey"
     _xmg_json_escape_into esc_sid "$shortid"
@@ -688,16 +761,18 @@ _xmg_render_reality_inbound_json() {
     printf '        "users": [\n'
     printf '          {\n'
     printf '            "id": "%s",\n' "$esc_uuid"
+    printf '            "flow": "xtls-rprx-vision",\n'
     printf '            "level": 0\n'
     printf '          }\n'
     printf '        ],\n'
     printf '        "decryption": "none"\n'
     printf '      },\n'
     printf '      "streamSettings": {\n'
-    printf '        "network": "xhttp",\n'
-    printf '        "xhttpSettings": {\n'
-    printf '          "path": "%s",\n' "$esc_path"
-    printf '          "mode": "%s"\n' "$esc_mode"
+    printf '        "network": "raw",\n'
+    printf '        "rawSettings": {\n'
+    printf '          "header": {\n'
+    printf '            "type": "none"\n'
+    printf '          }\n'
     printf '        },\n'
     printf '        "security": "reality",\n'
         printf '        "realitySettings": {\n'
@@ -710,6 +785,11 @@ _xmg_render_reality_inbound_json() {
     printf '          "serverNames": %s,\n' "$names_json"
     printf '          "privateKey": "%s",\n' "$esc_privkey"
     printf '          "shortIds": %s\n' "$ids_json"
+    printf '        },\n'
+    printf '        "sockopt": {\n'
+    printf '          "tcpKeepAliveIdle": 60,\n'
+    printf '          "tcpKeepAliveInterval": 15,\n'
+    printf '          "tcpUserTimeout": 15000\n'
     printf '        }\n'
     printf '      },\n'
     printf '      "sniffing": {\n'
@@ -794,7 +874,7 @@ _xmg_render_config_bash() {
     warp_reserved="${26:-$(_xmg_render_get_val WARP_RESERVED "[0,0,0]")}"
 
     # 数字保底
-    bufsz="$(_xmg_render_norm_int "$bufsz" 4 1 4096)"
+    bufsz="$(_xmg_render_norm_int "$bufsz" 16 1 4096)"
     socks_port="$(_xmg_render_norm_int "$socks_port" 1080 1 65535)"
     vless_port="$(_xmg_render_norm_int "$vless_port" 443 1 65535)"
 
@@ -826,15 +906,13 @@ _xmg_render_config_bash() {
     ss_port="$(_xmg_render_norm_int "$ss_port" 8388 1 65535)"
 
 
-    # REALITY 参数（VLESS + XHTTP + REALITY，无需证书）
-    local reality_on reality_listen reality_port reality_uuid reality_path reality_mode
+    # REALITY 参数（VLESS + RAW + REALITY + Vision，无需证书）
+    local reality_on reality_listen reality_port reality_uuid
     local reality_dest reality_sni reality_pk reality_sid
     reality_on="$(_xmg_render_get_val PROXY_REALITY_ENABLED 0)"
     reality_listen="$(_xmg_render_get_val PROXY_REALITY_LISTEN "$default_listen")"
     reality_port="$(_xmg_render_get_val PROXY_REALITY_PORT "8443")"
     reality_uuid="$(_xmg_render_get_val PROXY_REALITY_UUID "")"
-    reality_path="$(_xmg_render_get_val PROXY_REALITY_PATH "/xhttp")"
-    reality_mode="$(_xmg_render_get_val PROXY_REALITY_MODE "auto")"
     reality_dest="$(_xmg_render_get_val PROXY_REALITY_DEST "mirrors.ocf.berkeley.edu:443")"
     reality_sni="$(_xmg_render_get_val PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
     reality_pk="$(_xmg_render_get_val PROXY_REALITY_PRIVATE_KEY "")"
@@ -848,8 +926,6 @@ _xmg_render_config_bash() {
         reality_listen="::"
     fi
     reality_port="$(_xmg_render_norm_int "$reality_port" 8443 1 65535)"
-    [ -n "$reality_path" ] || reality_path="/xhttp"
-    [ -n "$reality_mode" ] || reality_mode="auto"
     [ -n "$reality_dest" ] || reality_dest="mirrors.ocf.berkeley.edu:443"
     [ -n "$reality_sni" ] || reality_sni="mirrors.ocf.berkeley.edu"
     # 缺私钥或 UUID 的 REALITY 入站会被 Xray 拒绝，直接不渲染，避免整份配置起不来
@@ -924,6 +1000,10 @@ _xmg_render_config_bash() {
         out_strat="UseIP"
     fi
 
+    local policy_params="" conn_idle=180 uplink_only=1 downlink_only=2 he_max_concurrent=2
+    policy_params="$(_xmg_render_policy_params "$bufsz")"
+    IFS='|' read -r conn_idle uplink_only downlink_only he_max_concurrent <<< "$policy_params" || true
+
     printf '{\n'
     printf '  "log": {\n'
     printf '    "access": "none",\n'
@@ -932,14 +1012,17 @@ _xmg_render_config_bash() {
     printf '  },\n'
     printf '  "dns": {\n'
     printf '    "servers": %s,\n' "$dns_servers"
-    printf '    "queryStrategy": "%s"\n' "$dns_query_strat"
+    printf '    "queryStrategy": "%s",\n' "$dns_query_strat"
+    printf '    "disableCache": false,\n'
+    printf '    "serveStale": true,\n'
+    printf '    "serveExpiredTTL": 3600\n'
     printf '  },\n'
     printf '  "policy": {\n'
     printf '    "levels": {\n'
     printf '      "0": {\n'
-    printf '        "connIdle": 60,\n'
-    printf '        "uplinkOnly": 0,\n'
-    printf '        "downlinkOnly": 0,\n'
+    printf '        "connIdle": %s,\n' "$conn_idle"
+    printf '        "uplinkOnly": %s,\n' "$uplink_only"
+    printf '        "downlinkOnly": %s,\n' "$downlink_only"
     printf '        "bufferSize": %s\n' "$bufsz"
     printf '      }\n'
     printf '    }\n'
@@ -1016,6 +1099,11 @@ _xmg_render_config_bash() {
             printf '              "keyFile": "%s"\n' "$esc_vless_key_file"
             printf '            }\n'
             printf '          ]\n'
+            printf '        },\n'
+            printf '        "sockopt": {\n'
+            printf '          "tcpKeepAliveIdle": 60,\n'
+            printf '          "tcpKeepAliveInterval": 15,\n'
+            printf '          "tcpUserTimeout": 15000\n'
             printf '        }\n'
             printf '      },\n'
             printf '      "sniffing": {\n'
@@ -1043,12 +1131,14 @@ _xmg_render_config_bash() {
             [ "$need_comma" -eq 1 ] && printf ',\n'
             _xmg_render_reality_inbound_json \
                 "$reality_listen" "$reality_port" "$reality_uuid" \
-                "$reality_path" "$reality_mode" "$reality_dest" "$reality_sni" \
+                "$reality_dest" "$reality_sni" \
                 "$reality_pk" "$reality_sid"
         fi
         printf '\n  ],\n'
     fi
 
+    local direct_sockopt_json=""
+    direct_sockopt_json="$(_xmg_render_direct_sockopt_json "$out_strat" "$is_ipv6_only" "$he_max_concurrent")"
     local direct_outbound
     direct_outbound='    {
       "protocol": "freedom",
@@ -1066,9 +1156,7 @@ _xmg_render_config_bash() {
         ]
       },
       "streamSettings": {
-        "sockopt": {
-          "domainStrategy": "'"$out_strat"'"
-        }
+        "sockopt": '"$direct_sockopt_json"'
       }
     }'
 
@@ -1102,6 +1190,8 @@ _xmg_render_config_bash() {
                 fi
             fi
 
+            local warp_mtu="1280"
+            warp_mtu="$(_xmg_warp_adaptive_mtu "$warp_endpoint")"
             warp_outbound='    {
       "tag": "warp-out",
       "protocol": "wireguard",
@@ -1123,7 +1213,7 @@ _xmg_render_config_bash() {
         ],
         "reserved": '"$warp_reserved"',
         "noKernelTun": true,
-        "mtu": 1280,
+        "mtu": '"$warp_mtu"',
         "remoteDNS": [
           '"$warp_dns"'
         ]
@@ -1293,14 +1383,12 @@ xmg_render_config() {
     ss_port="$(_xmg_render_norm_int "$ss_port" 8388 1 65535)"
 
     # 提取 REALITY 参数（与纯 Bash 引擎同一套兜底，保证两条渲染路径输出一致）
-    local reality_on reality_listen reality_port reality_uuid reality_path reality_mode
+    local reality_on reality_listen reality_port reality_uuid
     local reality_dest reality_sni reality_pk reality_sid reality_json="null"
     reality_on="$(_xmg_render_get_val PROXY_REALITY_ENABLED 0)"
     reality_listen="$(_xmg_render_get_val PROXY_REALITY_LISTEN "$default_listen")"
     reality_port="$(_xmg_render_get_val PROXY_REALITY_PORT "8443")"
     reality_uuid="$(_xmg_render_get_val PROXY_REALITY_UUID "")"
-    reality_path="$(_xmg_render_get_val PROXY_REALITY_PATH "/xhttp")"
-    reality_mode="$(_xmg_render_get_val PROXY_REALITY_MODE "auto")"
     reality_dest="$(_xmg_render_get_val PROXY_REALITY_DEST "mirrors.ocf.berkeley.edu:443")"
     reality_sni="$(_xmg_render_get_val PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
     reality_pk="$(_xmg_render_get_val PROXY_REALITY_PRIVATE_KEY "")"
@@ -1314,8 +1402,6 @@ xmg_render_config() {
         reality_listen="::"
     fi
     reality_port="$(_xmg_render_norm_int "$reality_port" 8443 1 65535)"
-    [ -n "$reality_path" ] || reality_path="/xhttp"
-    [ -n "$reality_mode" ] || reality_mode="auto"
     [ -n "$reality_dest" ] || reality_dest="mirrors.ocf.berkeley.edu:443"
     [ -n "$reality_sni" ] || reality_sni="mirrors.ocf.berkeley.edu"
     if [ -z "$reality_pk" ] || [ -z "$reality_uuid" ]; then
@@ -1324,14 +1410,14 @@ xmg_render_config() {
     if [ "$reality_on" = "1" ]; then
         reality_json="$(_xmg_render_reality_inbound_json \
             "$reality_listen" "$reality_port" "$reality_uuid" \
-            "$reality_path" "$reality_mode" "$reality_dest" "$reality_sni" \
+            "$reality_dest" "$reality_sni" \
             "$reality_pk" "$reality_sid")"
     fi
 
     # 提取全局 policy bufferSize 与端口保底
     local bufsz
-    bufsz="$(_xmg_render_get_val XMG_BUFFER_SIZE "4")"
-    bufsz="$(_xmg_render_norm_int "$bufsz" 4 1 4096)"
+    bufsz="$(_xmg_render_get_val XMG_BUFFER_SIZE "16")"
+    bufsz="$(_xmg_render_norm_int "$bufsz" 16 1 4096)"
     socks_port="$(_xmg_render_norm_int "$socks_port" 1080 1 65535)"
     vless_port="$(_xmg_render_norm_int "$vless_port" 443 1 65535)"
 
@@ -1416,12 +1502,15 @@ xmg_render_config() {
 .log.error = $error_log |
 .log.access = "none" |
 .log.loglevel = "warning" |
-.policy.levels["0"].connIdle = 60 |
-.policy.levels["0"].uplinkOnly = 0 |
-.policy.levels["0"].downlinkOnly = 0 |
+.policy.levels["0"].connIdle = ($conn_idle | tonumber) |
+.policy.levels["0"].uplinkOnly = ($uplink_only | tonumber) |
+.policy.levels["0"].downlinkOnly = ($downlink_only | tonumber) |
 .policy.levels["0"].bufferSize = ($buffer_size | tonumber) |
 .dns.servers = $dns_servers |
 .dns.queryStrategy = $stack_strategy |
+.dns.disableCache = false |
+.dns.serveStale = true |
+.dns.serveExpiredTTL = 3600 |
 (
   if $warp_on then
     {
@@ -1441,7 +1530,7 @@ xmg_render_config() {
         ],
         "reserved": $warp_reserved,
         "noKernelTun": true,
-        "mtu": 1280,
+        "mtu": ($warp_mtu | tonumber),
         "remoteDNS": $warp_remote_dns
       }
     }
@@ -1467,9 +1556,7 @@ xmg_render_config() {
             ]
           },
           "streamSettings": {
-            "sockopt": {
-              "domainStrategy": $out_strategy
-            }
+            "sockopt": $direct_sockopt
           }
         },
         $warp_out,
@@ -1514,9 +1601,7 @@ xmg_render_config() {
             ]
           },
           "streamSettings": {
-            "sockopt": {
-              "domainStrategy": $out_strategy
-            }
+            "sockopt": $direct_sockopt
           }
         },
         {
@@ -1544,9 +1629,7 @@ xmg_render_config() {
           ]
         },
         "streamSettings": {
-          "sockopt": {
-            "domainStrategy": $out_strategy
-          }
+          "sockopt": $direct_sockopt
         }
       },
       {
@@ -1620,6 +1703,11 @@ xmg_render_config() {
               "keyFile": $vless_key_file
             }
           ]
+        },
+        "sockopt": {
+          "tcpKeepAliveIdle": 60,
+          "tcpKeepAliveInterval": 15,
+          "tcpUserTimeout": 15000
         }
       },
       "sniffing": {
@@ -1675,9 +1763,21 @@ xmg_render_config() {
             if [ -n "$_wc" ]; then _warp_ip_cond="[\"$_wc\"]"; fi
         fi
 
+        local policy_params="" conn_idle=180 uplink_only=1 downlink_only=2 he_max_concurrent=2
+        policy_params="$(_xmg_render_policy_params "$bufsz")"
+        IFS='|' read -r conn_idle uplink_only downlink_only he_max_concurrent <<< "$policy_params" || true
+        local direct_sockopt_json="" warp_mtu="1280"
+        direct_sockopt_json="$(_xmg_render_direct_sockopt_json "$_out_strategy" "$is_ipv6_only" "$he_max_concurrent")"
+        warp_mtu="$(_xmg_warp_adaptive_mtu "$warp_endpoint")"
+
         local jq_args=(
             --arg error_log "$error_log"
+            --argjson conn_idle "$conn_idle"
+            --argjson uplink_only "$uplink_only"
+            --argjson downlink_only "$downlink_only"
             --argjson buffer_size "$bufsz"
+            --argjson direct_sockopt "$direct_sockopt_json"
+            --argjson warp_mtu "$warp_mtu"
             --argjson dns_servers "$(_xmg_render_dns_servers_json)"
             --argjson is_ipv6_only "$is_ipv6_only"
             --arg stack_strategy "$_stack_strategy"

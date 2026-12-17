@@ -248,7 +248,7 @@ t_equals "共存时两入站端口不同" "$_t_c3_ports" "2"
 # ============================================================================
 t_assert "共存产物不含铁律禁止字段" \
     _t_absent_tokens "$C3" \
-    '"mux"' '"extra"' '"email"' '"accounts"' 'noauth' 'tcpSettings'
+    '"mux"' '"extra"' '"email"' '"accounts"' 'noauth' 'tcpSettings' '"tcpFastOpen"'
 
 # ============================================================================
 # 4. 必备字段必须出现（依据 https://lcuwx2016.github.io/xtls/config 规范）
@@ -287,10 +287,41 @@ t_contains "共存产物 tlsSettings 包含 rejectUnknownSni: true" "$C3" '"reje
 # 6.2 Freedom 出站闭环 domainStrategy
 t_contains "默认/双栈下 freedom 出站包含 domainStrategy: UseIP" "$C3" '"domainStrategy": "UseIP"'
 
-# 6.3 Policy 连接空闲超时收缩至 60 秒与官方上行/下行建议值
-t_contains "Policy 配置包含 connIdle: 60" "$C3" '"connIdle": 60'
-t_contains "Policy 配置包含官方建议 uplinkOnly: 0" "$C3" '"uplinkOnly": 0'
-t_contains "Policy 配置包含官方建议 downlinkOnly: 0" "$C3" '"downlinkOnly": 0'
+# 6.3 Policy 自适应档位（默认无 detect.sh 时兜底 bufsz=16 -> extreme_low: 180/1/2）
+t_contains "Policy 配置包含 bufferSize: 16" "$C3" '"bufferSize": 16'
+t_contains "Policy 配置包含 connIdle: 180" "$C3" '"connIdle": 180'
+t_contains "Policy 配置包含 uplinkOnly: 1" "$C3" '"uplinkOnly": 1'
+t_contains "Policy 配置包含 downlinkOnly: 2" "$C3" '"downlinkOnly": 2'
+
+# 6.3.1 DNS stale 缓存字段
+t_contains "DNS 配置包含 disableCache: false" "$C3" '"disableCache": false'
+t_contains "DNS 配置包含 serveStale: true" "$C3" '"serveStale": true'
+t_contains "DNS 配置包含 serveExpiredTTL: 3600" "$C3" '"serveExpiredTTL": 3600'
+
+# 6.3.2 inbound-vless sockopt 存在，inbound-socks 与 inbound-ss2022 不含 streamSettings，全局无 tcpFastOpen
+xmg_state_set PROXY_SS2022_ENABLED 1
+C_SOCKOPT_JQ="$(xmg_render_config 1 1)"
+t_equals "jq 渲染 inbound-vless streamSettings.sockopt 含 60/15/15000" \
+    "$(printf '%s' "$C_SOCKOPT_JQ" | jq -r '.inbounds[] | select(.tag=="inbound-vless") | [.streamSettings.sockopt.tcpKeepAliveIdle, .streamSettings.sockopt.tcpKeepAliveInterval, .streamSettings.sockopt.tcpUserTimeout] | @tsv')" \
+    $'60\t15\t15000'
+t_equals "jq 渲染 inbound-socks 与 inbound-ss2022 均不含 streamSettings" \
+    "$(printf '%s' "$C_SOCKOPT_JQ" | jq '[.inbounds[] | select(.tag=="inbound-socks" or .tag=="inbound-ss2022") | select(.streamSettings != null)] | length')" \
+    "0"
+t_not_contains "jq 渲染全局不得启用 tcpFastOpen" "$C_SOCKOPT_JQ" '"tcpFastOpen"'
+xmg_state_set PROXY_SS2022_ENABLED 0
+
+# 6.3.3 Policy 64KB / 256KB 档位映射 (jq 路径)
+xmg_state_set XMG_BUFFER_SIZE 64
+C_BUF64="$(xmg_render_config 1 1)"
+t_contains "bufsz=64 时 connIdle=240" "$C_BUF64" '"connIdle": 240'
+t_contains "bufsz=64 时 uplinkOnly=1" "$C_BUF64" '"uplinkOnly": 1'
+t_contains "bufsz=64 时 downlinkOnly=3" "$C_BUF64" '"downlinkOnly": 3'
+xmg_state_set XMG_BUFFER_SIZE 256
+C_BUF256="$(xmg_render_config 1 1)"
+t_contains "bufsz=256 时 connIdle=300" "$C_BUF256" '"connIdle": 300'
+t_contains "bufsz=256 时 uplinkOnly=2" "$C_BUF256" '"uplinkOnly": 2'
+t_contains "bufsz=256 时 downlinkOnly=5" "$C_BUF256" '"downlinkOnly": 5'
+xmg_state_set XMG_BUFFER_SIZE 16
 
 # 6.4 默认/双栈下 DNS DoH 与 queryStrategy
 t_contains "默认/双栈下 DNS servers 包含 1.1.1.1" "$C3" '"https+local://1.1.1.1/dns-query"'
@@ -365,9 +396,34 @@ C_BASH_DUAL="$(xmg_render_config 1 1)"
 t_json_valid "纯 Bash 模式双方案共存配置是合法 JSON" "$C_BASH_DUAL"
 t_contains "纯 Bash 模式双方案包含 inbound-socks" "$C_BASH_DUAL" '"inbound-socks"'
 t_contains "纯 Bash 模式双方案包含 inbound-vless" "$C_BASH_DUAL" '"inbound-vless"'
-t_contains "纯 Bash 模式 Policy 包含 connIdle: 60" "$C_BASH_DUAL" '"connIdle": 60'
-t_contains "纯 Bash 模式 Policy 包含 uplinkOnly: 0" "$C_BASH_DUAL" '"uplinkOnly": 0'
-t_contains "纯 Bash 模式 Policy 包含 downlinkOnly: 0" "$C_BASH_DUAL" '"downlinkOnly": 0'
+t_contains "纯 Bash 模式 Policy 包含 bufferSize: 16" "$C_BASH_DUAL" '"bufferSize": 16'
+t_contains "纯 Bash 模式 Policy 包含 connIdle: 180" "$C_BASH_DUAL" '"connIdle": 180'
+t_contains "纯 Bash 模式 Policy 包含 uplinkOnly: 1" "$C_BASH_DUAL" '"uplinkOnly": 1'
+t_contains "纯 Bash 模式 Policy 包含 downlinkOnly: 2" "$C_BASH_DUAL" '"downlinkOnly": 2'
+t_contains "纯 Bash 模式 DNS 包含 disableCache/serveStale/serveExpiredTTL" "$C_BASH_DUAL" '"disableCache": false' '"serveStale": true' '"serveExpiredTTL": 3600'
+
+xmg_state_set PROXY_SS2022_ENABLED 1
+C_SOCKOPT_BASH="$(xmg_render_config 1 1)"
+t_equals "纯 Bash 渲染 inbound-vless streamSettings.sockopt 含 60/15/15000" \
+    "$(printf '%s' "$C_SOCKOPT_BASH" | jq -r '.inbounds[] | select(.tag=="inbound-vless") | [.streamSettings.sockopt.tcpKeepAliveIdle, .streamSettings.sockopt.tcpKeepAliveInterval, .streamSettings.sockopt.tcpUserTimeout] | @tsv')" \
+    $'60\t15\t15000'
+t_equals "纯 Bash 渲染 inbound-socks 与 inbound-ss2022 均不含 streamSettings" \
+    "$(printf '%s' "$C_SOCKOPT_BASH" | jq '[.inbounds[] | select(.tag=="inbound-socks" or .tag=="inbound-ss2022") | select(.streamSettings != null)] | length')" \
+    "0"
+t_not_contains "纯 Bash 渲染全局不得启用 tcpFastOpen" "$C_SOCKOPT_BASH" '"tcpFastOpen"'
+xmg_state_set PROXY_SS2022_ENABLED 0
+
+xmg_state_set XMG_BUFFER_SIZE 64
+C_BASH_BUF64="$(xmg_render_config 1 1)"
+t_contains "纯 Bash bufsz=64 时 connIdle=240" "$C_BASH_BUF64" '"connIdle": 240'
+t_contains "纯 Bash bufsz=64 时 uplinkOnly=1" "$C_BASH_BUF64" '"uplinkOnly": 1'
+t_contains "纯 Bash bufsz=64 时 downlinkOnly=3" "$C_BASH_BUF64" '"downlinkOnly": 3'
+xmg_state_set XMG_BUFFER_SIZE 256
+C_BASH_BUF256="$(xmg_render_config 1 1)"
+t_contains "纯 Bash bufsz=256 时 connIdle=300" "$C_BASH_BUF256" '"connIdle": 300'
+t_contains "纯 Bash bufsz=256 时 uplinkOnly=2" "$C_BASH_BUF256" '"uplinkOnly": 2'
+t_contains "纯 Bash bufsz=256 时 downlinkOnly=5" "$C_BASH_BUF256" '"downlinkOnly": 5'
+xmg_state_set XMG_BUFFER_SIZE 16
 
 XMG_NET_IPV4=0
 XMG_NET_IPV6=1
@@ -378,6 +434,162 @@ t_contains "纯 Bash 模式纯 IPv6 DNS 包含 Cloudflare IPv6 DoH" "$C_BASH_V6"
 unset XMG_NET_IPV4 XMG_NET_IPV6
 
 unset -f command _real_command
+
+# ============================================================================
+# 7. REALITY RAW + Vision 渲染（jq 与纯 Bash 双引擎）
+# ============================================================================
+xmg_state_set PROXY_REALITY_ENABLED 1
+xmg_state_set PROXY_REALITY_LISTEN "0.0.0.0"
+xmg_state_set PROXY_REALITY_PORT 8443
+xmg_state_set PROXY_REALITY_UUID "22222222-3333-4444-5555-666666666666"
+xmg_state_set PROXY_REALITY_DEST "mirrors.ocf.berkeley.edu:443"
+xmg_state_set PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu"
+xmg_state_set PROXY_REALITY_PRIVATE_KEY "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+xmg_state_set PROXY_REALITY_SHORT_ID "ab12"
+
+C_REALITY_JQ="$(xmg_render_config 0 0)"
+t_json_valid "jq 渲染 REALITY RAW+Vision 为合法 JSON" "$C_REALITY_JQ"
+t_contains "jq 渲染 REALITY 包含 RAW 与 Vision" "$C_REALITY_JQ" '"network": "raw"' '"rawSettings"' '"flow": "xtls-rprx-vision"' '"tcpKeepAliveIdle": 60' '"tcpUserTimeout": 15000'
+t_equals "jq 渲染 REALITY rawSettings.header.type 为 none" \
+    "$(printf '%s' "$C_REALITY_JQ" | jq -r '.inbounds[] | select(.tag=="inbound-reality") | .streamSettings.rawSettings.header.type')" \
+    "none"
+t_not_contains "jq 渲染 REALITY 不含 tcpSettings 或旧 xhttpSettings 或 tcpFastOpen" "$C_REALITY_JQ" '"tcpSettings"' '"xhttpSettings"' '"tcpFastOpen"'
+
+_real_command() { builtin command "$@"; }
+command() {
+    if [ "$1" = "-v" ] && [ "$2" = "jq" ]; then
+        return 1
+    fi
+    _real_command "$@"
+}
+C_REALITY_BASH="$(xmg_render_config 0 0)"
+unset -f command _real_command
+t_json_valid "纯 Bash 渲染 REALITY RAW+Vision 为合法 JSON" "$C_REALITY_BASH"
+t_contains "纯 Bash 渲染 REALITY 包含 RAW 与 Vision" "$C_REALITY_BASH" '"network": "raw"' '"rawSettings"' '"flow": "xtls-rprx-vision"' '"tcpKeepAliveIdle": 60' '"tcpUserTimeout": 15000'
+t_equals "纯 Bash 渲染 REALITY rawSettings.header.type 为 none" \
+    "$(printf '%s' "$C_REALITY_BASH" | jq -r '.inbounds[] | select(.tag=="inbound-reality") | .streamSettings.rawSettings.header.type')" \
+    "none"
+t_not_contains "纯 Bash 渲染 REALITY 不含 tcpSettings 或旧 xhttpSettings 或 tcpFastOpen" "$C_REALITY_BASH" '"tcpSettings"' '"xhttpSettings"' '"tcpFastOpen"'
+xmg_state_set PROXY_REALITY_ENABLED 0
+
+# ============================================================================
+# 8. Review Focus #1 & #3: happyEyeballs 协议栈约束 + XMG_BUFFER_AUTO/TEST_MODE（双引擎）
+# ============================================================================
+# 8.1 dual (XMG_NET_IPV4=1 XMG_NET_IPV6=1): direct 含 sockopt + happyEyeballs
+XMG_NET_IPV4=1
+XMG_NET_IPV6=1
+xmg_state_set XMG_BUFFER_SIZE 16
+C_DUAL_16_JQ="$(xmg_render_config 1 1)"
+t_equals "jq dual+16 direct sockopt 与 happyEyeballs 字段精确" \
+    "$(printf '%s' "$C_DUAL_16_JQ" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt | [.domainStrategy, .tcpKeepAliveIdle, .tcpUserTimeout, .happyEyeballs.tryDelayMs, .happyEyeballs.prioritizeIPv6, .happyEyeballs.interleave, .happyEyeballs.maxConcurrentTry] | @tsv')" \
+    $'UseIP\t45\t10000\t250\tfalse\t1\t2'
+xmg_state_set XMG_BUFFER_SIZE 64
+C_DUAL_64_JQ="$(xmg_render_config 1 1)"
+t_equals "jq dual+64 happyEyeballs.maxConcurrentTry 为 4" \
+    "$(printf '%s' "$C_DUAL_64_JQ" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.happyEyeballs.maxConcurrentTry')" \
+    "4"
+
+_real_command() { builtin command "$@"; }
+command() {
+    if [ "$1" = "-v" ] && [ "$2" = "jq" ]; then
+        return 1
+    fi
+    _real_command "$@"
+}
+xmg_state_set XMG_BUFFER_SIZE 16
+C_DUAL_16_BASH="$(xmg_render_config 1 1)"
+t_equals "纯 Bash dual+16 direct sockopt 与 happyEyeballs 字段精确" \
+    "$(printf '%s' "$C_DUAL_16_BASH" | builtin command jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt | [.domainStrategy, .tcpKeepAliveIdle, .tcpUserTimeout, .happyEyeballs.tryDelayMs, .happyEyeballs.prioritizeIPv6, .happyEyeballs.interleave, .happyEyeballs.maxConcurrentTry] | @tsv')" \
+    $'UseIP\t45\t10000\t250\tfalse\t1\t2'
+xmg_state_set XMG_BUFFER_SIZE 64
+C_DUAL_64_BASH="$(xmg_render_config 1 1)"
+t_equals "纯 Bash dual+64 happyEyeballs.maxConcurrentTry 为 4" \
+    "$(printf '%s' "$C_DUAL_64_BASH" | builtin command jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.happyEyeballs.maxConcurrentTry')" \
+    "4"
+unset -f command _real_command
+xmg_state_set XMG_BUFFER_SIZE 16
+
+# 8.2 ipv4_only (XMG_NET_IPV4=1 XMG_NET_IPV6=0): direct 不含 happyEyeballs
+XMG_NET_IPV4=1
+XMG_NET_IPV6=0
+C_V4_JQ="$(xmg_render_config 1 1)"
+t_not_contains "jq ipv4_only direct 不含 happyEyeballs" "$C_V4_JQ" '"happyEyeballs"'
+_real_command() { builtin command "$@"; }
+command() {
+    if [ "$1" = "-v" ] && [ "$2" = "jq" ]; then
+        return 1
+    fi
+    _real_command "$@"
+}
+C_V4_BASH="$(xmg_render_config 1 1)"
+unset -f command _real_command
+t_not_contains "纯 Bash ipv4_only direct 不含 happyEyeballs" "$C_V4_BASH" '"happyEyeballs"'
+
+# 8.3 ipv6_only + WARP global: direct.domainStrategy=UseIP 但严禁出现 happyEyeballs
+XMG_NET_IPV4=0
+XMG_NET_IPV6=1
+xmg_state_set WARP_ENABLED 1
+xmg_state_set WARP_MODE global
+xmg_state_set WARP_ENDPOINT "162.159.192.1:2408"
+xmg_state_set WARP_PRIVATE_KEY "test_private_key_abc="
+xmg_state_set WARP_PUBLIC_KEY "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+xmg_state_set WARP_IPV4 "172.16.0.2"
+xmg_state_set WARP_IPV6 "2606:4700:110:8f6a::"
+xmg_state_set WARP_RESERVED "[230, 19, 10]"
+
+C_V6_WARP_JQ="$(xmg_render_config 0 1)"
+t_equals "jq ipv6_only+WARP global direct.domainStrategy 为 UseIP" \
+    "$(printf '%s' "$C_V6_WARP_JQ" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.domainStrategy')" \
+    "UseIP"
+t_not_contains "jq ipv6_only+WARP global 严禁注入 happyEyeballs" "$C_V6_WARP_JQ" '"happyEyeballs"'
+
+_real_command() { builtin command "$@"; }
+command() {
+    if [ "$1" = "-v" ] && [ "$2" = "jq" ]; then
+        return 1
+    fi
+    _real_command "$@"
+}
+C_V6_WARP_BASH="$(xmg_render_config 0 1)"
+unset -f command _real_command
+t_equals "纯 Bash ipv6_only+WARP global direct.domainStrategy 为 UseIP" \
+    "$(printf '%s' "$C_V6_WARP_BASH" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.domainStrategy')" \
+    "UseIP"
+t_not_contains "纯 Bash ipv6_only+WARP global 严禁注入 happyEyeballs" "$C_V6_WARP_BASH" '"happyEyeballs"'
+
+xmg_state_set WARP_ENABLED 0
+unset XMG_NET_IPV4 XMG_NET_IPV6
+
+# 8.4 detect.sh 已加载且 MOCK_MEM_TOTAL_KB=4194304 (high) 时，XMG_BUFFER_AUTO=0 / XMG_TEST_MODE=1 不得漂移，AUTO=1 & TEST_MODE=0 跟随 high 档
+_t_run_detect_policy() {
+    local engine="$1" auto="$2" tmode="$3" bufsz="$4"
+    bash -c '
+        set -euo pipefail
+        _sub_tmp="$(mktemp -d)"
+        trap "rm -rf \"$_sub_tmp\"" EXIT
+        export XMG_ETC_DIR="$_sub_tmp/etc" XMG_XRAY_STATE_DIR="$_sub_tmp/etc/xray" XMG_STATE_FILE="$_sub_tmp/etc/xray/state.env" XMG_LOG_DIR="$_sub_tmp/log"
+        export MOCK_MEM_TOTAL_KB=4194304 XMG_NET_IPV4=1 XMG_NET_IPV6=1 XMG_TEST_MODE="$3"
+        source "$1/lib/detect.sh"
+        source "$1/lib/state.sh"
+        source "$1/lib/render.sh"
+        xmg_state_init >/dev/null
+        xmg_state_set XMG_BUFFER_AUTO "$2"
+        xmg_state_set XMG_BUFFER_SIZE "$4"
+        if [ "$5" = "bash" ]; then
+            _real_cmd() { builtin command "$@"; }
+            command() { [ "$1" = "-v" ] && [ "$2" = "jq" ] && return 1; _real_cmd "$@"; }
+        fi
+        cfg="$(xmg_render_config 0 0)"
+        printf "%s" "$cfg" | builtin command jq -r "[.policy.levels.\"0\".connIdle, .policy.levels.\"0\".uplinkOnly, .policy.levels.\"0\".downlinkOnly, (.outbounds[] | select(.tag==\"direct\") | .streamSettings.sockopt.happyEyeballs.maxConcurrentTry)] | @tsv"
+    ' _ "$TESTS_DIR/.." "$auto" "$tmode" "$bufsz" "$engine"
+}
+t_equals "jq detect+4GB 下 XMG_BUFFER_AUTO=0 保持 180/1/2/2" "$(_t_run_detect_policy jq 0 0 16)" $'180\t1\t2\t2'
+t_equals "Bash detect+4GB 下 XMG_BUFFER_AUTO=0 保持 180/1/2/2" "$(_t_run_detect_policy bash 0 0 16)" $'180\t1\t2\t2'
+t_equals "jq detect+4GB 下 XMG_TEST_MODE=1 保持 180/1/2/2" "$(_t_run_detect_policy jq 1 1 16)" $'180\t1\t2\t2'
+t_equals "Bash detect+4GB 下 XMG_TEST_MODE=1 保持 180/1/2/2" "$(_t_run_detect_policy bash 1 1 16)" $'180\t1\t2\t2'
+t_equals "jq detect+4GB 下 AUTO=1&TEST_MODE=0 使用 300/2/5/4" "$(_t_run_detect_policy jq 1 0 256)" $'300\t2\t5\t4'
+t_equals "Bash detect+4GB 下 AUTO=1&TEST_MODE=0 使用 300/2/5/4" "$(_t_run_detect_policy bash 1 0 256)" $'300\t2\t5\t4'
+unset -f _t_run_detect_policy
 
 # ============================================================================
 # 负例：证明 JSON 检查器真的会响（否则「合法 JSON」断言在检查器恒 0 时也会全绿）
