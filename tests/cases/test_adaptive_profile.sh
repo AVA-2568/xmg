@@ -118,29 +118,29 @@ source "$TESTS_DIR/../lib/doctor.sh"
 # ============================================================================
 # 1. 四档内存与 cgroup 限额下的自适应 bufferSize
 # ============================================================================
-t_equals "extreme_low (220160 kB) bufferSize 映射为 4" \
-    "$(MOCK_MEM_TOTAL_KB=220160 xmg_state_adaptive_buffer_size)" "4"
-t_equals "low (524288 kB) bufferSize 映射为 32" \
-    "$(MOCK_MEM_TOTAL_KB=524288 xmg_state_adaptive_buffer_size)" "32"
-t_equals "mid (1048576 kB) bufferSize 映射为 128" \
-    "$(MOCK_MEM_TOTAL_KB=1048576 xmg_state_adaptive_buffer_size)" "128"
+t_equals "extreme_low (220160 kB) bufferSize 映射为 16" \
+    "$(MOCK_MEM_TOTAL_KB=220160 xmg_state_adaptive_buffer_size)" "16"
+t_equals "low (524288 kB) bufferSize 映射为 64" \
+    "$(MOCK_MEM_TOTAL_KB=524288 xmg_state_adaptive_buffer_size)" "64"
+t_equals "mid (1048576 kB) bufferSize 映射为 256" \
+    "$(MOCK_MEM_TOTAL_KB=1048576 xmg_state_adaptive_buffer_size)" "256"
 t_equals "high (4194304 kB) bufferSize 映射为 512" \
     "$(MOCK_MEM_TOTAL_KB=4194304 xmg_state_adaptive_buffer_size)" "512"
 
 # cgroup v2 限额应压过宿主机大内存
 printf 'MemTotal: 8388608 kB\nMemAvailable: 6291456 kB\n' > "$_TAP_TMP/host_meminfo"
 printf '268435456\n' > "$_TAP_TMP/cg_256m"
-t_equals "cgroup 256MB 限额容器自适应 bufferSize 为 4" \
-    "$(XMG_MEMINFO_FILE="$_TAP_TMP/host_meminfo" XMG_CGROUP_MEMORY_MAX="$_TAP_TMP/cg_256m" xmg_state_adaptive_buffer_size)" "4"
+t_equals "cgroup 256MB 限额容器自适应 bufferSize 为 16" \
+    "$(XMG_MEMINFO_FILE="$_TAP_TMP/host_meminfo" XMG_CGROUP_MEMORY_MAX="$_TAP_TMP/cg_256m" xmg_state_adaptive_buffer_size)" "16"
 printf '536870912\n' > "$_TAP_TMP/cg_512m"
-t_equals "cgroup 512MB 限额容器自适应 bufferSize 为 32" \
-    "$(XMG_MEMINFO_FILE="$_TAP_TMP/host_meminfo" XMG_CGROUP_MEMORY_MAX="$_TAP_TMP/cg_512m" xmg_state_adaptive_buffer_size)" "32"
+t_equals "cgroup 512MB 限额容器自适应 bufferSize 为 64" \
+    "$(XMG_MEMINFO_FILE="$_TAP_TMP/host_meminfo" XMG_CGROUP_MEMORY_MAX="$_TAP_TMP/cg_512m" xmg_state_adaptive_buffer_size)" "64"
 
 # ============================================================================
 # 2. XMG_BUFFER_AUTO 默认值、校验与老 state.env 升级兼容（Review Focus #2）
 # ============================================================================
 xmg_state_init >/dev/null 2>&1
-t_equals "新初始化 state.env 保留静态默认 XMG_BUFFER_SIZE=4" "$(xmg_state_get XMG_BUFFER_SIZE)" "4"
+t_equals "新初始化 state.env 保留静态默认 XMG_BUFFER_SIZE=16" "$(xmg_state_get XMG_BUFFER_SIZE)" "16"
 t_equals "新初始化 state.env 默认开启 XMG_BUFFER_AUTO=1" "$(xmg_state_get XMG_BUFFER_AUTO)" "1"
 
 xmg_state_set XMG_BUFFER_AUTO 2 >/dev/null 2>&1
@@ -167,12 +167,13 @@ t_equals "遗留老配置无参 proxy apply 返回 0" "$?" "0"
 t_equals "遗留老配置无参 proxy apply 保持 XMG_BUFFER_SIZE=4" "$(xmg_state_get XMG_BUFFER_SIZE)" "4"
 t_equals "遗留老配置无参 proxy apply 保持 XMG_BUFFER_AUTO=0" "$(xmg_state_get XMG_BUFFER_AUTO)" "0"
 t_contains "遗留老配置渲染 config.json 保留 bufferSize: 4" "$(cat "$XMG_XRAY_CONFIG")" '"bufferSize": 4'
+t_contains "遗留老配置渲染 config.json 跟随保守 connIdle: 180" "$(cat "$XMG_XRAY_CONFIG")" '"connIdle": 180'
 
 # 测试模式 XMG_TEST_MODE=1 下，即使 XMG_BUFFER_AUTO=1，无参 apply 也不得擅自改动 bufferSize
 rm -f "$XMG_STATE_FILE"
 xmg_state_init >/dev/null 2>&1
 MOCK_MEM_TOTAL_KB=4194304 XMG_TEST_MODE=1 xmg_proxy_apply --socks on --socks-port 1080 --socks-user alice --socks-pass supersecret >/dev/null 2>&1
-t_equals "XMG_TEST_MODE=1 下无参 bufferSize 保持 4" "$(xmg_state_get XMG_BUFFER_SIZE)" "4"
+t_equals "XMG_TEST_MODE=1 下无参 bufferSize 保持 16" "$(xmg_state_get XMG_BUFFER_SIZE)" "16"
 
 # 非测试模式新装（XMG_BUFFER_AUTO=1）下，无参 apply 自动随内存升配同步
 MOCK_MEM_TOTAL_KB=4194304 XMG_TEST_MODE=0 XMG_PROXY_NO_RELOAD=1 xmg_proxy_apply >/dev/null 2>&1
@@ -183,7 +184,7 @@ t_contains "生产模式下渲染 config.json 包含 bufferSize: 512" "$(cat "$X
 # 3. --buffer-size auto / <KB> / 非法值边界测试
 # ============================================================================
 # 先切回遗留静态状态，验证 --buffer-size auto 可重新启用自适应
-xmg_state_set XMG_BUFFER_SIZE 4 >/dev/null 2>&1
+xmg_state_set XMG_BUFFER_SIZE 16 >/dev/null 2>&1
 xmg_state_set XMG_BUFFER_AUTO 0 >/dev/null 2>&1
 MOCK_MEM_TOTAL_KB=4194304 xmg_proxy_apply --buffer-size auto >/dev/null 2>&1
 t_equals "proxy apply --buffer-size auto 返回 0" "$?" "0"
@@ -191,8 +192,9 @@ t_equals "--buffer-size auto 后 XMG_BUFFER_SIZE 为 512" "$(xmg_state_get XMG_B
 t_equals "--buffer-size auto 后 XMG_BUFFER_AUTO 为 1" "$(xmg_state_get XMG_BUFFER_AUTO)" "1"
 _CFG_AUTO="$(cat "$XMG_XRAY_CONFIG")"
 t_contains "--buffer-size auto 写入 config.json bufferSize: 512" "$_CFG_AUTO" '"bufferSize": 512'
-t_contains "--buffer-size auto 写入 config.json uplinkOnly: 0" "$_CFG_AUTO" '"uplinkOnly": 0'
-t_contains "--buffer-size auto 写入 config.json downlinkOnly: 0" "$_CFG_AUTO" '"downlinkOnly": 0'
+t_contains "--buffer-size auto 写入 config.json connIdle: 300" "$_CFG_AUTO" '"connIdle": 300'
+t_contains "--buffer-size auto 写入 config.json uplinkOnly: 2" "$_CFG_AUTO" '"uplinkOnly": 2'
+t_contains "--buffer-size auto 写入 config.json downlinkOnly: 5" "$_CFG_AUTO" '"downlinkOnly": 5'
 
 xmg_proxy_apply --buffer-size 64 >/dev/null 2>&1
 t_equals "proxy apply --buffer-size 64 返回 0" "$?" "0"
@@ -233,8 +235,8 @@ t_assert "Alpine/OpenRC 生成 OpenRC init 脚本" test -f "$XMG_XRAY_OPENRC_SCR
 t_contains "OpenRC init 脚本声明 openrc-run" "$(cat "$XMG_XRAY_OPENRC_SCRIPT")" "#!/sbin/openrc-run"
 t_contains "OpenRC init 脚本包含 GOMEMLIMIT=64MiB" "$(cat "$XMG_XRAY_OPENRC_SCRIPT")" "export GOMEMLIMIT=64MiB"
 t_contains "OpenRC init 脚本包含 GOMAXPROCS=1" "$(cat "$XMG_XRAY_OPENRC_SCRIPT")" "export GOMAXPROCS=1"
-t_equals "Alpine/OpenRC 降配同步 XMG_BUFFER_SIZE=32" "$(xmg_state_get XMG_BUFFER_SIZE)" "32"
-t_contains "Alpine/OpenRC 同步 config.json bufferSize: 32" "$(cat "$XMG_XRAY_CONFIG")" '"bufferSize": 32'
+t_equals "Alpine/OpenRC 降配同步 XMG_BUFFER_SIZE=64" "$(xmg_state_get XMG_BUFFER_SIZE)" "64"
+t_contains "Alpine/OpenRC 同步 config.json bufferSize: 64" "$(cat "$XMG_XRAY_CONFIG")" '"bufferSize": 64'
 
 # 独立加载 proxy.sh（未预先 source xray.sh）在生产路径下按需加载 xray.sh 且无递归死循环
 _LAZY_SUB_DIR="$_TAP_TMP/lazy_sub"
@@ -283,7 +285,7 @@ t_equals "无托管入站但 XMG_BUFFER_AUTO=1 时仍同步 state XMG_BUFFER_SIZ
 # ============================================================================
 # 5. Doctor bufferSize 漂移提示（仅提示，不触发 CRITICAL）
 # ============================================================================
-xmg_state_set XMG_BUFFER_SIZE 4 >/dev/null 2>&1
+xmg_state_set XMG_BUFFER_SIZE 16 >/dev/null 2>&1
 _DOC_DRIFT_RC=0
 _DOC_DRIFT_OUT="$(MOCK_VIRT=kvm MOCK_MEM_TOTAL_KB=4194304 MOCK_CPU_CORES=4 \
     MOCK_NET_IPV4=1 MOCK_NET_IPV6=1 MOCK_NET_NAT=0 MOCK_NET_NAT64=0 \
@@ -293,7 +295,7 @@ _DOC_DRIFT_OUT="$(MOCK_VIRT=kvm MOCK_MEM_TOTAL_KB=4194304 MOCK_CPU_CORES=4 \
     XMG_MEMINFO_FILE="$_TAP_TMP/mi_high" xmg_doctor_run --dry-run 2>&1)" || _DOC_DRIFT_RC=$?
 t_equals "bufferSize 漂移时 doctor 返回 0（不升格为 CRITICAL）" "$_DOC_DRIFT_RC" "0"
 t_contains "bufferSize 漂移时输出 [提示]" "$_DOC_DRIFT_OUT" "[提示]"
-t_contains "bufferSize 漂移提示包含当前值 bufferSize=4" "$_DOC_DRIFT_OUT" "bufferSize=4"
+t_contains "bufferSize 漂移提示包含当前值 bufferSize=16" "$_DOC_DRIFT_OUT" "bufferSize=16"
 t_contains "bufferSize 漂移提示包含推荐值 512" "$_DOC_DRIFT_OUT" "512"
 t_contains "bufferSize 漂移提示包含同步命令" "$_DOC_DRIFT_OUT" "--buffer-size auto"
 

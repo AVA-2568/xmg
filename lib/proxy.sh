@@ -144,8 +144,6 @@ xmg_proxy_parse_args() {
             --reality-port)      PARAMS["reality_port"]="${2:-}";      shift 2 || return 2 ;;
             --reality-listen)    PARAMS["reality_listen"]="${2:-}";    shift 2 || return 2 ;;
             --reality-uuid)      PARAMS["reality_uuid"]="${2:-}";      shift 2 || return 2 ;;
-            --reality-path)      PARAMS["reality_path"]="${2:-}";      shift 2 || return 2 ;;
-            --reality-mode)      PARAMS["reality_mode"]="${2:-}";      shift 2 || return 2 ;;
             --reality-dest)      PARAMS["reality_dest"]="${2:-}";      shift 2 || return 2 ;;
             --reality-sni)       PARAMS["reality_sni"]="${2:-}";       shift 2 || return 2 ;;
             --reality-private-key) PARAMS["reality_private_key"]="${2:-}"; shift 2 || return 2 ;;
@@ -306,8 +304,6 @@ xmg_proxy_apply() {
     _xmg_stage_param PROXY_REALITY_PORT      "${PARAMS[reality_port]:-}"
     _xmg_stage_param PROXY_REALITY_LISTEN    "${PARAMS[reality_listen]:-}"
     _xmg_stage_param PROXY_REALITY_UUID      "${PARAMS[reality_uuid]:-}"
-    _xmg_stage_param PROXY_REALITY_PATH      "${PARAMS[reality_path]:-}"
-    _xmg_stage_param PROXY_REALITY_MODE      "${PARAMS[reality_mode]:-}"
     _xmg_stage_param PROXY_REALITY_DEST      "${PARAMS[reality_dest]:-}"
     if [ -n "${PARAMS[reality_sni]:-}" ]; then
         local _sni_raw="" _sni_trimmed="" _sni_joined=""
@@ -482,6 +478,9 @@ xmg_proxy_apply() {
         if [ -z "$r_sid" ] && [ "${_was_reality_on:-0}" != "1" ] && command -v openssl >/dev/null 2>&1; then
             r_sid="$(openssl rand -hex 8 2>/dev/null || true)"
             [ -n "$r_sid" ] && _xmg_stage PROXY_REALITY_SHORT_ID "$r_sid"
+        fi
+        if [ "${_was_reality_on:-0}" = "1" ] && [ -n "${XMG_STATE[PROXY_REALITY_PATH]:-}" ]; then
+            xmg_info "检测到历史 XHTTP REALITY 配置，已自动升级为 RAW + Vision；请执行 xmg proxy link reality 更新客户端分享链接。"
         fi
     fi
 
@@ -880,11 +879,9 @@ xmg_proxy_reality_link() {
         return 1
     fi
 
-    local uuid="" port="" path="" mode="" sni="" pk="" sid="" pub="" host=""
+    local uuid="" port="" sni="" pk="" sid="" pub="" host=""
     uuid="$(xmg_state_get PROXY_REALITY_UUID "")"
     port="$(_xmg_proxy_client_port "$(xmg_state_get PROXY_REALITY_PORT 8443)" PROXY_REALITY_EXTERNAL_PORT)"
-    path="$(xmg_state_get PROXY_REALITY_PATH "/xhttp")"
-    mode="$(xmg_state_get PROXY_REALITY_MODE "auto")"
     sni="$(xmg_state_get PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
     # serverNames 允许逗号分隔多值（服务端口径），客户端只能选一个 SNI
     sni="${sni%%,*}"
@@ -970,12 +967,11 @@ xmg_proxy_reality_link() {
 
     # 结构遵循 vless://<uuid>@<host>:<port>?<query>#<remark>
     # spx 是 REALITY 的 spiderX，官方示例显式给出；缺省时部分客户端会留空导致回落异常。
-    local q_uuid="" q_sni="" q_pbk="" q_sid="" q_path=""
+    local q_uuid="" q_sni="" q_pbk="" q_sid=""
     q_uuid="$(_xmg_urlencode "$uuid")"
     q_sni="$(_xmg_urlencode "$sni")"
     q_pbk="$(_xmg_urlencode "$pub")"
     q_sid="$(_xmg_urlencode "$sid")"
-    q_path="$(_xmg_urlencode "$path")"
 
     # shortId 未启用时不发空 sid 参数，避免部分客户端把它当成非法值
     local sid_q=""
@@ -983,7 +979,7 @@ xmg_proxy_reality_link() {
         sid_q="&sid=${q_sid}"
     fi
 
-    local link="vless://${q_uuid}@${host}:${port}?encryption=none&security=reality&sni=${q_sni}&fp=chrome&pbk=${q_pbk}${sid_q}&spx=%2F&type=xhttp&path=${q_path}&mode=${mode}#XMG-VLESS-REALITY"
+    local link="vless://${q_uuid}@${host}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${q_sni}&fp=chrome&pbk=${q_pbk}${sid_q}&spx=%2F&type=tcp&headerType=none#XMG-VLESS-REALITY"
 
     echo "==================== REALITY 节点链接 ===================="
     echo "服务端 privateKey: 不写入链接（REALITY 的安全要求，客户端只需要公钥）"
@@ -1233,7 +1229,7 @@ xmg_proxy_status() {
         echo '  状态: 未配置'
     fi
     echo
-    echo "[VLESS + XHTTP + REALITY]"
+    echo "[VLESS + RAW + REALITY]"
     local reality_on="0"
     reality_on="$(xmg_state_get PROXY_REALITY_ENABLED 0)"
     if [ "$reality_on" = "1" ]; then
@@ -1245,8 +1241,7 @@ xmg_proxy_status() {
             echo "  外部: $reality_ext (NAT 映射)"
         fi
         echo "  SNI : $(xmg_state_get PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
-        echo "  path: $(xmg_state_get PROXY_REALITY_PATH "/xhttp")"
-        echo "  mode: $(xmg_state_get PROXY_REALITY_MODE "auto")"
+        echo "  传输: raw (flow: xtls-rprx-vision)"
         echo
         if ! xmg_proxy_reality_link 2>/dev/null; then
             xmg_warn "REALITY 链接不可用：缺少公钥 (pbk)，执行 xmg proxy apply --reality on 自动补全"
@@ -2872,7 +2867,7 @@ _xmg_proxy_port_listen_label() {
 xmg_proxy_print_compact_table() {
     _xmg_proxy_ensure_state_loaded
 
-    local r_on="" r_listen="" r_port="" r_sni="" r_path="" r_ext="" r_st=""
+    local r_on="" r_listen="" r_port="" r_sni="" r_ext="" r_st=""
     local v_on="" v_listen="" v_port="" v_dom="" v_src="" v_path="" v_ext="" v_st=""
     local s_on="" s_listen="" s_port="" s_user="" s_udp="" s_udp_txt="关" s_st=""
     local ss_on="" ss_listen="" ss_port="" ss_ext="" ss_st=""
@@ -2886,7 +2881,6 @@ xmg_proxy_print_compact_table() {
     r_port="$(xmg_state_get PROXY_REALITY_PORT "8443")"
     r_sni="$(xmg_state_get PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
     r_sni="${r_sni%%,*}"
-    r_path="$(xmg_state_get PROXY_REALITY_PATH "/xhttp")"
     r_ext="$(xmg_state_get PROXY_REALITY_EXTERNAL_PORT "")"
     [ -n "$r_ext" ] || r_ext="$g_ext"
 
@@ -2914,8 +2908,8 @@ xmg_proxy_print_compact_table() {
     printf '%s\n' "---------- 节点代理状态概览 ----------"
     if [ "$r_on" = "1" ]; then
         r_st="$(_xmg_proxy_port_listen_label "$r_port")"
-        printf '  %-9s : 已启用 | %s:%s (外:%s) %s | SNI: %s | path: %s\n' \
-            "REALITY" "$r_listen" "$r_port" "${r_ext:--}" "$r_st" "${r_sni:--}" "$r_path"
+        printf '  %-9s : 已启用 | %s:%s (外:%s) %s | SNI: %s | raw+Vision\n' \
+            "REALITY" "$r_listen" "$r_port" "${r_ext:--}" "$r_st" "${r_sni:--}"
     else
         printf '  %-9s : 未启用\n' "REALITY"
     fi
@@ -3509,11 +3503,11 @@ xmg_proxy_reality_wizard() {
     _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
     _xmg_proxy_ensure_state_loaded
 
-    xmg_ui_banner "配置 VLESS + XHTTP + REALITY (免证书)" "自动生成 UUID 与密钥对，3 步快速上线"
+    xmg_ui_banner "配置 VLESS + RAW + REALITY + Vision (免证书)" "自动生成 UUID 与密钥对，3 步快速上线"
     xmg_info "REALITY 无需域名与证书；支持与 VLESS+TLS / SOCKS5 并行共存。"
 
     local cur_listen="" raw_port="" def_port="" r_port=""
-    local def_sni="" r_sni="" r_dest="" r_uuid="" r_path="" r_mode="" r_ext="" r_public=""
+    local def_sni="" r_sni="" r_dest="" r_uuid="" r_ext="" r_public=""
     local pub_edited=0 ext_edited=0
 
     cur_listen="$(xmg_state_get PROXY_REALITY_LISTEN "")"
@@ -3541,8 +3535,6 @@ xmg_proxy_reality_wizard() {
 
     r_uuid="$(xmg_state_get PROXY_REALITY_UUID "")"
     [ -n "$r_uuid" ] || r_uuid="$(xmg_proxy_gen_uuid 2>/dev/null || true)"
-    r_path="$(xmg_state_get PROXY_REALITY_PATH "/xhttp")"
-    r_mode="$(xmg_state_get PROXY_REALITY_MODE "auto")"
     r_ext="$(xmg_state_get PROXY_REALITY_EXTERNAL_PORT "")"
     r_public="$(xmg_state_get PROXY_PUBLIC_HOST "")"
 
@@ -3562,7 +3554,7 @@ xmg_proxy_reality_wizard() {
             return 0
         fi
     else
-        xmg_info "提示: 自动填充 监听=${cur_listen}, path=${r_path}, mode=${r_mode} (切勿把 Cloudflare 小黄云域名写入 PROXY_PUBLIC_HOST 以免污染 REALITY 链接)"
+        xmg_info "提示: 自动填充 监听=${cur_listen}, 传输=raw (flow: xtls-rprx-vision) (切勿把 Cloudflare 小黄云域名写入 PROXY_PUBLIC_HOST 以免污染 REALITY 链接)"
     fi
 
     if ! xmg_ui_confirm "3/3 确认立即应用并启用 REALITY (SNI: $r_sni, 端口: $r_port)?" Y; then
@@ -3576,8 +3568,6 @@ xmg_proxy_reality_wizard() {
         --reality-uuid "$r_uuid"
         --reality-sni "$r_sni"
         --reality-dest "$r_dest"
-        --reality-path "$r_path"
-        --reality-mode "$r_mode"
     )
     [ "$ext_edited" -eq 1 ] && apply_args+=(--reality-external-port "$r_ext")
     [ "$pub_edited" -eq 1 ] && apply_args+=(--public-host "$r_public")
@@ -3843,31 +3833,27 @@ xmg_proxy_edit_reality() {
     _xmg_proxy_load_common_lib >/dev/null 2>&1 || true
     _xmg_proxy_ensure_state_loaded
 
-    local r_port="" r_listen="" r_sni="" r_dest="" r_path="" r_mode="" r_uuid="" r_ext="" r_pub="" r_sid=""
+    local r_port="" r_listen="" r_sni="" r_dest="" r_uuid="" r_ext="" r_pub="" r_sid=""
     local pub_dirty=0 sid_dirty=0 choice=""
     r_port="$(xmg_state_get PROXY_REALITY_PORT "8443")"
     r_listen="$(xmg_state_get PROXY_REALITY_LISTEN "0.0.0.0")"
     r_sni="$(xmg_state_get PROXY_REALITY_SNI "mirrors.ocf.berkeley.edu")"
     r_dest="$(xmg_state_get PROXY_REALITY_DEST "${r_sni%%,*}:443")"
-    r_path="$(xmg_state_get PROXY_REALITY_PATH "/xhttp")"
-    r_mode="$(xmg_state_get PROXY_REALITY_MODE "auto")"
     r_uuid="$(xmg_state_get PROXY_REALITY_UUID "")"
     r_ext="$(xmg_state_get PROXY_REALITY_EXTERNAL_PORT "")"
     r_pub="$(xmg_state_get PROXY_PUBLIC_HOST "")"
     r_sid="$(xmg_state_get PROXY_REALITY_SHORT_ID "")"
 
     while true; do
-        xmg_ui_banner "修改 REALITY 配置" "输入序号修改单项，s 保存应用，d 停用，q 放弃"
+        xmg_ui_banner "修改 REALITY (RAW + Vision) 配置" "输入序号修改单项，s 保存应用，d 停用，q 放弃"
         printf ' 1) 监听端口      : %s\n' "$r_port"
         printf ' 2) 监听地址      : %s\n' "$r_listen"
         printf ' 3) 伪装域名(SNI) : %s  [进入换域名面板]\n' "$r_sni"
         printf ' 4) 回落目标(dest): %s\n' "$r_dest"
-        printf ' 5) 传输路径(path): %s\n' "$r_path"
-        printf ' 6) 传输模式(mode): %s\n' "$r_mode"
-        printf ' 7) UUID          : %s  (输入 new 自动重生成)\n' "${r_uuid:-(自动生成)}"
-        printf ' 8) NAT 外部端口  : %s\n' "${r_ext:-(未设置)}"
-        printf ' 9) 公网地址      : %s\n' "${r_pub:-(自动探测)}"
-        printf '10) shortId       : %s\n' "${r_sid:-(未启用)}"
+        printf ' 5) UUID          : %s  (输入 new 自动重生成)\n' "${r_uuid:-(自动生成)}"
+        printf ' 6) NAT 外部端口  : %s\n' "${r_ext:-(未设置)}"
+        printf ' 7) 公网地址      : %s\n' "${r_pub:-(自动探测)}"
+        printf ' 8) shortId       : %s\n' "${r_sid:-(未启用)}"
         echo "[s] 保存并应用变更   [d] 停用此协议   [0/q] 返回不保存"
         echo
         printf '请选择: '
@@ -3896,12 +3882,6 @@ xmg_proxy_edit_reality() {
                 xmg_ui_prompt_input r_dest "回落目标 dest (host:port)" "$r_dest" 0 || true
                 ;;
             5)
-                xmg_ui_prompt_input r_path "传输路径 path (以 / 开头)" "$r_path" 0 || true
-                ;;
-            6)
-                xmg_ui_prompt_input r_mode "传输模式 (auto/packet-up/stream-up/stream-one)" "$r_mode" 0 || true
-                ;;
-            7)
                 local tmp_uuid=""
                 if xmg_ui_prompt_input tmp_uuid "UUID (输入 new 自动重生成)" "$r_uuid" 0; then
                     if [ "$tmp_uuid" = "new" ] || [ "$tmp_uuid" = "NEW" ]; then
@@ -3911,16 +3891,16 @@ xmg_proxy_edit_reality() {
                     fi
                 fi
                 ;;
-            8)
+            6)
                 xmg_ui_prompt_input r_ext "NAT 外部映射端口 (输入 - 清空)" "$r_ext" 1 || true
                 ;;
-            9)
+            7)
                 xmg_warn "提示: PROXY_PUBLIC_HOST 供 REALITY/直连节点使用；若 VLESS 走了 Cloudflare CDN，切勿填入套了小黄云的 CDN 域名！"
                 if xmg_ui_prompt_input r_pub "公网直连地址 (IP或直连域名, 输入 - 清空)" "$r_pub" 1; then
                     pub_dirty=1
                 fi
                 ;;
-            10)
+            8)
                 if xmg_ui_prompt_input r_sid "shortId (2-16位偶数十六进制, 输入 - 清空)" "$r_sid" 1; then
                     sid_dirty=1
                 fi
@@ -3932,8 +3912,6 @@ xmg_proxy_edit_reality() {
                     --reality-listen "$r_listen"
                     --reality-sni "$r_sni"
                     --reality-dest "$r_dest"
-                    --reality-path "$r_path"
-                    --reality-mode "$r_mode"
                     --reality-uuid "$r_uuid"
                     --reality-external-port "$r_ext"
                 )
@@ -3950,7 +3928,7 @@ xmg_proxy_edit_reality() {
                 _xmg_proxy_pause
                 ;;
             d|D)
-                if xmg_ui_confirm "确认停用 VLESS + XHTTP + REALITY (保留其余并行协议)?" N; then
+                if xmg_ui_confirm "确认停用 VLESS + RAW + REALITY + Vision (保留其余并行协议)?" N; then
                     if xmg_proxy_disable reality; then
                         _xmg_proxy_pause
                         return 0
@@ -4273,7 +4251,7 @@ xmg_proxy_advanced_menu() {
         echo
         echo "1. 停用 SOCKS5 代理"
         echo "2. 停用 VLESS + XHTTP + TLS"
-        echo "3. 停用 VLESS + XHTTP + REALITY"
+        echo "3. 停用 VLESS + RAW + REALITY + Vision"
         echo "4. 生成 / 重置 REALITY 密钥对"
         echo "5. 导出当前配置状态到 state.export.env (含明文密码, 权限 600)"
         echo "6. 停用 Shadowsocks 2022"

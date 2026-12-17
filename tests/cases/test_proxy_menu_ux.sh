@@ -211,7 +211,7 @@ t_equals "并行 SOCKS5 端口 1080 完整保留" "$(xmg_state_get PROXY_SOCKS_P
 t_equals "并行 SOCKS5 密码完整保留" "$(xmg_state_get PROXY_SOCKS_PASS)" "supersecretpass"
 
 # 清除 REALITY 外部端口不影响 VLESS 外部端口
-xmg_proxy_edit_reality <<< $'8\n-\ns\n' >/dev/null 2>&1
+xmg_proxy_edit_reality <<< $'6\n-\ns\n' >/dev/null 2>&1
 t_equals "edit_reality 输入 - 可清空 REALITY 外部端口" "$(xmg_state_get PROXY_REALITY_EXTERNAL_PORT)" ""
 t_equals "清空 REALITY 外部端口不影响 VLESS 外部端口" "$(xmg_state_get PROXY_VLESS_EXTERNAL_PORT)" "20001"
 

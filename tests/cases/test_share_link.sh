@@ -126,13 +126,11 @@ _SSLINK="$(xmg_proxy_ss2022_link 2>/dev/null)"
 t_contains "SS2022 链接包含协议、NAT 端口和公网地址" "$_SSLINK" "ss://" "@203.0.113.7:20002#XMG-SS2022"
 t_not_contains "SS2022 URI 不泄漏明文密钥" "$_SSLINK" "MDEyMzQ1Njc4OWFiY2RlZg=="
 
-# --- 3. VLESS + XHTTP + REALITY 链接 ---
+# --- 3. VLESS + RAW + REALITY + Vision 链接 ---
 cat > "$XMG_STATE_FILE" <<'EOF'
 PROXY_REALITY_ENABLED=1
 PROXY_REALITY_PORT=8443
 PROXY_REALITY_UUID=11111111-2222-3333-4444-555555555555
-PROXY_REALITY_PATH=/r p
-PROXY_REALITY_MODE=packet-up
 PROXY_REALITY_SNI=www.microsoft.com,www.bing.com
 PROXY_REALITY_SHORT_ID=ab12
 PROXY_REALITY_PRIVATE_KEY=TESTKEY
@@ -146,13 +144,14 @@ _xmg_proxy_server_host() { printf '203.0.113.9'; }
 
 _RLINK="$(xmg_proxy_reality_link 2>/dev/null | grep '^vless://' || true)"
 t_contains "REALITY 链接使用外部映射端口" "$_RLINK" "@203.0.113.9:20002?"
+t_contains "REALITY 声明 Vision flow" "$_RLINK" "flow=xtls-rprx-vision"
 t_contains "REALITY 安全类型" "$_RLINK" "security=reality"
 t_contains "REALITY 携带公钥参数" "$_RLINK" "pbk=HZhx5Hg7Zgv2lLe8Ivr3nC8v1FqPHvdKCmUIYcMli8I"
 t_contains "REALITY 携带 shortId" "$_RLINK" "sid=ab12"
 t_contains "REALITY 携带 spiderX" "$_RLINK" "spx=%2F"
-t_contains "REALITY 声明 XHTTP" "$_RLINK" "type=xhttp"
-t_contains "REALITY 路径编码" "$_RLINK" "path=%2Fr%20p"
-t_contains "REALITY 模式透传" "$_RLINK" "mode=packet-up"
+t_contains "REALITY 声明 TCP/RAW 传输" "$_RLINK" "type=tcp"
+t_contains "REALITY 声明 headerType=none" "$_RLINK" "headerType=none"
+t_not_contains "REALITY 链接不得再声明 type=xhttp" "$_RLINK" "type=xhttp"
 t_contains "多 serverNames 时客户端只取第一个 SNI" "$_RLINK" "sni=www.microsoft.com&fp"
 t_not_contains "链接不携带 serverNames 列表" "$_RLINK" "www.bing.com"
 
@@ -166,8 +165,6 @@ cat > "$XMG_STATE_FILE" <<'EOF'
 PROXY_REALITY_ENABLED=1
 PROXY_REALITY_PORT=8443
 PROXY_REALITY_UUID=11111111-2222-3333-4444-555555555555
-PROXY_REALITY_PATH=/xhttp
-PROXY_REALITY_MODE=auto
 PROXY_REALITY_SNI=www.microsoft.com,www.bing.com
 EOF
 xmg_state_load
@@ -181,8 +178,6 @@ cat > "$XMG_STATE_FILE" <<'EOF'
 PROXY_REALITY_ENABLED=0
 PROXY_REALITY_PORT=8443
 PROXY_REALITY_UUID=11111111-2222-3333-4444-555555555555
-PROXY_REALITY_PATH=/xhttp
-PROXY_REALITY_MODE=auto
 PROXY_REALITY_SNI=www.microsoft.com
 PROXY_REALITY_PUBLIC_KEY=HZhx5Hg7Zgv2lLe8Ivr3nC8v1FqPHvdKCmUIYcMli8I
 EOF

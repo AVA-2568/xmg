@@ -78,6 +78,9 @@ xmg_proxy_apply >/dev/null 2>&1
 t_equals "升级无参 proxy apply 保持老节点空 shortId 不变" "$(xmg_state_get PROXY_REALITY_SHORT_ID)" ""
 t_equals "升级无参 proxy apply 保持老节点 SNI 不变" "$(xmg_state_get PROXY_REALITY_SNI)" "ftp.jaist.ac.jp"
 t_contains "渲染后的 config.json 保留空 shortIds" "$(cat "$XMG_XRAY_CONFIG")" '""'
+t_contains "升级重渲染 REALITY 切为 RAW" "$(cat "$XMG_XRAY_CONFIG")" '"network": "raw"'
+t_contains "升级重渲染 REALITY 启用 Vision" "$(cat "$XMG_XRAY_CONFIG")" '"flow": "xtls-rprx-vision"'
+t_not_contains "升级重渲染 REALITY 不含 xhttpSettings" "$(cat "$XMG_XRAY_CONFIG")" '"xhttpSettings"'
 
 # 2. 首次新开 REALITY（从 0 -> 1）未传 shortId 时仍自动生成随机 shortId
 xmg_state_set PROXY_REALITY_ENABLED 0 >/dev/null 2>&1
