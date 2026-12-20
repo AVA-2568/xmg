@@ -52,7 +52,8 @@ xmg_state_init
 # 1. WARP 相关状态键支持：默认值、写入、读取与校验
 # ============================================================================
 t_equals "WARP_ENABLED 默认值为 0" "$(xmg_state_get WARP_ENABLED)" "0"
-t_equals "WARP_MODE 默认值为 global" "$(xmg_state_get WARP_MODE)" "global"
+t_equals "WARP_STACK 默认值为 dual" "$(xmg_state_get WARP_STACK)" "dual"
+t_equals "XRAY_GEO_ENABLED 默认值为 1" "$(xmg_state_get XRAY_GEO_ENABLED)" "1"
 t_equals "WARP_ENDPOINT 默认为空" "$(xmg_state_get WARP_ENDPOINT)" ""
 t_equals "WARP_PRIVATE_KEY 默认为空" "$(xmg_state_get WARP_PRIVATE_KEY)" ""
 t_equals "WARP_PUBLIC_KEY 默认为空" "$(xmg_state_get WARP_PUBLIC_KEY)" ""
@@ -62,7 +63,7 @@ t_equals "WARP_RESERVED 默认为空" "$(xmg_state_get WARP_RESERVED)" ""
 
 # 写入合法 WARP 字段
 xmg_state_set WARP_ENABLED 1
-xmg_state_set WARP_MODE routing
+xmg_state_set WARP_STACK ipv4
 xmg_state_set WARP_ENDPOINT "162.159.192.1:2408"
 xmg_state_set WARP_PRIVATE_KEY "priv_test_key_sample"
 xmg_state_set WARP_PUBLIC_KEY "pub_test_key_sample"
@@ -71,7 +72,7 @@ xmg_state_set WARP_IPV6 "2606:4700:110:8f6a::"
 xmg_state_set WARP_RESERVED "[230, 19, 10]"
 
 t_equals "WARP_ENABLED 写入成功" "$(xmg_state_get WARP_ENABLED)" "1"
-t_equals "WARP_MODE 写入成功" "$(xmg_state_get WARP_MODE)" "routing"
+t_equals "WARP_STACK 写入成功" "$(xmg_state_get WARP_STACK)" "ipv4"
 t_equals "WARP_ENDPOINT 写入成功" "$(xmg_state_get WARP_ENDPOINT)" "162.159.192.1:2408"
 t_equals "WARP_PRIVATE_KEY 写入成功" "$(xmg_state_get WARP_PRIVATE_KEY)" "priv_test_key_sample"
 t_equals "WARP_PUBLIC_KEY 写入成功" "$(xmg_state_get WARP_PUBLIC_KEY)" "pub_test_key_sample"
@@ -81,10 +82,10 @@ t_equals "WARP_RESERVED 写入成功" "$(xmg_state_get WARP_RESERVED)" "[230, 19
 
 t_assert "合法 WARP 字段校验通过" xmg_state_validate
 
-# 校验拦截：非法 WARP_MODE
-xmg_state_stage WARP_MODE "unsupported_mode"
+# 校验拦截：非法 WARP_STACK
+xmg_state_stage WARP_STACK "unsupported_stack"
 xmg_state_validate 2>/dev/null
-t_equals "非法 WARP_MODE 校验拦截 (返回 2)" "$?" "2"
+t_equals "非法 WARP_STACK 校验拦截 (返回 2)" "$?" "2"
 xmg_state_stage_clear
 
 # 校验拦截：非法 WARP_ENDPOINT (无端口)
@@ -95,7 +96,7 @@ xmg_state_stage_clear
 
 # 重置 WARP 状态
 xmg_state_set WARP_ENABLED 0
-xmg_state_set WARP_MODE global
+xmg_state_set WARP_STACK dual
 xmg_state_set WARP_ENDPOINT ""
 xmg_state_set WARP_PRIVATE_KEY ""
 xmg_state_set WARP_PUBLIC_KEY ""

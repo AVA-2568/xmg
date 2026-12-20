@@ -320,12 +320,11 @@ FIRST_TAG="$(echo "$GLOBAL_CFG" | grep -A 2 '"outbounds":' | grep '"tag"' | head
 t_equals "全局模式下 warp-out 为首位出站 (默认公网出站)" "$FIRST_TAG" "warp-out"
 t_contains "原有 direct 出站依旧保留在后" "$GLOBAL_CFG" '"tag": "direct"'
 
-# 16. 分流模式 (routing) 专项测试
-t_assert "启用 WARP 分流模式执行成功" xmg_warp_enable "routing"
-ROUTING_CFG="$(cat "$EXIST_CFG")"
-t_contains "分流模式下包含 OpenAI 分流" "$ROUTING_CFG" "domain:openai.com"
-t_contains "分流模式下包含 Netflix 分流" "$ROUTING_CFG" "domain:netflix.com"
-t_contains "原有广告拦截路由规则完整保留" "$ROUTING_CFG" "geosite:category-ads-all"
+# 16. 分流模式 (routing) 已从 WARP 移除，并迁入 Xray GEO
+_rt_rc=0
+xmg_warp_enable "routing" >/dev/null 2>&1 || _rt_rc=$?
+t_equals "WARP routing 模式被拒绝 (返回 2)" "$_rt_rc" "2"
+t_contains "原有广告拦截路由规则完整保留" "$(cat "$EXIST_CFG")" "geosite:category-ads-all"
 
 # 17. 验证备份机制: 修改前生成了备份
 BAK_COUNT="$(ls -1 "$XMG_BACKUP_DIR"/*.bak.* 2>/dev/null | wc -l)"
@@ -351,50 +350,10 @@ t_contains "停用后原有 direct 出站依然完好" "$REVERTED_CFG" '"tag": "
 t_contains "停用后原有广告拦截规则依然完好" "$REVERTED_CFG" "geosite:category-ads-all"
 
 
-# 20. 地理数据分档与降级（WARP 分流）
-FAKE_ASSET="$XMG_TMP/geo_asset"
-mkdir -p "$FAKE_ASSET"
-head -c 1200000 /dev/zero > "$FAKE_ASSET/geosite.dat"
-OLD_GEOSITE="${XMG_WARP_GEOSITE_FILE:-}"
-XMG_WARP_GEOSITE_FILE="$FAKE_ASSET/geosite.dat"
-
-t_equals "off 档不引用任何 geosite 标签" "$(xmg_warp_routing_domains off | grep -c '^geosite:')" "0"
-t_equals "slim 档追加 4 个 geosite 标签" "$(xmg_warp_routing_domains slim | grep -c '^geosite:')" "4"
-t_equals "std 档追加 9 个 geosite 标签" "$(xmg_warp_routing_domains std | grep -c '^geosite:')" "9"
-t_equals "full 档追加 13 个 geosite 标签" "$(xmg_warp_routing_domains full | grep -c '^geosite:')" "13"
-t_contains "slim 标签包含 openai" "$(xmg_warp_routing_domains slim)" "geosite:openai"
-t_contains "full 标签包含 github" "$(xmg_warp_routing_domains full)" "geosite:github"
-t_assert "硬编码核心域名始终保留" test "$(xmg_warp_routing_domains off | grep -c '^domain:openai.com$')" -eq 1
-
-XMG_WARP_GEOSITE_FILE="$FAKE_ASSET/missing.dat"
-t_equals "dat 缺失时 slim 自动回退纯硬编码" "$(xmg_warp_routing_domains slim | grep -c '^geosite:')" "0"
-XMG_WARP_GEOSITE_FILE="$OLD_GEOSITE"
-
-# 体积不足 1MB 视为损坏（404 页面/半包）
-mkdir -p "$FAKE_ASSET/bad"
-printf 'not a dat' > "$FAKE_ASSET/bad/geosite.dat"
-XMG_WARP_GEOSITE_FILE="$FAKE_ASSET/bad/geosite.dat"
-t_equals "损坏的 dat 被判为不可用" "$(xmg_warp_routing_domains slim | grep -c '^geosite:')" "0"
-XMG_WARP_GEOSITE_FILE="$OLD_GEOSITE"
-
-# 分档判定：极低内存必须 off，绝不加载 dat
-t_equals "80MB 机型自动选 off" "$(MOCK_MEM_TOTAL_MB=80 XMG_CGROUP_CPU_MAX=/nonexistent xmg_warp_geo_auto_mode)" "off"
-t_equals "215MB 机型自动选 slim" "$(MOCK_MEM_TOTAL_MB=215 XMG_CGROUP_CPU_MAX=/nonexistent MOCK_CPU_CORES=8 xmg_warp_geo_auto_mode)" "slim"
-printf '20000 100000\n' > "$XMG_TMP/cpu02.max"
-t_equals "1024MB + 0.2C 自动降到 slim" "$(MOCK_MEM_TOTAL_MB=1024 XMG_CGROUP_CPU_MAX="$XMG_TMP/cpu02.max" xmg_warp_geo_auto_mode)" "slim"
-t_equals "4096MB + 1C 自动选 full" "$(MOCK_MEM_TOTAL_MB=4096 XMG_CGROUP_CPU_MAX=/nonexistent MOCK_CPU_CORES=8 xmg_warp_geo_auto_mode)" "full"
-t_equals "非法档位回落 off" "$(xmg_warp_geo_mode_resolve bogus)" "off"
-
-# 21. 协议族兜底（隧道单栈 + 宿主有另一族时，另一族目标回退直连）
-t_equals "隧道双栈判定" "$(_xmg_warp_tunnel_family "172.16.0.2" "fd01::1")" "dual"
-t_equals "隧道仅 IPv4 判定" "$(_xmg_warp_tunnel_family "172.16.0.2" "")" "v4"
-t_equals "隧道仅 IPv6 判定" "$(_xmg_warp_tunnel_family "" "fd01::1")" "v6"
-t_equals "v4 隧道承载 CIDR" "$(_xmg_warp_tunnel_cidr v4)" "0.0.0.0/0"
-t_equals "v6 隧道承载 CIDR" "$(_xmg_warp_tunnel_cidr v6)" "::/0"
-t_assert "双栈宿主 + v4 隧道需要兜底" _xmg_warp_family_fallback v4 1 1
-t_assert "单栈宿主 + v4 隧道不需要兜底" "! _xmg_warp_family_fallback v4 1 0"
-t_assert "单栈宿主 + v6 隧道不需要兜底" "! _xmg_warp_family_fallback v6 0 1"
-t_assert "双栈隧道不需要兜底" "! _xmg_warp_family_fallback dual 1 1"
+# 20. Xray GEO 独立边界确认：WARP 模块不再导出旧分流函数
+t_equals "warp.sh 不再导出 xmg_warp_geo_cmd" "$(declare -F xmg_warp_geo_cmd >/dev/null 2>&1 && echo YES || echo NO)" "NO"
+t_equals "warp.sh 不再导出 xmg_warp_geo_menu" "$(declare -F xmg_warp_geo_menu >/dev/null 2>&1 && echo YES || echo NO)" "NO"
+t_equals "render.sh 不再导出 xmg_warp_routing_domains" "$(declare -F xmg_warp_routing_domains >/dev/null 2>&1 && echo YES || echo NO)" "NO"
 
 # 22. 网络栈感知与 curl 协议族参数检测测试
 export XMG_MOCK_WARP_STACK="ipv6_only"
@@ -617,7 +576,7 @@ _wd_rollback_out="$(
     source "$XMG_LIB_DIR/warp.sh"
     xmg_state_init >/dev/null
     xmg_state_set WARP_ENABLED 1
-    xmg_state_set WARP_MODE global
+    xmg_state_set WARP_STACK dual
     xmg_state_set WARP_PRIVATE_KEY "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
     xmg_state_set WARP_PUBLIC_KEY "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
     xmg_state_set WARP_IPV4 "172.16.0.2"
@@ -625,7 +584,7 @@ _wd_rollback_out="$(
     cat > "$XMG_XRAY_CONFIG" <<'EOF_DISABLE_ROLLBACK_CFG'
 {"inbounds":[],"outbounds":[{"protocol":"wireguard","tag":"warp-out","settings":{}},{"protocol":"freedom","tag":"direct","settings":{}}]}
 EOF_DISABLE_ROLLBACK_CFG
-    printf 'WARP_ENABLED=1\nWARP_MODE=global\n' > "$XMG_WARP_ENV_FILE"
+    printf 'WARP_ENABLED=1\nWARP_STACK=dual\n' > "$XMG_WARP_ENV_FILE"
     _xmg_warp_can_manage_service() { return 0; }
     _warp_can_manage_service() { return 0; }
     _XMG_DISABLE_RESTART_CALLS=0

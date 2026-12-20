@@ -223,6 +223,10 @@ xmg_xray_gogc() {
 }
 
 # ===== 生成 drop-in 覆盖内容 =====
+xmg_xray_geo_dir() {
+    printf '%s' "${XMG_XRAY_ASSET_DIR:-${XMG_CORE_GEODATA_DIR:-/usr/local/share/xray}}"
+}
+
 xmg_xray_generate_dropin_content() {
     local cfg="${1:-${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}}"
     local xray_bin=""
@@ -237,10 +241,13 @@ xmg_xray_generate_dropin_content() {
     fi
     [ -n "$xray_bin" ] && [ -x "$xray_bin" ] || xray_bin="/usr/local/bin/xray"
 
-    local memlimit="" gogc="" procs=""
+    local memlimit="" gogc="" procs="" asset_dir=""
     memlimit="$(xmg_xray_gomemlimit)"
     gogc="$(xmg_xray_gogc)"
     procs="$(xmg_xray_gomaxprocs)"
+    asset_dir="$(xmg_xray_geo_dir)"
+    asset_dir="${asset_dir//\\/\\\\}"
+    asset_dir="${asset_dir//\"/\\\"}"
 
     cat <<EOF
 # XMG 管理的 drop-in 覆盖文件
@@ -252,6 +259,7 @@ LimitNOFILE=$(xmg_xray_nofile)
 Environment="GOMEMLIMIT=$memlimit"
 Environment="GODEBUG=madvdontneed=1"
 Environment="GOMAXPROCS=$procs"
+Environment="XRAY_LOCATION_ASSET=$asset_dir"
 EOF
     [ -n "$gogc" ] && printf 'Environment="GOGC=%s"\n' "$gogc"
     cat <<EOF
@@ -288,13 +296,17 @@ description="Xray Service"
 OPENRC_EOF
 
     # Go 运行时内存抑制：与 systemd 环境下的 drop-in 保持同一套取值
-    local memlimit="" gogc="" procs=""
+    local memlimit="" gogc="" procs="" asset_dir=""
     memlimit="$(xmg_xray_gomemlimit)"
     gogc="$(xmg_xray_gogc)"
     procs="$(xmg_xray_gomaxprocs)"
+    asset_dir="$(xmg_xray_geo_dir)"
+    asset_dir="${asset_dir//\\/\\\\}"
+    asset_dir="${asset_dir//\"/\\\"}"
     printf 'export GOMEMLIMIT=%s\n' "$memlimit"
     printf 'export GODEBUG=madvdontneed=1\n'
     printf 'export GOMAXPROCS=%s\n' "$procs"
+    printf 'export XRAY_LOCATION_ASSET="%s"\n' "$asset_dir"
     [ -n "$gogc" ] && printf 'export GOGC=%s\n' "$gogc"
     printf '\n'
 
@@ -715,15 +727,16 @@ xmg_xray_uninstall() {
 # ===== 配置管理 =====
 
 xmg_xray_validate_config() {
-    local xray_bin=""
+    local xray_bin="" asset_dir=""
 
     xray_bin="$(xmg_xray_get_bin)" || {
         xmg_error "xray 命令不存在，无法校验配置"
         return 1
     }
+    asset_dir="$(xmg_xray_geo_dir)"
 
     if [ -f "$XMG_XRAY_CONFIG" ]; then
-        "$xray_bin" run -test -c "$XMG_XRAY_CONFIG" || return 1
+        XRAY_LOCATION_ASSET="$asset_dir" "$xray_bin" run -test -c "$XMG_XRAY_CONFIG" || return 1
     else
         xmg_error "未找到 Xray 配置: $XMG_XRAY_CONFIG"
         return 1
@@ -932,8 +945,517 @@ xmg_xray_diag() {
     fi
 
     echo
+    echo "[GEO 分流与资产]"
+    local _gd="" _gs="" _gi=""
+    _gd="$(xmg_xray_geo_dir)"
+    _gs="${XMG_XRAY_GEOSITE_FILE:-$_gd/geosite.dat}"
+    _gi="${XMG_XRAY_GEOIP_FILE:-$_gd/geoip.dat}"
+    echo "XRAY_LOCATION_ASSET=$_gd"
+    echo "XRAY_GEO_ENABLED=$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)"
+    echo "geosite.dat: $(if _xmg_xray_geo_has_geosite; then printf '就绪 (%s bytes)' "$(_xmg_xray_geo_size "$_gs")"; else echo '缺失或过小'; fi) ($_gs)"
+    echo "geoip.dat  : $(if _xmg_xray_geo_has_geoip; then printf '就绪 (%s bytes)' "$(_xmg_xray_geo_size "$_gi")"; else echo '缺失或过小'; fi) ($_gi)"
+
+    echo
     echo "[最近日志]"
     xmg_svc_logs "$XMG_XRAY_SERVICE" 50 || true
+}
+
+# ===== Xray 服务端 GEO 分流管理（独立于 WARP） =====
+XMG_XRAY_GEO_BASE_URL="${XMG_XRAY_GEO_BASE_URL:-https://github.com/XTLS/Xray-rules-dat/releases/latest/download}"
+
+_xmg_xray_geo_size() {
+    local f="${1:-}" sz=0
+    [ -f "$f" ] || { printf '0'; return 0; }
+    sz="$(wc -c < "$f" 2>/dev/null || printf '0')"
+    sz="${sz//[[:space:]]/}"
+    [[ "$sz" =~ ^[0-9]+$ ]] || sz=0
+    printf '%s' "$sz"
+}
+
+_xmg_xray_geo_has_geosite() {
+    local f="${XMG_XRAY_GEOSITE_FILE:-$(xmg_xray_geo_dir)/geosite.dat}"
+    local min_b="${XMG_XRAY_GEOSITE_MIN_BYTES:-65536}"
+    [ -r "$f" ] && [ "$(_xmg_xray_geo_size "$f")" -ge "$min_b" ]
+}
+
+_xmg_xray_geo_has_geoip() {
+    local f="${XMG_XRAY_GEOIP_FILE:-$(xmg_xray_geo_dir)/geoip.dat}"
+    local min_b="${XMG_XRAY_GEOIP_MIN_BYTES:-32768}"
+    [ -r "$f" ] && [ "$(_xmg_xray_geo_size "$f")" -ge "$min_b" ]
+}
+
+_xmg_xray_geo_sha256() {
+    local f="${1:-}" out=""
+    [ -f "$f" ] || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        out="$(sha256sum -- "$f" 2>/dev/null || true)"
+    elif command -v shasum >/dev/null 2>&1; then
+        out="$(shasum -a 256 -- "$f" 2>/dev/null || true)"
+    else
+        return 1
+    fi
+    out="${out%% *}"
+    [[ "$out" =~ ^[0-9A-Fa-f]{64}$ ]] || return 1
+    printf '%s' "${out,,}"
+}
+
+_xmg_xray_geo_fetch() {
+    local url="${1:-}" out="${2:-}"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 10 --max-time 60 -o "$out" "$url" 2>/dev/null
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 15 --tries=2 -O "$out" "$url" 2>/dev/null
+    else
+        return 1
+    fi
+}
+
+_xmg_xray_geo_download_one() {
+    local name="${1:-}" stage_dir="${2:-}" min_b="${3:-32768}"
+    local gz_url="${XMG_XRAY_GEO_BASE_URL}/${name}.gz"
+    local sum_url="${XMG_XRAY_GEO_BASE_URL}/${name}.gz.sha256sum"
+    local gz_f="$stage_dir/${name}.gz"
+    local sum_f="$stage_dir/${name}.gz.sha256sum"
+    local out_f="$stage_dir/${name}"
+
+    if ! _xmg_xray_geo_fetch "$gz_url" "$gz_f"; then
+        xmg_error "下载 ${name}.gz 失败: $gz_url"
+        return 1
+    fi
+    if ! _xmg_xray_geo_fetch "$sum_url" "$sum_f"; then
+        xmg_error "下载 ${name}.gz.sha256sum 失败: $sum_url"
+        return 1
+    fi
+    local expect="" actual=""
+    read -r expect _ < "$sum_f" 2>/dev/null || true
+    expect="${expect%$'\r'}"
+    expect="${expect,,}"
+    if ! [[ "$expect" =~ ^[0-9a-f]{64}$ ]]; then
+        xmg_error "${name}.gz.sha256sum 格式非法"
+        return 1
+    fi
+    actual="$(_xmg_xray_geo_sha256 "$gz_f" 2>/dev/null || true)"
+    if [ -z "$actual" ] || [ "$actual" != "$expect" ]; then
+        xmg_error "${name}.gz SHA-256 校验失败 (expect=$expect actual=${actual:-none})"
+        return 1
+    fi
+    if command -v gzip >/dev/null 2>&1; then
+        if ! gzip -dc "$gz_f" > "$out_f" 2>/dev/null; then
+            xmg_error "解压 ${name}.gz 失败"
+            return 1
+        fi
+    else
+        xmg_error "系统缺少 gzip，无法解压 ${name}.gz"
+        return 1
+    fi
+    local sz=0
+    sz="$(_xmg_xray_geo_size "$out_f")"
+    if [ "$sz" -lt "$min_b" ]; then
+        xmg_error "${name} 解压后体积异常 ($sz < $min_b bytes)"
+        return 1
+    fi
+    return 0
+}
+
+xmg_xray_geo_update() {
+    local asset_dir="" stage_dir="" bak_dir="" need_site=1 need_ip=1
+    asset_dir="$(xmg_xray_geo_dir)"
+    stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/xmg-geo-dl.XXXXXX")" || {
+        xmg_error "无法创建 GEO 下载临时目录"
+        return 1
+    }
+    bak_dir="$(mktemp -d "${TMPDIR:-/tmp}/xmg-geo-bak.XXXXXX")" || {
+        rm -rf -- "$stage_dir"
+        xmg_error "无法创建 GEO 备份临时目录"
+        return 1
+    }
+
+    local min_site="${XMG_XRAY_GEOSITE_MIN_BYTES:-65536}"
+    local min_ip="${XMG_XRAY_GEOIP_MIN_BYTES:-32768}"
+    local rc=0
+
+    xmg_info "正在从官方源下载并校验 GEO 数据 (geosite.dat + geoip.dat)..."
+    if [ "$need_site" -eq 1 ]; then
+        _xmg_xray_geo_download_one "geosite.dat" "$stage_dir" "$min_site" || rc=1
+    fi
+    if [ "$rc" -eq 0 ] && [ "$need_ip" -eq 1 ]; then
+        _xmg_xray_geo_download_one "geoip.dat" "$stage_dir" "$min_ip" || rc=1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        rm -rf -- "$stage_dir" "$bak_dir"
+        return 1
+    fi
+
+    mkdir -p "$asset_dir" || {
+        rm -rf -- "$stage_dir" "$bak_dir"
+        xmg_error "无法创建资产目录: $asset_dir"
+        return 1
+    }
+
+    local site_dst="${XMG_XRAY_GEOSITE_FILE:-$asset_dir/geosite.dat}"
+    local ip_dst="${XMG_XRAY_GEOIP_FILE:-$asset_dir/geoip.dat}"
+    local had_site=0 had_ip=0
+    if [ -f "$site_dst" ]; then cp -p -- "$site_dst" "$bak_dir/geosite.dat" && had_site=1; fi
+    if [ -f "$ip_dst" ]; then cp -p -- "$ip_dst" "$bak_dir/geoip.dat" && had_ip=1; fi
+
+    local site_tmp="" ip_tmp=""
+    site_tmp="$(mktemp "${site_dst}.tmp.XXXXXX")" && cp -f -- "$stage_dir/geosite.dat" "$site_tmp" && chmod 644 "$site_tmp" && mv -f -- "$site_tmp" "$site_dst" || rc=1
+    if [ "$rc" -eq 0 ]; then
+        ip_tmp="$(mktemp "${ip_dst}.tmp.XXXXXX")" && cp -f -- "$stage_dir/geoip.dat" "$ip_tmp" && chmod 644 "$ip_tmp" && mv -f -- "$ip_tmp" "$ip_dst" || rc=1
+    fi
+
+    if [ "$rc" -ne 0 ]; then
+        [ -n "$site_tmp" ] && rm -f -- "$site_tmp" 2>/dev/null || true
+        [ -n "$ip_tmp" ] && rm -f -- "$ip_tmp" 2>/dev/null || true
+        [ "$had_site" -eq 1 ] && cp -p -- "$bak_dir/geosite.dat" "$site_dst" 2>/dev/null || true
+        [ "$had_ip" -eq 1 ] && cp -p -- "$bak_dir/geoip.dat" "$ip_dst" 2>/dev/null || true
+        rm -rf -- "$stage_dir" "$bak_dir"
+        xmg_error "原子替换 GEO 数据失败，已回滚旧文件"
+        return 1
+    fi
+
+    # 若存在活跃配置且安装了 xray，则在新 XRAY_LOCATION_ASSET 下执行校验，失败立即回滚
+    local xray_bin=""
+    xray_bin="$(xmg_xray_get_bin 2>/dev/null || true)"
+    if [ -f "$XMG_XRAY_CONFIG" ] && [ -n "$xray_bin" ] && [ -x "$xray_bin" ] && { [ "${XMG_TEST_MODE:-0}" != "1" ] || [ "${XMG_XRAY_GEO_VALIDATE:-0}" = "1" ]; }; then
+        if ! XRAY_LOCATION_ASSET="$asset_dir" "$xray_bin" run -test -format json -c "$XMG_XRAY_CONFIG" >/dev/null 2>&1; then
+            xmg_error "新 GEO 数据未能通过 Xray 配置校验，正在回滚旧文件..."
+            if [ "$had_site" -eq 1 ]; then cp -p -- "$bak_dir/geosite.dat" "$site_dst" 2>/dev/null || true; else rm -f -- "$site_dst" 2>/dev/null || true; fi
+            if [ "$had_ip" -eq 1 ]; then cp -p -- "$bak_dir/geoip.dat" "$ip_dst" 2>/dev/null || true; else rm -f -- "$ip_dst" 2>/dev/null || true; fi
+            rm -rf -- "$stage_dir" "$bak_dir"
+            return 1
+        fi
+    fi
+
+    rm -rf -- "$stage_dir" "$bak_dir"
+    xmg_info "GEO 数据已更新: geosite.dat ($(_xmg_xray_geo_size "$site_dst") B), geoip.dat ($(_xmg_xray_geo_size "$ip_dst") B)"
+
+    if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] \
+        && [ "$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)" = "1" ] \
+        && xmg_svc_supported && xmg_svc_is_active "$XMG_XRAY_SERVICE" >/dev/null 2>&1; then
+        xmg_xray_restart_hard || xmg_warn "GEO 数据已更新，但 Xray 重启失败，请手动执行 xmg xray restart"
+    fi
+    return 0
+}
+
+_xmg_xray_geo_has_managed_inbound() {
+    [ "$(xmg_state_get PROXY_SOCKS_ENABLED 0 2>/dev/null || echo 0)" = "1" ] && return 0
+    [ "$(xmg_state_get PROXY_VLESS_ENABLED 0 2>/dev/null || echo 0)" = "1" ] && return 0
+    [ "$(xmg_state_get PROXY_REALITY_ENABLED 0 2>/dev/null || echo 0)" = "1" ] && return 0
+    [ "$(xmg_state_get PROXY_SS2022_ENABLED 0 2>/dev/null || echo 0)" = "1" ] && return 0
+    return 1
+}
+
+_xmg_xray_geo_norm_flag() {
+    case "${1:-}" in
+        1|on|true|yes|y|ON|TRUE|YES) printf '1' ;;
+        0|off|false|no|n|OFF|FALSE|NO) printf '0' ;;
+        *) return 1 ;;
+    esac
+}
+
+_xmg_xray_geo_mem_hint() {
+    local mb=0
+    mb="$(_xmg_xray_effective_mem_mb 2>/dev/null || printf '0')"
+    [[ "$mb" =~ ^[0-9]+$ ]] || mb=0
+    if [ "$mb" -gt 0 ] && [ "$mb" -le 96 ]; then
+        xmg_warn "低内存提醒：当前有效内存约 ${mb}MB (GOMEMLIMIT=$(xmg_xray_gomemlimit))，同时加载 geosite.dat 与 geoip.dat 可能导致 OOM；建议先开启 Swap 或关闭 BLOCK_ADS"
+    elif [ "$mb" -gt 0 ] && [ "$mb" -le 320 ]; then
+        xmg_info "内存提醒：当前有效内存约 ${mb}MB (GOMEMLIMIT=$(xmg_xray_gomemlimit))，启用 GEO 会小幅增加内存占用"
+    fi
+}
+
+_xmg_xray_geo_apply_state() {
+    local geo_on="" block_cn="" block_ads="" block_priv=""
+    geo_on="$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)"
+    block_cn="$(xmg_state_get XRAY_GEO_BLOCK_CN 1 2>/dev/null || echo 1)"
+    block_ads="$(xmg_state_get XRAY_GEO_BLOCK_ADS 1 2>/dev/null || echo 1)"
+    block_priv="$(xmg_state_get XRAY_GEO_BLOCK_PRIVATE 1 2>/dev/null || echo 1)"
+
+    # 确保 unit drop-in / OpenRC 注入 XRAY_LOCATION_ASSET
+    if [ "${XMG_TEST_MODE:-0}" != "1" ]; then
+        xmg_xray_patch_systemd_unit "$XMG_XRAY_CONFIG" >/dev/null 2>&1 || true
+    fi
+
+    if _xmg_xray_geo_has_managed_inbound; then
+        local _lib_dir="" _rf=""
+        _lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+        if ! declare -F xmg_render_config >/dev/null 2>&1; then
+            for _rf in "$_lib_dir/render.sh" "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/render.sh"; do
+                if [ -r "$_rf" ]; then
+                    # shellcheck source=/dev/null
+                    source "$_rf" >/dev/null 2>&1 || true
+                    break
+                fi
+            done
+        fi
+        if declare -F xmg_render_config >/dev/null 2>&1 && declare -F xmg_state_commit >/dev/null 2>&1; then
+            local _socks_on="" _vless_on="" _tmpdir="" _tmpcfg="" _rc=0
+            _socks_on="$(xmg_state_get PROXY_SOCKS_ENABLED 0 2>/dev/null || echo 0)"
+            _vless_on="$(xmg_state_get PROXY_VLESS_ENABLED 0 2>/dev/null || echo 0)"
+            _tmpdir="$(mktemp -d)" || return 1
+            _tmpcfg="$_tmpdir/config.json"
+            if ! xmg_render_config "$_socks_on" "$_vless_on" > "$_tmpcfg"; then
+                rm -rf -- "$_tmpdir"
+                xmg_state_stage_clear
+                xmg_error "渲染含 GEO 规则的 Xray 配置失败"
+                return 4
+            fi
+            xmg_state_commit "$_tmpcfg" || _rc=$?
+            rm -rf -- "$_tmpdir"
+            if [ "$_rc" -ne 0 ]; then
+                xmg_state_stage_clear
+                return "$_rc"
+            fi
+            return 0
+        fi
+        xmg_state_commit_draft || return 1
+        return 0
+    fi
+
+    # 无托管入站但存在外部 config.json：若安装了 jq，则原子更新 GEO blocked 规则，绝不动 outbounds 顺序与 WARP
+    if [ -f "$XMG_XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
+        local tmp_cfg="" asset_dir="" xray_bin=""
+        tmp_cfg="$(umask 077; mktemp "${XMG_XRAY_CONFIG}.geo.XXXXXX.json")" || return 1
+        asset_dir="$(xmg_xray_geo_dir)"
+        local dom_arr="[]" ip_arr="[]"
+        if [ "$geo_on" = "1" ]; then
+            local -a ds=() is=()
+            if _xmg_xray_geo_has_geosite; then
+                [ "$block_ads" = "1" ] && ds+=('"geosite:category-ads-all"')
+                [ "$block_cn" = "1" ] && ds+=('"geosite:cn"')
+            fi
+            if _xmg_xray_geo_has_geoip; then
+                [ "$block_priv" = "1" ] && is+=('"geoip:private"')
+                [ "$block_cn" = "1" ] && is+=('"geoip:cn"')
+            fi
+            if [ "${#ds[@]}" -gt 0 ]; then
+                local IFS=,
+                dom_arr="[${ds[*]}]"
+            fi
+            if [ "${#is[@]}" -gt 0 ]; then
+                local IFS=,
+                ip_arr="[${is[*]}]"
+            fi
+        fi
+        local jq_prog='
+["geosite:category-ads-all", "geosite:cn"] as $m_geo_dom |
+["geoip:private", "geoip:cn"] as $m_geo_ip |
+[ ((.routing // {}).rules // [])[] |
+  select(
+    ((.outboundTag // "") == "blocked" and (
+      (((.domain // []) | length) > 0 and ((.ip // []) | length) == 0 and all((.domain // [])[]; . as $x | ($m_geo_dom | index($x)) != null))
+      or (((.ip // []) | length) > 0 and ((.domain // []) | length) == 0 and all((.ip // [])[]; . as $x | ($m_geo_ip | index($x)) != null))
+    )) | not
+  )
+] as $rest |
+(
+  (if ($dom | length) > 0 then [{"type":"field","domain":$dom,"outboundTag":"blocked"}] else [] end) +
+  (if ($ip | length) > 0 then [{"type":"field","ip":$ip,"outboundTag":"blocked"}] else [] end)
+) as $geo_rules |
+($geo_rules + $rest) as $all |
+if ($all | length) > 0 then
+  .routing = {
+    "domainStrategy": (if ($ip | length) > 0 then "IPIfNonMatch" else ((.routing // {}).domainStrategy // "AsIs") end),
+    "rules": $all
+  }
+else
+  del(.routing)
+end'
+        if jq --argjson dom "$dom_arr" --argjson ip "$ip_arr" "$jq_prog" < "$XMG_XRAY_CONFIG" > "$tmp_cfg" 2>/dev/null; then
+            xray_bin="$(xmg_xray_get_bin 2>/dev/null || true)"
+            if [ -n "$xray_bin" ] && [ -x "$xray_bin" ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; then
+                if ! XRAY_LOCATION_ASSET="$asset_dir" "$xray_bin" run -test -format json -c "$tmp_cfg" >/dev/null 2>&1; then
+                    rm -f -- "$tmp_cfg"
+                    xmg_error "外部配置 GEO 补丁未通过 Xray 校验，已取消写入"
+                    return 1
+                fi
+            fi
+            chmod --reference="$XMG_XRAY_CONFIG" "$tmp_cfg" 2>/dev/null || chmod 640 "$tmp_cfg" 2>/dev/null || true
+            mv -f -- "$tmp_cfg" "$XMG_XRAY_CONFIG" || { rm -f -- "$tmp_cfg"; return 1; }
+            xmg_state_commit_draft || return 1
+            if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] && xmg_svc_supported; then
+                xmg_xray_restart_hard || xmg_warn "GEO 规则已写入，但 Xray 重启失败，请手动执行 xmg xray restart"
+            fi
+            return 0
+        fi
+        rm -f -- "$tmp_cfg" 2>/dev/null || true
+        xmg_error "更新外部 Xray 配置 GEO 规则失败"
+        return 1
+    fi
+
+    # 尚无任何入站配置：仅持久化到 state.env，后续创建节点时自动生效
+    xmg_state_commit_draft || return 1
+    xmg_info "GEO 策略已保存至 state.env，将在配置代理节点时自动生效"
+    return 0
+}
+
+xmg_xray_geo_cmd() {
+    local sub="${1:-status}"
+    [ "$#" -gt 0 ] && shift || true
+
+    local asset_dir="" site_f="" ip_f=""
+    asset_dir="$(xmg_xray_geo_dir)"
+    site_f="${XMG_XRAY_GEOSITE_FILE:-$asset_dir/geosite.dat}"
+    ip_f="${XMG_XRAY_GEOIP_FILE:-$asset_dir/geoip.dat}"
+
+    case "$sub" in
+        status)
+            local g_on="" g_cn="" g_ads="" g_priv="" mb=0
+            g_on="$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)"
+            g_cn="$(xmg_state_get XRAY_GEO_BLOCK_CN 1 2>/dev/null || echo 1)"
+            g_ads="$(xmg_state_get XRAY_GEO_BLOCK_ADS 1 2>/dev/null || echo 1)"
+            g_priv="$(xmg_state_get XRAY_GEO_BLOCK_PRIVATE 1 2>/dev/null || echo 1)"
+            mb="$(_xmg_xray_effective_mem_mb 2>/dev/null || printf '0')"
+            echo "========== Xray 服务端 GEO 分流状态 =========="
+            printf "总开关 (XRAY_GEO_ENABLED)     : %s\n" "$([ "$g_on" = "1" ] && echo '已启用' || echo '已关闭')"
+            printf "拦截回国流量 (BLOCK_CN)       : %s (geosite:cn + geoip:cn)\n" "$([ "$g_cn" = "1" ] && echo '开' || echo '关')"
+            printf "拦截广告追踪 (BLOCK_ADS)      : %s (geosite:category-ads-all)\n" "$([ "$g_ads" = "1" ] && echo '开' || echo '关')"
+            printf "隔离私有内网 (BLOCK_PRIVATE)  : %s (geoip:private, 保留本机自连 SSH 直连)\n" "$([ "$g_priv" = "1" ] && echo '开' || echo '关')"
+            printf "资产目录 (XRAY_LOCATION_ASSET): %s\n" "$asset_dir"
+            printf "geosite.dat                   : %s (%s bytes)\n" "$(_xmg_xray_geo_has_geosite && echo '就绪' || echo '缺失或无效')" "$(_xmg_xray_geo_size "$site_f")"
+            printf "geoip.dat                     : %s (%s bytes)\n" "$(_xmg_xray_geo_has_geoip && echo '就绪' || echo '缺失或无效')" "$(_xmg_xray_geo_size "$ip_f")"
+            printf "有效内存 / GOMEMLIMIT         : %sMB / %s\n" "${mb:-0}" "$(xmg_xray_gomemlimit)"
+            _xmg_xray_geo_mem_hint
+            echo "=============================================="
+            ;;
+        on|config)
+            local set_cn="" set_ads="" set_priv="" flag_val=""
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    --cn)
+                        [ "$#" -ge 2 ] || { xmg_error "--cn 需要参数: on|off"; return 2; }
+                        flag_val="$(_xmg_xray_geo_norm_flag "$2")" || { xmg_error "非法 --cn 参数: $2"; return 2; }
+                        set_cn="$flag_val"; shift 2
+                        ;;
+                    --ads)
+                        [ "$#" -ge 2 ] || { xmg_error "--ads 需要参数: on|off"; return 2; }
+                        flag_val="$(_xmg_xray_geo_norm_flag "$2")" || { xmg_error "非法 --ads 参数: $2"; return 2; }
+                        set_ads="$flag_val"; shift 2
+                        ;;
+                    --private)
+                        [ "$#" -ge 2 ] || { xmg_error "--private 需要参数: on|off"; return 2; }
+                        flag_val="$(_xmg_xray_geo_norm_flag "$2")" || { xmg_error "非法 --private 参数: $2"; return 2; }
+                        set_priv="$flag_val"; shift 2
+                        ;;
+                    *) xmg_error "未知参数: $1（支持 --cn|--ads|--private on|off）"; return 2 ;;
+                esac
+            done
+
+            local cur_on="" eff_cn="" eff_ads="" eff_priv=""
+            cur_on="$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)"
+            [ "$sub" = "on" ] && cur_on="1"
+            eff_cn="${set_cn:-$(xmg_state_get XRAY_GEO_BLOCK_CN 1 2>/dev/null || echo 1)}"
+            eff_ads="${set_ads:-$(xmg_state_get XRAY_GEO_BLOCK_ADS 1 2>/dev/null || echo 1)}"
+            eff_priv="${set_priv:-$(xmg_state_get XRAY_GEO_BLOCK_PRIVATE 1 2>/dev/null || echo 1)}"
+
+            if [ "$cur_on" = "1" ]; then
+                _xmg_xray_geo_mem_hint
+                local need_dl=0
+                if { [ "$eff_cn" = "1" ] || [ "$eff_ads" = "1" ]; } && ! _xmg_xray_geo_has_geosite; then
+                    need_dl=1
+                fi
+                if { [ "$eff_cn" = "1" ] || [ "$eff_priv" = "1" ]; } && ! _xmg_xray_geo_has_geoip; then
+                    need_dl=1
+                fi
+                if [ "$need_dl" -eq 1 ]; then
+                    xmg_xray_geo_update || {
+                        xmg_error "GEO 数据未就绪，已中止启用（未修改 state.env）"
+                        return 1
+                    }
+                fi
+            fi
+
+            xmg_state_stage XRAY_GEO_ENABLED "$cur_on"
+            xmg_state_stage XRAY_GEO_BLOCK_CN "$eff_cn"
+            xmg_state_stage XRAY_GEO_BLOCK_ADS "$eff_ads"
+            xmg_state_stage XRAY_GEO_BLOCK_PRIVATE "$eff_priv"
+            _xmg_xray_geo_apply_state || return $?
+            xmg_info "Xray GEO 配置已更新 (ENABLED=$cur_on CN=$eff_cn ADS=$eff_ads PRIVATE=$eff_priv)"
+            ;;
+        off)
+            xmg_state_stage XRAY_GEO_ENABLED 0
+            _xmg_xray_geo_apply_state || return $?
+            xmg_info "Xray 服务端 GEO 分流已关闭（不影响 WARP 开关）"
+            ;;
+        update)
+            xmg_xray_geo_update || return $?
+            ;;
+        clean)
+            if [ "$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)" = "1" ]; then
+                xmg_info "检测到 GEO 分流当前已启用，先安全关闭并重应用配置以防止引用缺失 .dat..."
+                xmg_state_stage XRAY_GEO_ENABLED 0
+                _xmg_xray_geo_apply_state || return $?
+            fi
+            rm -f -- "$site_f" "$ip_f" 2>/dev/null || true
+            xmg_info "已清理 GEO 数据文件: $site_f, $ip_f"
+            ;;
+        menu)
+            xmg_xray_geo_menu
+            ;;
+        *)
+            xmg_error "未知的 xray geo 子命令: $sub（可选 status|on|off|config|update|clean|menu）"
+            return 2
+            ;;
+    esac
+}
+
+xmg_xray_geo_menu() {
+    local choice=""
+    while true; do
+        [ "${XMG_NO_CLEAR:-0}" = "1" ] || clear 2>/dev/null || true
+        echo "========== Xray 服务端 GEO 分流管理 =========="
+        echo "说明: 独立于 WARP，专职回国流量拦截 / 去广告 / 内网防探测"
+        echo "      (经代理 SSH 访问代理机自身已默认保留直连保护)"
+        echo
+        xmg_xray_geo_cmd status
+        echo
+        echo "1. 开启 GEO 分流 (自动下载校验 geosite.dat + geoip.dat)"
+        echo "2. 关闭 GEO 分流 (零 .dat 内存开销)"
+        echo "3. 切换：拦截回国流量 (BLOCK_CN)"
+        echo "4. 切换：拦截广告追踪 (BLOCK_ADS)"
+        echo "5. 切换：隔离私有内网 (BLOCK_PRIVATE)"
+        echo "6. 强制更新 geosite.dat + geoip.dat"
+        echo "7. 清理 .dat 缓存 (先安全关闭 GEO)"
+        echo "0. 返回"
+        echo
+        printf "请选择: "
+        read -r choice || return 0
+        case "$choice" in
+            1)
+                local _mb=0
+                _mb="$(_xmg_xray_effective_mem_mb 2>/dev/null || printf '0')"
+                if [ "${_mb:-0}" -gt 0 ] && [ "${_mb:-0}" -le 96 ]; then
+                    if ! xmg_confirm "当前有效内存仅 ${_mb}MB，确认仍要开启 GEO 分流?"; then
+                        xmg_pause
+                        continue
+                    fi
+                fi
+                xmg_xray_geo_cmd on || true
+                xmg_pause
+                ;;
+            2) xmg_xray_geo_cmd off || true; xmg_pause ;;
+            3)
+                local _v="$(xmg_state_get XRAY_GEO_BLOCK_CN 1 2>/dev/null || echo 1)"
+                xmg_xray_geo_cmd config --cn "$([ "$_v" = "1" ] && echo off || echo on)" || true
+                xmg_pause
+                ;;
+            4)
+                local _v="$(xmg_state_get XRAY_GEO_BLOCK_ADS 1 2>/dev/null || echo 1)"
+                xmg_xray_geo_cmd config --ads "$([ "$_v" = "1" ] && echo off || echo on)" || true
+                xmg_pause
+                ;;
+            5)
+                local _v="$(xmg_state_get XRAY_GEO_BLOCK_PRIVATE 1 2>/dev/null || echo 1)"
+                xmg_xray_geo_cmd config --private "$([ "$_v" = "1" ] && echo off || echo on)" || true
+                xmg_pause
+                ;;
+            6) xmg_xray_geo_cmd update || true; xmg_pause ;;
+            7) xmg_xray_geo_cmd clean || true; xmg_pause ;;
+            0|q|Q) return 0 ;;
+            *) xmg_warn "无效选择"; xmg_pause ;;
+        esac
+    done
 }
 
 # ===== 菜单 =====
@@ -955,6 +1477,7 @@ xmg_xray_menu() {
         echo "9. 查看 Xray 配置"
         echo "10. 安装诊断"
         echo "11. 移除 XMG 覆盖（恢复官方配置）"
+        echo "12. GEO 分流与拦截管理（回国/广告/内网，独立于 WARP）"
         echo "0. 返回"
         echo
         echo "说明:"
@@ -1011,6 +1534,9 @@ xmg_xray_menu() {
             11)
                 xmg_xray_restore_systemd_unit || true
                 xmg_pause
+                ;;
+            12)
+                xmg_xray_geo_menu || true
                 ;;
             0)
                 return 0

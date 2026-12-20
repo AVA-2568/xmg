@@ -721,21 +721,21 @@ _xmg_doctor_get_doh_latency() {
 
 # 5.3 检查 WARP 出站状态
 _xmg_doctor_get_warp_status() {
-    local w_on="" w_mode=""
+    local w_on="" w_stack=""
     if declare -F xmg_state_get >/dev/null 2>&1; then
         w_on="$(xmg_state_get WARP_ENABLED "" 2>/dev/null || true)"
-        w_mode="$(xmg_state_get WARP_MODE "" 2>/dev/null || true)"
+        w_stack="$(xmg_state_get WARP_STACK "" 2>/dev/null || true)"
     fi
     local w_env="${XMG_WARP_ENV_FILE:-${XMG_HOME:-/opt/xmg}/warp/warp.env}"
-    if { [ -z "$w_on" ] || [ -z "$w_mode" ]; } && [ -f "$w_env" ]; then
+    if { [ -z "$w_on" ] || [ -z "$w_stack" ]; } && [ -f "$w_env" ]; then
         local _wk="" _wv=""
         while IFS='=' read -r _wk _wv || [ -n "$_wk" ]; do
             _wv="${_wv%$'\r'}"
             _wv="${_wv//\"/}"
             _wv="${_wv//[[:space:]]/}"
             case "$_wk" in
-                WARP_ENABLED) [ -n "$w_on" ]   || w_on="$_wv" ;;
-                WARP_MODE)    [ -n "$w_mode" ] || w_mode="$_wv" ;;
+                WARP_ENABLED) [ -n "$w_on" ]    || w_on="$_wv" ;;
+                WARP_STACK)   [ -n "$w_stack" ] || w_stack="$_wv" ;;
             esac
         done < "$w_env"
     fi
@@ -743,16 +743,16 @@ _xmg_doctor_get_warp_status() {
         printf '未启用'
         return 0
     fi
-    [ -n "$w_mode" ] || w_mode="global"
+    [ -n "$w_stack" ] || w_stack="dual"
 
     if [ "${XMG_TEST_MODE:-0}" = "1" ] || [ "${_XMG_DOCTOR_DRY_RUN:-0}" = 1 ]; then
-        printf '已启用 (模式: %s)' "$w_mode"
+        printf '已启用 (全局/%s)' "$w_stack"
         return 0
     fi
 
     local cfg="${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}"
     if [ -r "$cfg" ] && ! grep -q '"warp-out"' "$cfg" 2>/dev/null; then
-        printf '状态异常 (已启用但配置缺少 warp-out，建议执行 xmg warp enable %s)' "$w_mode"
+        printf '状态异常 (已启用但配置缺少 warp-out，建议执行 xmg warp enable)'
         return 0
     fi
 
@@ -769,13 +769,43 @@ _xmg_doctor_get_warp_status() {
                         ip)   [ -z "$p_ip" ]   && p_ip="${_tv%$'\r'}" ;;
                     esac
                 done <<< "$p_trace"
-                printf '已启用 (模式: %s, 握手正常: warp=%s, 出口: %s)' "$w_mode" "${p_warp:-off}" "${p_ip:-未知}"
+                printf '已启用 (全局/%s, 握手正常: warp=%s, 出口: %s)' "$w_stack" "${p_warp:-off}" "${p_ip:-未知}"
                 return 0
             fi
         fi
     fi
 
-    printf '已启用 (模式: %s, 配置就绪)' "$w_mode"
+    printf '已启用 (全局/%s, 配置就绪)' "$w_stack"
+}
+
+# 5.4 检查 Xray 服务端 GEO 分流与资产完整性
+_xmg_doctor_get_geo_status() {
+    local g_on="" asset_dir="" site_f="" ip_f=""
+    if declare -F xmg_state_get >/dev/null 2>&1; then
+        g_on="$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)"
+    else
+        g_on="1"
+    fi
+    if [ "$g_on" != "1" ]; then
+        printf '未启用'
+        return 0
+    fi
+    asset_dir="${XMG_XRAY_ASSET_DIR:-${XMG_CORE_GEODATA_DIR:-/usr/local/share/xray}}"
+    site_f="${XMG_XRAY_GEOSITE_FILE:-$asset_dir/geosite.dat}"
+    ip_f="${XMG_XRAY_GEOIP_FILE:-$asset_dir/geoip.dat}"
+    local min_site="${XMG_XRAY_GEOSITE_MIN_BYTES:-65536}" min_ip="${XMG_XRAY_GEOIP_MIN_BYTES:-32768}"
+    local site_sz=0 ip_sz=0 miss=""
+    [ -r "$site_f" ] && site_sz="$(wc -c < "$site_f" 2>/dev/null | tr -d '[:space:]')"
+    [ -r "$ip_f" ] && ip_sz="$(wc -c < "$ip_f" 2>/dev/null | tr -d '[:space:]')"
+    [[ "$site_sz" =~ ^[0-9]+$ ]] || site_sz=0
+    [[ "$ip_sz" =~ ^[0-9]+$ ]] || ip_sz=0
+    if [ "$site_sz" -lt "$min_site" ]; then miss="geosite.dat"; fi
+    if [ "$ip_sz" -lt "$min_ip" ]; then miss="${miss:+$miss, }geoip.dat"; fi
+    if [ -n "$miss" ]; then
+        printf '已启用 (缺少或异常 %s，建议执行 xmg xray geo update)' "$miss"
+        return 0
+    fi
+    printf '已启用 (geosite.dat + geoip.dat 就绪)'
 }
 
 # 6. 采集防火墙状态
@@ -1160,6 +1190,12 @@ xmg_doctor_run() {
     printf '%s[WARP]%s 出站状态: %s%s%s\n' \
         "$c_bold" "$c_reset" \
         "$c_cyan" "$warp_st" "$c_reset"
+
+    local geo_st=""
+    geo_st="$(_xmg_doctor_get_geo_status)"
+    printf '%s[GEO]%s  分流状态: %s%s%s\n' \
+        "$c_bold" "$c_reset" \
+        "$c_cyan" "$geo_st" "$c_reset"
 
     # [安全]
     printf '%s[安全]%s 防火墙: %s%s%s | SSH 端口: %s%s%s | NTP 时钟: %s%s%s\n' \

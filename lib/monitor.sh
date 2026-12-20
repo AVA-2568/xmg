@@ -57,7 +57,7 @@ xmg_monitor_draw() {
     local warp_env="${XMG_WARP_ENV_FILE:-${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}/warp.env}"
     local r_on="0" r_port="" v_on="0" v_port="" s_on="0" s_port=""
     local ss2022_on="0" ss2022_listen="" ss2022_port=""
-    local w_on="0" w_mode="global" w_geo="auto"
+    local w_on="0" w_stack="dual" g_on="1" g_cn="1" g_ads="1" g_priv="1"
 
     if [ -r "$state_file" ]; then
         local _sk="" _sv=""
@@ -79,9 +79,12 @@ xmg_monitor_draw() {
                 PROXY_SS2022_ENABLED)  ss2022_on="$_sv" ;;
                 PROXY_SS2022_LISTEN)   ss2022_listen="$_sv" ;;
                 PROXY_SS2022_PORT)     ss2022_port="$_sv" ;;
-                WARP_ENABLED)          [ -n "$_sv" ] && w_on="$_sv" ;;
-                WARP_MODE)             [ -n "$_sv" ] && w_mode="$_sv" ;;
-                WARP_GEO_MODE)         [ -n "$_sv" ] && w_geo="$_sv" ;;
+                WARP_ENABLED)           [ -n "$_sv" ] && w_on="$_sv" ;;
+                WARP_STACK)             [ -n "$_sv" ] && w_stack="$_sv" ;;
+                XRAY_GEO_ENABLED)       [ -n "$_sv" ] && g_on="$_sv" ;;
+                XRAY_GEO_BLOCK_CN)      [ -n "$_sv" ] && g_cn="$_sv" ;;
+                XRAY_GEO_BLOCK_ADS)     [ -n "$_sv" ] && g_ads="$_sv" ;;
+                XRAY_GEO_BLOCK_PRIVATE) [ -n "$_sv" ] && g_priv="$_sv" ;;
             esac
         done < "$state_file"
     fi
@@ -97,9 +100,8 @@ xmg_monitor_draw() {
             _wv="${_wv%\"}"
             _wv="${_wv//[[:space:]]/}"
             case "$_wk" in
-                WARP_ENABLED)  [ -n "$_wv" ] && w_on="$_wv" ;;
-                WARP_MODE)     [ -n "$_wv" ] && w_mode="$_wv" ;;
-                WARP_GEO_MODE) [ -n "$_wv" ] && w_geo="$_wv" ;;
+                WARP_ENABLED) [ -n "$_wv" ] && w_on="$_wv" ;;
+                WARP_STACK)   [ -n "$_wv" ] && w_stack="$_wv" ;;
             esac
         done < "$warp_env"
     elif [ -f "${XMG_WARP_XRAY_OUTBOUND:-${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}/xray_warp.json}" ]; then
@@ -126,13 +128,18 @@ xmg_monitor_draw() {
     if [ "$w_on" = "1" ]; then
         printf '  %-11s : ' "WARP"
         xmg_status_color "running"
-        if [ "$w_mode" = "routing" ]; then
-            printf ' (分流/%s)\n' "${w_geo:-auto}"
-        else
-            printf ' (全局)\n'
-        fi
+        printf ' (全局/%s)\n' "${w_stack:-dual}"
     else
         xmg_monitor_print_status_line "WARP" "未启用"
+    fi
+    if [ "$g_on" = "1" ]; then
+        local _g_desc=""
+        [ "$g_cn" = "1" ] && _g_desc="${_g_desc:+$_g_desc+}回国"
+        [ "$g_ads" = "1" ] && _g_desc="${_g_desc:+$_g_desc+}广告"
+        [ "$g_priv" = "1" ] && _g_desc="${_g_desc:+$_g_desc+}内网"
+        printf '  %-11s : 已启用 (%s)\n' "GEO" "${_g_desc:-无规则}"
+    else
+        xmg_monitor_print_status_line "GEO" "未启用"
     fi
     printf '\n'
 

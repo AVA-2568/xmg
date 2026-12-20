@@ -284,8 +284,8 @@ xmg_state_set PROXY_SS2022_ENABLED 0
 t_contains "VLESS 产物 tlsSettings 包含 rejectUnknownSni: true" "$C2" '"rejectUnknownSni": true'
 t_contains "共存产物 tlsSettings 包含 rejectUnknownSni: true" "$C3" '"rejectUnknownSni": true'
 
-# 6.2 Freedom 出站闭环 domainStrategy
-t_contains "默认/双栈下 freedom 出站包含 domainStrategy: UseIP" "$C3" '"domainStrategy": "UseIP"'
+# 6.2 Freedom 出站闭环 domainStrategy（有 IPv4 时优先 IPv4）
+t_contains "默认/双栈下 freedom 出站包含 domainStrategy: UseIPv4v6" "$C3" '"domainStrategy": "UseIPv4v6"'
 
 # 6.3 Policy 自适应档位（默认无 detect.sh 时兜底 bufsz=16 -> extreme_low: 180/1/2）
 t_contains "Policy 配置包含 bufferSize: 16" "$C3" '"bufferSize": 16'
@@ -475,19 +475,20 @@ xmg_state_set PROXY_REALITY_ENABLED 0
 # ============================================================================
 # 8. Review Focus #1 & #3: happyEyeballs 协议栈约束 + XMG_BUFFER_AUTO/TEST_MODE（双引擎）
 # ============================================================================
-# 8.1 dual (XMG_NET_IPV4=1 XMG_NET_IPV6=1): direct 含 sockopt + happyEyeballs
+# 8.1 dual (XMG_NET_IPV4=1 XMG_NET_IPV6=1): 有 IPv4 时优先 IPv4 (UseIPv4v6)
 XMG_NET_IPV4=1
 XMG_NET_IPV6=1
 xmg_state_set XMG_BUFFER_SIZE 16
 C_DUAL_16_JQ="$(xmg_render_config 1 1)"
-t_equals "jq dual+16 direct sockopt 与 happyEyeballs 字段精确" \
-    "$(printf '%s' "$C_DUAL_16_JQ" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt | [.domainStrategy, .tcpKeepAliveIdle, .tcpUserTimeout, .happyEyeballs.tryDelayMs, .happyEyeballs.prioritizeIPv6, .happyEyeballs.interleave, .happyEyeballs.maxConcurrentTry] | @tsv')" \
-    $'UseIP\t45\t10000\t250\tfalse\t1\t2'
+t_equals "jq dual+16 direct sockopt 优先 IPv4 (UseIPv4v6)" \
+    "$(printf '%s' "$C_DUAL_16_JQ" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt | [.domainStrategy, .tcpKeepAliveIdle, .tcpUserTimeout] | @tsv')" \
+    $'UseIPv4v6\t45\t10000'
+t_not_contains "jq dual UseIPv4v6 不注入冗余 happyEyeballs" "$C_DUAL_16_JQ" '"happyEyeballs"'
 xmg_state_set XMG_BUFFER_SIZE 64
 C_DUAL_64_JQ="$(xmg_render_config 1 1)"
-t_equals "jq dual+64 happyEyeballs.maxConcurrentTry 为 4" \
-    "$(printf '%s' "$C_DUAL_64_JQ" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.happyEyeballs.maxConcurrentTry')" \
-    "4"
+t_equals "jq dual+64 policy.levels.0.bufferSize 为 64" \
+    "$(printf '%s' "$C_DUAL_64_JQ" | jq -r '.policy.levels["0"].bufferSize')" \
+    "64"
 
 _real_command() { builtin command "$@"; }
 command() {
@@ -498,14 +499,15 @@ command() {
 }
 xmg_state_set XMG_BUFFER_SIZE 16
 C_DUAL_16_BASH="$(xmg_render_config 1 1)"
-t_equals "纯 Bash dual+16 direct sockopt 与 happyEyeballs 字段精确" \
-    "$(printf '%s' "$C_DUAL_16_BASH" | builtin command jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt | [.domainStrategy, .tcpKeepAliveIdle, .tcpUserTimeout, .happyEyeballs.tryDelayMs, .happyEyeballs.prioritizeIPv6, .happyEyeballs.interleave, .happyEyeballs.maxConcurrentTry] | @tsv')" \
-    $'UseIP\t45\t10000\t250\tfalse\t1\t2'
+t_equals "纯 Bash dual+16 direct sockopt 优先 IPv4 (UseIPv4v6)" \
+    "$(printf '%s' "$C_DUAL_16_BASH" | builtin command jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt | [.domainStrategy, .tcpKeepAliveIdle, .tcpUserTimeout] | @tsv')" \
+    $'UseIPv4v6\t45\t10000'
+t_not_contains "纯 Bash dual UseIPv4v6 不注入冗余 happyEyeballs" "$C_DUAL_16_BASH" '"happyEyeballs"'
 xmg_state_set XMG_BUFFER_SIZE 64
 C_DUAL_64_BASH="$(xmg_render_config 1 1)"
-t_equals "纯 Bash dual+64 happyEyeballs.maxConcurrentTry 为 4" \
-    "$(printf '%s' "$C_DUAL_64_BASH" | builtin command jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.happyEyeballs.maxConcurrentTry')" \
-    "4"
+t_equals "纯 Bash dual+64 policy.levels.0.bufferSize 为 64" \
+    "$(printf '%s' "$C_DUAL_64_BASH" | builtin command jq -r '.policy.levels["0"].bufferSize')" \
+    "64"
 unset -f command _real_command
 xmg_state_set XMG_BUFFER_SIZE 16
 
@@ -525,11 +527,11 @@ C_V4_BASH="$(xmg_render_config 1 1)"
 unset -f command _real_command
 t_not_contains "纯 Bash ipv4_only direct 不含 happyEyeballs" "$C_V4_BASH" '"happyEyeballs"'
 
-# 8.3 ipv6_only + WARP global: direct.domainStrategy=UseIP 但严禁出现 happyEyeballs
+# 8.3 ipv6_only + WARP global: direct.domainStrategy 保持 UseIPv6 且严禁出现 happyEyeballs；dns.queryStrategy 放开为 UseIP
 XMG_NET_IPV4=0
 XMG_NET_IPV6=1
 xmg_state_set WARP_ENABLED 1
-xmg_state_set WARP_MODE global
+xmg_state_set WARP_STACK dual
 xmg_state_set WARP_ENDPOINT "162.159.192.1:2408"
 xmg_state_set WARP_PRIVATE_KEY "test_private_key_abc="
 xmg_state_set WARP_PUBLIC_KEY "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
@@ -538,8 +540,11 @@ xmg_state_set WARP_IPV6 "2606:4700:110:8f6a::"
 xmg_state_set WARP_RESERVED "[230, 19, 10]"
 
 C_V6_WARP_JQ="$(xmg_render_config 0 1)"
-t_equals "jq ipv6_only+WARP global direct.domainStrategy 为 UseIP" \
+t_equals "jq ipv6_only+WARP global direct.domainStrategy 保持 UseIPv6" \
     "$(printf '%s' "$C_V6_WARP_JQ" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.domainStrategy')" \
+    "UseIPv6"
+t_equals "jq ipv6_only+WARP global dns.queryStrategy 为 UseIP" \
+    "$(printf '%s' "$C_V6_WARP_JQ" | jq -r '.dns.queryStrategy')" \
     "UseIP"
 t_not_contains "jq ipv6_only+WARP global 严禁注入 happyEyeballs" "$C_V6_WARP_JQ" '"happyEyeballs"'
 
@@ -552,8 +557,11 @@ command() {
 }
 C_V6_WARP_BASH="$(xmg_render_config 0 1)"
 unset -f command _real_command
-t_equals "纯 Bash ipv6_only+WARP global direct.domainStrategy 为 UseIP" \
+t_equals "纯 Bash ipv6_only+WARP global direct.domainStrategy 保持 UseIPv6" \
     "$(printf '%s' "$C_V6_WARP_BASH" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.domainStrategy')" \
+    "UseIPv6"
+t_equals "纯 Bash ipv6_only+WARP global dns.queryStrategy 为 UseIP" \
+    "$(printf '%s' "$C_V6_WARP_BASH" | jq -r '.dns.queryStrategy')" \
     "UseIP"
 t_not_contains "纯 Bash ipv6_only+WARP global 严禁注入 happyEyeballs" "$C_V6_WARP_BASH" '"happyEyeballs"'
 
@@ -580,15 +588,15 @@ _t_run_detect_policy() {
             command() { [ "$1" = "-v" ] && [ "$2" = "jq" ] && return 1; _real_cmd "$@"; }
         fi
         cfg="$(xmg_render_config 0 0)"
-        printf "%s" "$cfg" | builtin command jq -r "[.policy.levels.\"0\".connIdle, .policy.levels.\"0\".uplinkOnly, .policy.levels.\"0\".downlinkOnly, (.outbounds[] | select(.tag==\"direct\") | .streamSettings.sockopt.happyEyeballs.maxConcurrentTry)] | @tsv"
+        printf "%s" "$cfg" | builtin command jq -r "[.policy.levels.\"0\".connIdle, .policy.levels.\"0\".uplinkOnly, .policy.levels.\"0\".downlinkOnly, (.outbounds[] | select(.tag==\"direct\") | .streamSettings.sockopt.domainStrategy)] | @tsv"
     ' _ "$TESTS_DIR/.." "$auto" "$tmode" "$bufsz" "$engine"
 }
-t_equals "jq detect+4GB 下 XMG_BUFFER_AUTO=0 保持 180/1/2/2" "$(_t_run_detect_policy jq 0 0 16)" $'180\t1\t2\t2'
-t_equals "Bash detect+4GB 下 XMG_BUFFER_AUTO=0 保持 180/1/2/2" "$(_t_run_detect_policy bash 0 0 16)" $'180\t1\t2\t2'
-t_equals "jq detect+4GB 下 XMG_TEST_MODE=1 保持 180/1/2/2" "$(_t_run_detect_policy jq 1 1 16)" $'180\t1\t2\t2'
-t_equals "Bash detect+4GB 下 XMG_TEST_MODE=1 保持 180/1/2/2" "$(_t_run_detect_policy bash 1 1 16)" $'180\t1\t2\t2'
-t_equals "jq detect+4GB 下 AUTO=1&TEST_MODE=0 使用 300/2/5/4" "$(_t_run_detect_policy jq 1 0 256)" $'300\t2\t5\t4'
-t_equals "Bash detect+4GB 下 AUTO=1&TEST_MODE=0 使用 300/2/5/4" "$(_t_run_detect_policy bash 1 0 256)" $'300\t2\t5\t4'
+t_equals "jq detect+4GB 下 XMG_BUFFER_AUTO=0 保持 180/1/2/UseIPv4v6" "$(_t_run_detect_policy jq 0 0 16)" $'180\t1\t2\tUseIPv4v6'
+t_equals "Bash detect+4GB 下 XMG_BUFFER_AUTO=0 保持 180/1/2/UseIPv4v6" "$(_t_run_detect_policy bash 0 0 16)" $'180\t1\t2\tUseIPv4v6'
+t_equals "jq detect+4GB 下 XMG_TEST_MODE=1 保持 180/1/2/UseIPv4v6" "$(_t_run_detect_policy jq 1 1 16)" $'180\t1\t2\tUseIPv4v6'
+t_equals "Bash detect+4GB 下 XMG_TEST_MODE=1 保持 180/1/2/UseIPv4v6" "$(_t_run_detect_policy bash 1 1 16)" $'180\t1\t2\tUseIPv4v6'
+t_equals "jq detect+4GB 下 AUTO=1&TEST_MODE=0 使用 300/2/5/UseIPv4v6" "$(_t_run_detect_policy jq 1 0 256)" $'300\t2\t5\tUseIPv4v6'
+t_equals "Bash detect+4GB 下 AUTO=1&TEST_MODE=0 使用 300/2/5/UseIPv4v6" "$(_t_run_detect_policy bash 1 0 256)" $'300\t2\t5\tUseIPv4v6'
 unset -f _t_run_detect_policy
 
 # ============================================================================

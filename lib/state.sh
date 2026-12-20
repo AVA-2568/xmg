@@ -118,15 +118,18 @@ xmg_state_defaults() {
         'XMG_BACKUP_KEEP=5' \
         'XRAY_CHANNEL=stable' \
         'XRAY_PINNED_VERSION=' \
+        'XRAY_GEO_ENABLED=1' \
+        'XRAY_GEO_BLOCK_CN=1' \
+        'XRAY_GEO_BLOCK_ADS=1' \
+        'XRAY_GEO_BLOCK_PRIVATE=1' \
         'WARP_ENABLED=0' \
-        'WARP_MODE=global' \
+        'WARP_STACK=dual' \
         'WARP_ENDPOINT=' \
         'WARP_PRIVATE_KEY=' \
         'WARP_PUBLIC_KEY=' \
         'WARP_IPV4=' \
         'WARP_IPV6=' \
         'WARP_RESERVED=' \
-        'WARP_GEO_MODE=auto' \
         'XMG_BUFFER_AUTO=1'
 }
 
@@ -437,6 +440,12 @@ _xmg_state_render_merged() {
                     ;;
                 *=*)
                     k="${line%%=*}"
+                    case "$k" in
+                        WARP_MODE|WARP_GEO_MODE)
+                            # 升级兼容：重写 state.env 时自动剔除已废弃的旧 WARP 分流键
+                            continue
+                            ;;
+                    esac
                     if [ -n "${XMG_STATE_STAGE[$k]+set}" ]; then
                         printf '%s=%s\n' "$k" "${XMG_STATE_STAGE[$k]}" >> "$target"
                         written["$k"]=1
@@ -457,6 +466,12 @@ _xmg_state_render_merged() {
                     ;;
                 *=*)
                     k="${line%%=*}"
+                    case "$k" in
+                        WARP_MODE|WARP_GEO_MODE)
+                            # 升级兼容：重写 state.env 时自动剔除已废弃的旧 WARP 分流键
+                            continue
+                            ;;
+                    esac
                     if [ -n "${XMG_STATE_STAGE[$k]+set}" ]; then
                         printf '%s=%s\n' "$k" "${XMG_STATE_STAGE[$k]}" >> "$target"
                         written["$k"]=1
@@ -472,6 +487,9 @@ _xmg_state_render_merged() {
     fi
 
     for k in "${!XMG_STATE_STAGE[@]}"; do
+        case "$k" in
+            WARP_MODE|WARP_GEO_MODE) continue ;;
+        esac
         if [ -z "${written[$k]+set}" ]; then
             printf '%s=%s\n' "$k" "${XMG_STATE_STAGE[$k]}" >> "$target"
         fi
@@ -932,23 +950,27 @@ xmg_state_validate() {
         done
     fi
 
-    # WARP 状态校验
-    local warp_on warp_mode warp_ep
+    # Xray 服务端 GEO 分流开关校验（与 WARP 正交独立）
+    local _geo_key="" _geo_val=""
+    for _geo_key in XRAY_GEO_ENABLED XRAY_GEO_BLOCK_CN XRAY_GEO_BLOCK_ADS XRAY_GEO_BLOCK_PRIVATE; do
+        _state_val _geo_val "$_geo_key"
+        _xmg_state_validate_onoff "$_geo_key" "$_geo_val" || return 2
+    done
+
+    # WARP 状态校验（废弃键 WARP_MODE / WARP_GEO_MODE 升级兼容，不阻断校验）
+    local warp_on warp_stack warp_ep
     _state_val warp_on WARP_ENABLED
     _xmg_state_validate_onoff WARP_ENABLED "$warp_on" || return 2
 
-    _state_val warp_mode WARP_MODE
-    if [ -n "$warp_mode" ]; then
-        case "$warp_mode" in
-            global|routing) ;;
+    _state_val warp_stack WARP_STACK
+    if [ -n "$warp_stack" ]; then
+        case "$warp_stack" in
+            ipv4|ipv6|dual) ;;
             *)
-                xmg_error "非法 WARP_MODE: '$warp_mode'（仅支持 global 或 routing）"
+                xmg_error "非法 WARP_STACK: '$warp_stack'（仅支持 ipv4 / ipv6 / dual）"
                 return 2
                 ;;
         esac
-    elif [ "$warp_on" = "1" ]; then
-        xmg_error "WARP 启用时 WARP_MODE 不能为空（仅支持 global 或 routing）"
-        return 2
     fi
 
     _state_val warp_ep WARP_ENDPOINT
@@ -960,20 +982,6 @@ xmg_state_validate() {
             xmg_error "非法 WARP_ENDPOINT 格式: '$warp_ep'（需为 IP:端口、[IPv6]:端口 或 域名:端口）"
             return 2
         fi
-    fi
-
-    # 地理数据档位：只允许 auto / off / slim / std / full。
-    # auto 是「按内存与有效 CPU 自动判档」，显式档位用于用户覆盖。
-    local warp_geo
-    _state_val warp_geo WARP_GEO_MODE
-    if [ -n "$warp_geo" ]; then
-        case "$warp_geo" in
-            auto|off|slim|std|full) ;;
-            *)
-                xmg_error "非法 WARP_GEO_MODE: '$warp_geo'（仅支持 auto/off/slim/std/full）"
-                return 2
-                ;;
-        esac
     fi
 
     return 0
@@ -1080,8 +1088,9 @@ xmg_state_validate_config() {
     touch "$logdir/error.log" 2>/dev/null || true
     chmod 640 "$logdir/error.log" 2>/dev/null || true
 
+    local asset_dir="${XMG_XRAY_ASSET_DIR:-${XMG_CORE_GEODATA_DIR:-/usr/local/share/xray}}"
     local err_out=""
-    if ! err_out="$("$bin" run -test -format json -c "$cfg" 2>&1)"; then
+    if ! err_out="$(XRAY_LOCATION_ASSET="$asset_dir" "$bin" run -test -format json -c "$cfg" 2>&1)"; then
         xmg_error "Xray 拒绝了生成的配置（xray run -test 失败）:"
         [ -n "$err_out" ] && printf '%s\n' "$err_out" >&2
         return 3

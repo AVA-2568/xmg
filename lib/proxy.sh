@@ -530,8 +530,39 @@ xmg_proxy_apply() {
 
     # 双文件联合两阶段原子提交：由 xmg_state_commit 执行（Phase 1 预检失败绝不污染 state.env）。
     # 在 set -e/pipefail 下必须显式捕获失败，保证临时目录始终清理。
+    local -A _stage_snap=()
+    local _sk=""
+    for _sk in "${!XMG_STATE_STAGE[@]}"; do
+        _stage_snap["$_sk"]="${XMG_STATE_STAGE[$_sk]}"
+    done
+    local _geo_on_before=""
+    _geo_on_before="$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)"
+
     rc=0
     xmg_state_commit "$tmp" || rc=$?
+    if [ "$rc" -eq 3 ] && [ "$_geo_on_before" = "1" ] \
+        && grep -qE '"(geosite|geoip):' "$tmp" 2>/dev/null; then
+        xmg_warn "含 GEO 规则的配置未通过 Xray 校验（.dat 可能缺失或损坏），正在尝试降级关闭 GEO 后重试..."
+        # xmg_state_commit 返回 3 前已执行 xmg_state_stage_clear，必须先恢复全部暂存草稿，
+        # 否则本次 proxy apply 的端口/密码/UUID 等变更会被静默丢弃。
+        for _sk in "${!_stage_snap[@]}"; do
+            _xmg_stage "$_sk" "${_stage_snap[$_sk]}" || true
+        done
+        _xmg_stage XRAY_GEO_ENABLED 0
+        local _fb_tmp="$tmpdir/config-nogeo.json"
+        if XMG_XRAY_GEO_DISABLE=1 xmg_render_config "$socks_on" "$vless_on" > "$_fb_tmp"; then
+            local _fb_rc=0
+            xmg_state_commit "$_fb_tmp" || _fb_rc=$?
+            if [ "$_fb_rc" -eq 0 ]; then
+                rc=0
+                xmg_warn "已降级提交并自动关闭 XRAY_GEO_ENABLED=0（本次代理变更已保留）；请执行 xmg xray geo update 修复 .dat 后再开启"
+            else
+                rc="$_fb_rc"
+            fi
+        else
+            xmg_state_stage_clear
+        fi
+    fi
     rm -rf "$tmpdir"
     if [ "$rc" -eq 0 ] && [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] && [ "${_XMG_IN_SYNC_RUNTIME:-0}" != "1" ]; then
         if declare -F xmg_xray_sync_runtime >/dev/null 2>&1; then

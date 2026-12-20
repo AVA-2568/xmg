@@ -29,10 +29,10 @@ xmg_state_stage PROXY_SOCKS_USER alice
 xmg_state_stage PROXY_SOCKS_PASS password123
 xmg_state_commit_draft
 XMG_STATE=()
-xmg_state_stage WARP_MODE routing
+xmg_state_stage WARP_STACK ipv6
 if declare -F _xmg_warp_load_state >/dev/null; then _xmg_warp_load_state; fi
 t_equals 'WARP 独立入口加载磁盘已有入站' "$(xmg_state_get PROXY_SOCKS_ENABLED)" 1
-t_equals 'WARP 加载保留调用方草稿' "$(xmg_state_get WARP_MODE)" routing
+t_equals 'WARP 加载保留调用方草稿' "$(xmg_state_get WARP_STACK)" ipv6
 xmg_state_stage_clear
 mkdir -p "$XMG_ACME_DIR" "$(dirname "$XMG_ACME_CERT_FILE")"
 printf old-cert > "$XMG_ACME_CERT_FILE"; printf old-key > "$XMG_ACME_KEY_FILE"

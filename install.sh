@@ -472,7 +472,7 @@ auto_refresh_on_upgrade() {
     [ -x "$XMG_BIN" ] || return 0
     [ -f "$state_f" ] || [ -f "$warp_env" ] || return 0
 
-    local w_on="" w_mode="" w_geo="" vless_on=0 vless_enc="" vless_dec="" vless_legacy_block=0 has_managed_inbound=0 _line="" _k="" _v=""
+    local w_on="" legacy_w_mode="" vless_on=0 vless_enc="" vless_dec="" vless_legacy_block=0 has_managed_inbound=0 _line="" _k="" _v=""
     if [ -f "$state_f" ]; then
         while IFS= read -r _line || [ -n "$_line" ]; do
             _line="${_line%$'\r'}"
@@ -487,8 +487,8 @@ auto_refresh_on_upgrade() {
             _v="${_v//[[:space:]]/}"
             case "$_k" in
                 WARP_ENABLED)  w_on="$_v" ;;
-                WARP_MODE)     w_mode="$_v" ;;
-                WARP_GEO_MODE) w_geo="$_v" ;;
+                WARP_MODE)     legacy_w_mode="$_v" ;;
+                WARP_GEO_MODE) ;;
                 PROXY_VLESS_ENABLED)
                     [ "$_v" = "1" ] && { has_managed_inbound=1; vless_on=1; }
                     ;;
@@ -513,16 +513,15 @@ auto_refresh_on_upgrade() {
             _v="${_v//\"/}"
             _v="${_v//[[:space:]]/}"
             case "$_k" in
-                WARP_ENABLED)  [ -n "$w_on" ]   || w_on="$_v" ;;
-                WARP_MODE)     [ -n "$w_mode" ] || w_mode="$_v" ;;
-                WARP_GEO_MODE) [ -n "$w_geo" ]  || w_geo="$_v" ;;
+                WARP_ENABLED)  [ -n "$w_on" ] || w_on="$_v" ;;
+                WARP_MODE)     [ -n "$legacy_w_mode" ] || legacy_w_mode="$_v" ;;
+                WARP_GEO_MODE) ;;
             esac
         done < "$warp_env"
     fi
-    case "$w_mode" in
-        global|routing) ;;
-        *) w_mode="global" ;;
-    esac
+    if [ "$legacy_w_mode" = "routing" ]; then
+        yellow "提示：旧版 WARP 域名分流已升级为纯全局接管；Xray 回国/去广告/内网拦截已独立至 Xray 管理 (xmg xray geo status)"
+    fi
 
     if [ "$vless_on" = "1" ]; then
         if [ -z "$vless_enc" ] || [ "$vless_enc" = "none" ] || [ -z "$vless_dec" ] || [ "$vless_dec" = "none" ] || [ "$vless_enc" = "$vless_dec" ]; then
@@ -539,11 +538,7 @@ auto_refresh_on_upgrade() {
     green "检测到已有配置，正在按新版本同步状态、全量重渲染并单次重启 Xray 核心..."
     # 管线顺序：1. 同步 WARP 状态(不重启) -> 2. 全量重渲染 Proxy+WARP 配置(不重启) -> 3. 单次硬重启核心
     if [ "$w_on" = "1" ]; then
-        if [ "$w_mode" = "routing" ] && [ -n "$w_geo" ]; then
-            XMG_PROXY_NO_RELOAD=1 "$XMG_BIN" warp enable routing --geo "$w_geo" || yellow "WARP 状态同步失败，请手动执行: xmg warp enable routing"
-        else
-            XMG_PROXY_NO_RELOAD=1 "$XMG_BIN" warp enable "$w_mode" || yellow "WARP 状态同步失败，请手动执行: xmg warp enable $w_mode"
-        fi
+        XMG_PROXY_NO_RELOAD=1 "$XMG_BIN" warp enable global || yellow "WARP 状态同步失败，请手动执行: xmg warp enable"
     fi
     if [ -f "$state_f" ] && [ "$has_managed_inbound" = "1" ]; then
         XMG_PROXY_NO_RELOAD=1 "$XMG_BIN" proxy apply || yellow "Proxy 配置重渲染失败，请手动执行: xmg proxy apply"

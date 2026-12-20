@@ -47,12 +47,13 @@ XMG $XMG_VERSION
   xmg core version         查看内核版本
   xmg core status          查看内核状态
   xmg core menu            内核管理菜单
-  xmg warp [apply|auto|enable|disable|status|optimize|test|export|import|geo|uninstall|menu] WARP 原生出站管理
-            enable routing --geo auto|off|slim|std|full  指定分流地理数据档位
+  xmg warp [apply|auto|enable|disable|status|stack|check-cn|rekey|optimize|test|export|import|uninstall|menu] WARP 全局出站管理
+            enable [global] [--stack ipv4|ipv6|dual] [--avoid-cn]  纯全局出站与协议栈设置
   xmg tune [auto|bbr|net|dns|dot|swap|time|ntp|status|menu] 系统与内核网络调优
   xmg firewall [status|install|allow|enable|disable|reload|flush|menu] 防火墙端口管理
   xmg ssh [status|port|disable-pwd|enable-pwd|fail2ban|menu] SSH 安全与防爆破
-  xmg xray [start|stop|restart|reload|status|validate|test|diag|menu] Xray 服务生命周期与配置校验
+  xmg xray [start|stop|restart|reload|status|validate|test|diag|geo|menu] Xray 服务生命周期与 GEO 分流管理
+            geo [status|on|off|config|update|clean|menu] [--cn|--ads|--private on|off]
   xmg maint [update|clean|vnstat|disk|ps|inspect|drop-caches|journal-limit|menu] 系统日常维护与清理
   xmg detect [virt|mem|net|os|status] 环境能力与容器自省探测
   xmg update [check|run|rollback|menu] XMG 系统更新与回滚
@@ -296,11 +297,17 @@ xmg_main() {
                 enable)     shift; xmg_warp_enable "$@" ;;
                 disable)    shift; xmg_warp_disable "$@" ;;
                 status)     shift; xmg_warp_status "$@" ;;
+                stack)      shift; xmg_warp_stack_cmd "$@" ;;
+                check-cn)   shift; xmg_warp_check_cn_cmd "$@" ;;
+                rekey)      shift; xmg_warp_rekey_cmd "$@" ;;
                 optimize)   shift; xmg_warp_optimize_endpoint "$@" ;;
                 test)       shift; xmg_warp_test_unlock "$@" ;;
                 export)     shift; xmg_warp_export_xray_outbound "$@" ;;
                 import)     shift; xmg_warp_import "$@" ;;
-                geo)        shift; xmg_warp_geo_cmd "$@" ;;
+                geo)
+                    xmg_error "xmg warp geo 已迁移至 Xray 管理，请改用: xmg xray geo [status|on|off|config|update|clean|menu]"
+                    exit 2
+                    ;;
                 uninstall)  shift; xmg_warp_uninstall "$@" ;;
                 menu)       shift || true; ( set +e; xmg_warp_menu "$@" ) ;;
                 *)          xmg_error "未知的 warp 子命令: $1"; exit 2 ;;
@@ -374,6 +381,14 @@ xmg_main() {
                 status)   shift; xmg_xray_status "$@" ;;
                 validate|test) shift; xmg_xray_validate_config "$@" ;;
                 diag)     shift; xmg_xray_diag "$@" ;;
+                geo)
+                    shift
+                    xmg_require_core_file state.sh
+                    # shellcheck source=/dev/null
+                    source "$XMG_LIB_DIR/state.sh"
+                    xmg_state_init
+                    xmg_xray_geo_cmd "$@"
+                    ;;
                 menu)     shift || true; ( set +e; xmg_xray_menu "$@" ) ;;
                 *)        xmg_error "未知的 xray 子命令: $1"; exit 2 ;;
             esac

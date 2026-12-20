@@ -251,11 +251,11 @@ _xmg_warp_account_set_ep "endpoint_v4" "162.159.195.88:2408"
 _xmg_warp_get_account_vars
 t_equals "纯 Bash _xmg_warp_account_set_ep 更新 endpoint_v4" "$WARP_ACC_ENDPOINT" "162.159.195.88:2408"
 
-_xmg_warp_env_set "WARP_ENABLED=1" "WARP_MODE=routing" "WARP_GEO_MODE=slim"
-t_contains "_xmg_warp_env_set 写入 WARP_MODE=routing" "$(cat "$XMG_WARP_ENV_FILE")" "WARP_MODE=routing"
+_xmg_warp_env_set "WARP_ENABLED=1" "WARP_STACK=ipv4"
+t_contains "_xmg_warp_env_set 写入 WARP_STACK=ipv4" "$(cat "$XMG_WARP_ENV_FILE")" "WARP_STACK=ipv4"
 _xmg_warp_env_set "WARP_ENABLED=0"
 t_contains "_xmg_warp_env_set 幂等覆盖 WARP_ENABLED=0" "$(cat "$XMG_WARP_ENV_FILE")" "WARP_ENABLED=0"
-t_contains "_xmg_warp_env_set 保留未修改的 WARP_MODE=routing" "$(cat "$XMG_WARP_ENV_FILE")" "WARP_MODE=routing"
+t_contains "_xmg_warp_env_set 保留未修改的 WARP_STACK=ipv4" "$(cat "$XMG_WARP_ENV_FILE")" "WARP_STACK=ipv4"
 
 _xmg_menu_scan_module "$XMG_LIB_DIR/proxy.sh"
 t_equals "单遍扫描 proxy.sh 提取菜单标签" "$_XMG_SCAN_LABEL" "节点代理管理"

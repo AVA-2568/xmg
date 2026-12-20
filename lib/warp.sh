@@ -374,7 +374,7 @@ _xmg_warp_norm_endpoint_v6() {
         local last="${ep##*:}"
         local head="${ep%:*}"
         # 若末尾是 :0 或 4位端口且前面仍含冒号（至少两组），且不是合法裸 :: 结尾
-        if [[ "$last" =~ ^[0-9]+$ ]] && [[ "$head" == *:* ]] && { [ "$last" = "0" ] || [ "$last" = "2408" ] || [ "$last" = "500" ] || [ "$last" = "4500" ]; }; then
+        if [[ "$last" =~ ^[0-9]+$ ]] && [[ "$head" == *:* ]] && { [ "$last" = "0" ] || [ "$last" = "2408" ] || [ "$last" = "500" ] || [ "$last" = "1701" ] || [ "$last" = "4500" ]; }; then
             [ "$last" = "0" ] && last="2408"
             printf '[%s]:%s\n' "$head" "$last"
             return 0
@@ -488,13 +488,41 @@ xmg_warp_optimize_endpoint() {
     xmg_info "VPS 本地原生地区: $(_xmg_warp_country_name "$XMG_WARP_NATIVE_LOC") | 最佳直连机房: $XMG_WARP_NATIVE_COLO"
     xmg_info "正在对 Cloudflare 官方 Anycast 端点池进行本地低延迟优选..."
 
+    # 允许通过参数/环境变量指定 WireGuard UDP 端口（Cloudflare 支持 2408/500/1701/4500）
+    local req_port="${XMG_WARP_ENDPOINT_PORT:-}"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --port)
+                if [ "$#" -lt 2 ]; then
+                    xmg_error "--port 需要指定端口号 (1-65535，Cloudflare 支持 2408/500/1701/4500)"
+                    return 2
+                fi
+                req_port="$2"
+                shift 2
+                ;;
+            --port=*)
+                req_port="${1#--port=}"
+                shift
+                ;;
+            *) shift ;;
+        esac
+    done
+    local ep_port="2408"
+    if [ -n "$req_port" ]; then
+        if [[ "$req_port" =~ ^[0-9]+$ ]] && [ "$req_port" -ge 1 ] && [ "$req_port" -le 65535 ]; then
+            ep_port="$req_port"
+        else
+            xmg_warn "非法端点端口 '$req_port'，回退默认 2408"
+        fi
+    fi
+
     if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
         local mock_res="${XMG_MOCK_WARP_OPTIMIZED_EP:-}"
         if [ -z "$mock_res" ]; then
             if xmg_warp_is_ipv6_only; then
-                mock_res="[2606:4700:d0::a29f:c001]:2408"
+                mock_res="[2606:4700:d0::a29f:c001]:${ep_port}"
             else
-                mock_res="162.159.193.1:2408"
+                mock_res="162.159.193.1:${ep_port}"
             fi
         fi
         xmg_info "优选完成！选定最佳本地端点: $mock_res (延迟: 3ms)"
@@ -514,43 +542,43 @@ xmg_warp_optimize_endpoint() {
     local is_v6=0
     xmg_warp_is_ipv6_only && is_v6=1
 
-    local candidates=()
+    # 仅按主机 IP 去重探测延迟（ICMP ping / TCP 80 不区分 UDP 端口，避免同 IP 不同端口平局总选第一个）
+    local candidate_hosts=()
     if [ "$is_v6" -eq 1 ]; then
-        candidates=(
-            "[2606:4700:d0::a29f:c001]:2408"
-            "[2606:4700:d0::a29f:c002]:2408"
-            "[2606:4700:d0::a29f:c003]:2408"
-            "[2606:4700:d1::a29f:c001]:2408"
-            "[2606:4700:d1::a29f:c002]:2408"
+        candidate_hosts=(
+            "2606:4700:d0::a29f:c001"
+            "2606:4700:d0::a29f:c002"
+            "2606:4700:d0::a29f:c003"
+            "2606:4700:d1::a29f:c001"
+            "2606:4700:d1::a29f:c002"
         )
     else
-        candidates=(
-            "162.159.192.1:2408"
-            "162.159.193.1:2408"
-            "162.159.195.1:2408"
-            "188.114.96.1:2408"
-            "188.114.97.1:2408"
-            "188.114.98.1:2408"
-            "188.114.99.1:2408"
-            "162.159.192.1:500"
-            "162.159.193.1:500"
-            "162.159.192.1:4500"
+        candidate_hosts=(
+            "162.159.192.1"
+            "162.159.193.1"
+            "162.159.195.1"
+            "188.114.96.1"
+            "188.114.97.1"
+            "188.114.98.1"
+            "188.114.99.1"
         )
     fi
 
     local best_ep=""
     local best_loss=101
     local best_rtt=999999
-    local ep=""
+    local host="" ep=""
     local has_ping=0
     if command -v ping >/dev/null 2>&1 || { [ "$is_v6" -eq 1 ] && command -v ping6 >/dev/null 2>&1; }; then
         has_ping=1
     fi
 
-    for ep in "${candidates[@]}"; do
-        local host="${ep%:*}"
-        host="${host#[}"
-        host="${host%]}"
+    for host in "${candidate_hosts[@]}"; do
+        if [ "$is_v6" -eq 1 ]; then
+            ep="[${host}]:${ep_port}"
+        else
+            ep="${host}:${ep_port}"
+        fi
         local rtt="" ep_loss=100
 
         if [ "$has_ping" -eq 1 ]; then
@@ -595,9 +623,9 @@ xmg_warp_optimize_endpoint() {
 
     if [ -z "$best_ep" ]; then
         if [ "$is_v6" -eq 1 ]; then
-            best_ep="$XMG_WARP_ENDPOINT_V6"
+            best_ep="${XMG_WARP_ENDPOINT_V6%:*}:${ep_port}"
         else
-            best_ep="$XMG_WARP_ENDPOINT_V4"
+            best_ep="${XMG_WARP_ENDPOINT_V4%:*}:${ep_port}"
         fi
         xmg_warn "端点探测未能获得更低延迟，使用默认端点: $best_ep"
     else
@@ -615,33 +643,22 @@ xmg_warp_optimize_endpoint() {
 
     # 若 WARP 已处于启用状态（且非 auto_apply 内部调用），自动同步新端点到配置并重启 Xray
     if [ "${_XMG_WARP_IN_AUTO_APPLY:-0}" != "1" ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; then
-        local _cur_on="" _cur_mode="" _cur_geo=""
+        local _cur_on=""
         if declare -F xmg_state_get >/dev/null 2>&1; then
             _cur_on="$(xmg_state_get WARP_ENABLED "" 2>/dev/null || true)"
-            _cur_mode="$(xmg_state_get WARP_MODE "" 2>/dev/null || true)"
-            _cur_geo="$(xmg_state_get WARP_GEO_MODE "" 2>/dev/null || true)"
         fi
-        if { [ -z "$_cur_on" ] || [ -z "$_cur_mode" ]; } && [ -f "$XMG_WARP_ENV_FILE" ]; then
+        if [ -z "$_cur_on" ] && [ -f "$XMG_WARP_ENV_FILE" ]; then
             local _ek="" _ev=""
             while IFS='=' read -r _ek _ev || [ -n "$_ek" ]; do
                 _ev="${_ev%$'\r'}"; _ev="${_ev//\"/}"; _ev="${_ev//[[:space:]]/}"
                 case "$_ek" in
-                    WARP_ENABLED) [ -n "$_cur_on" ]   || _cur_on="$_ev" ;;
-                    WARP_MODE)    [ -n "$_cur_mode" ] || _cur_mode="$_ev" ;;
+                    WARP_ENABLED) [ -n "$_cur_on" ] || _cur_on="$_ev" ;;
                 esac
             done < "$XMG_WARP_ENV_FILE"
         fi
         if [ "$_cur_on" = "1" ]; then
-            case "$_cur_mode" in
-                global|routing) ;;
-                *) _cur_mode="global" ;;
-            esac
             xmg_info "检测到 WARP 已启用，正在将优选端点自动同步至 Xray 配置并重启生效..."
-            if [ "$_cur_mode" = "routing" ] && [ -n "$_cur_geo" ]; then
-                xmg_warp_enable routing --geo "$_cur_geo" >/dev/null 2>&1 || xmg_warn "自动同步端点失败，请手动执行 xmg warp enable routing"
-            else
-                xmg_warp_enable "$_cur_mode" >/dev/null 2>&1 || xmg_warn "自动同步端点失败，请手动执行 xmg warp enable $_cur_mode"
-            fi
+            xmg_warp_enable global >/dev/null 2>&1 || xmg_warn "自动同步端点失败，请手动执行 xmg warp enable"
         fi
     fi
 
@@ -1063,7 +1080,7 @@ EOF
 
     _xmg_warp_env_set "WARP_DEV_ID=$dev_id" "WARP_ADDR_V4=$addr_v4" "WARP_ADDR_V6=$addr_v6" || return 1
 
-    xmg_info "WARP 账号注册成功 (分配虚拟 IPv4: $addr_v4, 鉴权保留字段: [$r0, $r1, $r2])"
+    xmg_info "WARP 账号注册成功 (固定隧道内网 IPv4: $addr_v4${addr_v6:+, IPv6: $addr_v6}, 非公网出口 IP; 鉴权保留字段: [$r0, $r1, $r2])"
     return 0
 }
 
@@ -1127,8 +1144,43 @@ xmg_warp_import() {
 
 # ===== Xray 原生 WireGuard 出站配置片段导出 =====
 
+_xmg_warp_norm_stack() {
+    case "${1:-dual}" in
+        ipv4|v4|4) printf 'ipv4' ;;
+        ipv6|v6|6) printf 'ipv6' ;;
+        dual|both|v4v6|'') printf 'dual' ;;
+        *) return 1 ;;
+    esac
+}
+
+_xmg_warp_stack_label() {
+    case "${1:-dual}" in
+        ipv4) printf '仅 IPv4' ;;
+        ipv6) printf '仅 IPv6' ;;
+        *)    printf '双栈 (IPv4 优先)' ;;
+    esac
+}
+
+_xmg_warp_get_stack() {
+    local s=""
+    if declare -F xmg_state_get >/dev/null 2>&1; then
+        s="$(xmg_state_get WARP_STACK "" 2>/dev/null || true)"
+    fi
+    if [ -z "$s" ] && [ -r "$XMG_WARP_ENV_FILE" ]; then
+        local _wk="" _wv=""
+        while IFS='=' read -r _wk _wv || [ -n "$_wk" ]; do
+            _wv="${_wv%$'\r'}"; _wv="${_wv//\"/}"; _wv="${_wv//[[:space:]]/}"
+            if [ "$_wk" = "WARP_STACK" ] && [ -n "$_wv" ]; then
+                s="$_wv"
+                break
+            fi
+        done < "$XMG_WARP_ENV_FILE"
+    fi
+    _xmg_warp_norm_stack "${s:-dual}" 2>/dev/null || printf 'dual'
+}
+
 xmg_warp_export_xray_outbound() {
-    local target_file="${1:-}"
+    local target_file="${1:-}" req_stack="${2:-}"
     if [ ! -f "$XMG_WARP_ACCOUNT_FILE" ]; then
         _xmg_warp_register 0 || return 1
     fi
@@ -1136,10 +1188,42 @@ xmg_warp_export_xray_outbound() {
     _xmg_warp_get_account_vars || return 1
     local privkey="$WARP_ACC_PRIVKEY"
     local peer_pub="$WARP_ACC_PUBKEY"
-    local addr_v4="$WARP_ACC_IPV4"
-    local addr_v6="$WARP_ACC_IPV6"
+    local raw_v4="$WARP_ACC_IPV4"
+    local raw_v6="$WARP_ACC_IPV6"
     local endpoint="$WARP_ACC_ENDPOINT"
     local reserved_json="$WARP_ACC_RESERVED"
+
+    local stack=""
+    if [ -n "$req_stack" ]; then
+        stack="$(_xmg_warp_norm_stack "$req_stack")" || {
+            xmg_error "非法 WARP 地址栈: '$req_stack'（仅支持 ipv4 / ipv6 / dual）"
+            return 2
+        }
+    else
+        stack="$(_xmg_warp_get_stack)"
+    fi
+
+    local eff_pair="" addr_v4="" addr_v6=""
+    if declare -F _xmg_warp_effective_addrs >/dev/null 2>&1; then
+        eff_pair="$(_xmg_warp_effective_addrs "$stack" "$raw_v4" "$raw_v6")"
+        addr_v4="${eff_pair%%|*}"
+        addr_v6="${eff_pair#*|}"
+    else
+        case "$stack" in
+            ipv4) addr_v4="$raw_v4"; addr_v6="" ;;
+            ipv6) addr_v4=""; addr_v6="$raw_v6" ;;
+            *)    addr_v4="$raw_v4"; addr_v6="$raw_v6" ;;
+        esac
+    fi
+
+    if [ "$stack" = "ipv4" ] && [ -z "$addr_v4" ]; then
+        xmg_error "WARP 账号缺少 IPv4 地址，无法启用仅 IPv4 栈（可改用 dual 或 ipv6）"
+        return 1
+    fi
+    if [ "$stack" = "ipv6" ] && [ -z "$addr_v6" ]; then
+        xmg_error "WARP 账号缺少 IPv6 地址，无法启用仅 IPv6 栈（可改用 dual 或 ipv4）"
+        return 1
+    fi
 
     # 隧道实际拥有哪些地址族，直接决定 allowedIPs / remoteDNS / targetStrategy
     local _host_v6_only=0
@@ -1203,7 +1287,7 @@ EOF
 
     if [ -n "$target_file" ]; then
         _xmg_warp_write_private "$target_file" <<< "$xray_json" || return 1
-        xmg_info "Xray WireGuard 出站配置片段已写入: $target_file"
+        xmg_info "Xray WireGuard 出站配置片段已写入: $target_file (协议栈: $(_xmg_warp_stack_label "$stack"))"
     else
         echo "$xray_json"
     fi
@@ -1305,6 +1389,13 @@ _xmg_warp_backup_config() {
 _xmg_warp_account_set_ep() {
     local key="$1" ep="$2"
     [ -f "$XMG_WARP_ACCOUNT_FILE" ] || return 0
+    if command -v jq >/dev/null 2>&1; then
+        local _jq_out=""
+        if _jq_out="$(jq --arg k "$key" --arg v "$ep" '.[$k] = $v' "$XMG_WARP_ACCOUNT_FILE" 2>/dev/null)" && [ -n "$_jq_out" ]; then
+            _xmg_warp_write_private "$XMG_WARP_ACCOUNT_FILE" <<< "$_jq_out"
+            return $?
+        fi
+    fi
     local _line="" _out="" _nl=$'\n'
     while IFS= read -r _line || [ -n "$_line" ]; do
         if [[ "$_line" == *"\"${key}\""* ]]; then
@@ -1473,138 +1564,264 @@ _xmg_warp_get_account_vars() {
     return 0
 }
 
-# ===== 地理数据文件管理（WARP 分流用） =====
-# 数据源与落盘位置严格跟随 Xray 官方：
-#   1. 官方仓库 XTLS/Xray-rules-dat 提供 geosite.dat(.gz) 与 .sha256sum；
-#   2. 官方 install-release.sh 的 DAT_PATH 默认就是 /usr/local/share/xray，
-#      这也是 Xray 内核查找资源文件的默认目录，无需额外设 XRAY_LOCATION_ASSET。
-#   体积取舍：geosite.dat 解压后约 7.7MB，压缩包 2.4MB；geosite-expand.dat 解压 100MB+，
-#   低配机一律不用。官方源下载或摘要校验失败时明确报错。
-
-xmg_warp_geo_dir() {
-    printf '%s' "${XMG_XRAY_ASSET_DIR:-/usr/local/share/xray}"
-}
-
-_xmg_warp_geo_size() {
-    local f="${1:-}" sz=''
-    [ -f "$f" ] || { printf '0'; return 0; }
-    sz="$(wc -c < "$f" 2>/dev/null || true)"
-    sz="${sz//[[:space:]]/}"
-    [[ "$sz" =~ ^[0-9]+$ ]] || sz=0
-    printf '%s' "$sz"
-}
-
-# 官方源下载器：使用本机可用的 curl 或 wget。
-_xmg_warp_geo_get() {
-    local url="$1" out="$2" timeout="${3:-120}"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 8 --max-time "$timeout" "$url" -o "$out" 2>/dev/null && return 0
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 30 -O "$out" "$url" 2>/dev/null && return 0
+# ===== YouTube Premium 送中检测与自动规避 =====
+# 纯文本解析器（便于单元测试覆盖英文/中文不可用提示、countryCode=CN、正常地区及异常 HTTP）
+# 输出: <status>|<country>|<detail>
+# 返回: 0=clean, 10=cn(送中), 1=unknown
+_xmg_warp_parse_yt_premium_html() {
+    local http_code="${1:-000}" body="${2:-}"
+    if [ -z "$body" ] || [ "$http_code" = "000" ] || [ "$http_code" = "429" ]; then
+        printf 'unknown||http=%s\n' "$http_code"
+        return 1
     fi
-    return 1
-}
+    case "$http_code" in
+        5*) printf 'unknown||http=%s\n' "$http_code"; return 1 ;;
+    esac
 
-_xmg_warp_sha256() {
-    local f="$1" h=''
-    if command -v sha256sum >/dev/null 2>&1; then
-        h="$(sha256sum "$f" 2>/dev/null | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-        h="$(shasum -a 256 "$f" 2>/dev/null | awk '{print $1}')"
-    elif command -v busybox >/dev/null 2>&1; then
-        h="$(busybox sha256sum "$f" 2>/dev/null | awk '{print $1}')"
-    fi
-    printf '%s' "${h,,}"
-}
-
-# 官方源：只有资产和 SHA256 均验证成功后才替换现有数据。
-_xmg_warp_geo_fetch_official() {
-    local out="$1" base="https://github.com/XTLS/Xray-rules-dat/releases/latest/download"
-    local stage="" sum="" calc="" sz=0 rc=1
-    stage="$(umask 077; mktemp -d "${out}.download.XXXXXX")" || return 1
-    if _xmg_warp_geo_get "$base/geosite.dat.gz" "$stage/geosite.dat.gz" 150 \
-        && _xmg_warp_geo_get "$base/geosite.dat.gz.sha256sum" "$stage/sha256" 30; then
-        read -r sum _ < "$stage/sha256" || true
-        sum="${sum,,}"
-        calc="$(_xmg_warp_sha256 "$stage/geosite.dat.gz")"
-        if [[ "$sum" =~ ^[0-9a-f]{64}$ ]] && [ "$sum" = "$calc" ]; then
-            if gzip -dc "$stage/geosite.dat.gz" > "$stage/geosite.dat" 2>/dev/null; then
-                sz="$(_xmg_warp_geo_size "$stage/geosite.dat")"
-                if [ "$sz" -ge 1048576 ] && [ "$sz" -le 20971520 ] \
-                    && chmod 644 "$stage/geosite.dat" && mv -f "$stage/geosite.dat" "$out"; then
-                    rc=0
-                fi
-            fi
-        else
-            xmg_error "官方地理数据 SHA256 校验失败，保留现有数据"
-        fi
-    fi
-    rm -rf "$stage"
-    return "$rc"
-}
-
-_xmg_warp_geo_download() {
-    _xmg_warp_geo_fetch_official "$1" && return 0
-    xmg_error "官方地理数据下载或校验失败，未使用第三方镜像"
-    return 1
-}
-
-# 确保地理数据就绪；结果写入全局 XMG_WARP_GEO_EFFECTIVE（失败会降为 off）。
-# 必须在当前 shell 直接调用，不要放进 $(...) —— 否则变量回传会丢。
-_xmg_warp_geo_prepare() {
-    local want="${1:-auto}" mode='' dir='' f='' mark='' ts=0 now=0
-    XMG_WARP_GEO_EFFECTIVE="off"
-
-    mode="$(xmg_warp_geo_mode_resolve "$want")"
-    if [ "$mode" = "off" ]; then
-        return 0
+    local low="${body,,}"
+    local cc=""
+    if [[ "$body" =~ \"countryCode\"[[:space:]]*:[[:space:]]*\"([A-Z]{2})\" ]]; then
+        cc="${BASH_REMATCH[1]}"
+    elif [[ "$body" =~ \"GL\"[[:space:]]*:[[:space:]]*\"([A-Z]{2})\" ]]; then
+        cc="${BASH_REMATCH[1]}"
+    elif [[ "$body" =~ \"gl\"[[:space:]]*:[[:space:]]*\"([a-zA-Z]{2})\" ]]; then
+        cc="${BASH_REMATCH[1]^^}"
     fi
 
-    dir="$(xmg_warp_geo_dir)"
-    f="${dir}/geosite.dat"
-    XMG_WARP_GEOSITE_FILE="$f"
-    export XMG_WARP_GEOSITE_FILE
-    mark="${XMG_WARP_GEO_FAIL_MARK:-${XMG_WARP_DIR}/.geodata_failed}"
-
-    if xmg_warp_geo_available; then
-        rm -f "$mark" 2>/dev/null || true
-        XMG_WARP_GEO_EFFECTIVE="$mode"
-        return 0
+    if [[ "$low" == *"youtube premium is not available in your country"* ]] \
+        || { [[ "$low" == *"not available in your country"* ]] && [[ "$low" == *"premium"* ]]; } \
+        || [[ "$body" == *"尚未在您所在的国家/地区推出"* ]] \
+        || [[ "$body" == *"在您所在的国家/地区不可用"* ]] \
+        || [[ "$body" == *"目前无法在您所在的国家/地区使用"* ]] \
+        || [[ "$body" == *"Premium 在您所在的国家"* ]]; then
+        printf 'cn|%s|premium_unavailable\n' "${cc:-CN}"
+        return 10
     fi
 
-    # 测试模式绝不触网：用例要的是确定性的规则结构，不是真实下载
-    if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
-        return 0
+    if [ "$cc" = "CN" ]; then
+        printf 'cn|CN|country_code_cn\n'
+        return 10
     fi
 
-    # 失败负缓存：三个源依次超时要等 24 秒以上，不能让用户每次 enable 都再等一遍。
-    # 24 小时内直接走硬编码，需要重试时用 xmg warp geo update。
-    if [ -f "$mark" ]; then
-        IFS= read -r ts < "$mark" 2>/dev/null || ts=""
-        ts="${ts//[[:space:]]/}"
-        [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
-        now="$(date +%s 2>/dev/null || printf 0)"
-        if [ "$ts" -gt 0 ] && [ "$now" -gt 0 ] && [ $(( now - ts )) -lt 86400 ]; then
-            xmg_info "地理数据 24 小时内获取失败过，本次直接使用硬编码域名 (xmg warp geo update 可强制重试)"
+    if [ "$http_code" = "200" ]; then
+        if [ -n "$cc" ] \
+            || [[ "$low" == *"get youtube premium"* ]] \
+            || [[ "$low" == *"try it free"* ]] \
+            || [[ "$low" == *"youtube premium"* && "$low" == *"offer"* ]] \
+            || [[ "$low" == *"premium_branding"* ]]; then
+            printf 'clean|%s|available\n' "${cc:-OK}"
             return 0
         fi
     fi
 
-    xmg_info "正在获取地理数据文件 (geosite.dat, 约 2.4MB)..."
-    if ! mkdir -p "$dir" 2>/dev/null; then
-        xmg_warn "无法创建地理数据目录: $dir，本次降级为硬编码分流"
-        return 0
-    fi
-    if _xmg_warp_geo_download "$f" && xmg_warp_geo_available; then
-        rm -f "$mark" 2>/dev/null || true
-        xmg_info "地理数据已就绪: $f ($(_xmg_warp_geo_size "$f") 字节)"
-        XMG_WARP_GEO_EFFECTIVE="$mode"
-        return 0
+    printf 'unknown|%s|http=%s\n' "$cc" "$http_code"
+    return 1
+}
+
+_xmg_warp_check_youtube_premium() {
+    local proxy_url="${1:-}"
+    local ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
+        if [ -n "${XMG_MOCK_YT_PREMIUM_BODY+set}" ]; then
+            _xmg_warp_parse_yt_premium_html "${XMG_MOCK_YT_PREMIUM_CODE:-200}" "${XMG_MOCK_YT_PREMIUM_BODY}"
+            return $?
+        fi
+        if [ -n "${XMG_MOCK_YT_PREMIUM_STATUS+set}" ]; then
+            printf '%s\n' "$XMG_MOCK_YT_PREMIUM_STATUS"
+            case "${XMG_MOCK_YT_PREMIUM_STATUS%%|*}" in
+                clean) return 0 ;;
+                cn)    return 10 ;;
+                *)     return 1 ;;
+            esac
+        fi
     fi
 
-    date +%s > "$mark" 2>/dev/null || true
-    xmg_warn "地理数据获取失败，本次分流降级为内置硬编码域名 (核心 AI / 流媒体仍走 WARP)"
-    xmg_info "24 小时内不再自动重试；需要时执行: xmg warp geo update"
+    local -a curl_args=()
+    [ -n "$proxy_url" ] && curl_args=(-x "$proxy_url")
+    local tmp_body="" http_code="000" body="" rc=0
+    tmp_body="$(umask 077; mktemp)" || { printf 'unknown||mktemp_failed\n'; return 1; }
+    http_code="$(curl "${curl_args[@]}" -sSL -A "$ua" \
+        -H "Accept-Language: en-US,en;q=0.9" \
+        -H "Cookie: CONSENT=YES+cb.20210328-17-p0.en+FX+417" \
+        --connect-timeout 5 --max-time 10 \
+        -o "$tmp_body" -w "%{http_code}" \
+        "https://www.youtube.com/premium" 2>/dev/null || echo "000")"
+    body="$(cat "$tmp_body" 2>/dev/null || true)"
+    rm -f -- "$tmp_body" 2>/dev/null || true
+    _xmg_warp_parse_yt_premium_html "$http_code" "$body" || rc=$?
+    return "$rc"
+}
+
+# 探测当前 WARP 出口是否被 YouTube Premium 判定为送中 IP；若是则尝试轮换端点/重注册规避
+_xmg_warp_ensure_clean_ip() (
+    trap '_xmg_warp_stop_ephemeral_socks' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    local max_retry="${1:-${XMG_WARP_CLEAN_MAX_RETRY:-3}}"
+    [[ "$max_retry" =~ ^[0-9]+$ ]] || max_retry=3
+    [ "$max_retry" -le 5 ] || max_retry=5
+
+    local attempt=0 yt_res="" yt_st="" yt_cc="" yt_why="" yt_rc=0
+    local bak_acc="" had_bak=0
+    if [ -f "$XMG_WARP_ACCOUNT_FILE" ]; then
+        bak_acc="$(umask 077; mktemp "${XMG_WARP_DIR}/.account.bak.XXXXXX" 2>/dev/null || true)"
+        if [ -n "$bak_acc" ] && cp -p -- "$XMG_WARP_ACCOUNT_FILE" "$bak_acc" 2>/dev/null; then
+            had_bak=1
+        fi
+    fi
+
+    _probe_once() {
+        local p_url="" used_eph=0 res="" r=0
+        if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
+            res="$(_xmg_warp_check_youtube_premium "")" || r=$?
+            printf '%s\n' "$res"
+            return "$r"
+        fi
+        p_url="$(_xmg_warp_local_socks_proxy_url 2>/dev/null || true)"
+        if [ -z "$p_url" ] && [ -f "$XMG_WARP_ACCOUNT_FILE" ]; then
+            if _xmg_warp_start_ephemeral_socks 2>/dev/null; then
+                p_url="$_XMG_WARP_EPHEMERAL_URL"
+                used_eph=1
+            fi
+        fi
+        if [ -z "$p_url" ]; then
+            printf 'unknown||no_local_proxy\n'
+            return 1
+        fi
+        res="$(_xmg_warp_check_youtube_premium "$p_url")" || r=$?
+        [ "$used_eph" -eq 1 ] && _xmg_warp_stop_ephemeral_socks
+        printf '%s\n' "$res"
+        return "$r"
+    }
+
+    local -a alt_v4_eps=(
+        "162.159.193.1:500"
+        "188.114.96.1:1701"
+        "188.114.97.1:4500"
+        "162.159.195.1:2408"
+    )
+    local -a alt_v6_eps=(
+        "[2606:4700:d0::a29f:c002]:500"
+        "[2606:4700:d1::a29f:c001]:1701"
+        "[2606:4700:d1::a29f:c002]:4500"
+    )
+
+    while true; do
+        yt_rc=0
+        yt_res="$(_probe_once)" || yt_rc=$?
+        IFS='|' read -r yt_st yt_cc yt_why <<< "$yt_res"
+
+        if [ "$yt_st" = "clean" ]; then
+            xmg_info "YouTube Premium 检测通过：非送中 IP (地区: ${yt_cc:-OK})"
+            [ "$had_bak" -eq 1 ] && rm -f -- "$bak_acc" 2>/dev/null || true
+            return 0
+        fi
+        if [ "$yt_st" = "unknown" ]; then
+            xmg_warn "未能确认 YouTube Premium 地区状态 (${yt_why:-unknown})，保留当前 WARP 凭据"
+            [ "$had_bak" -eq 1 ] && rm -f -- "$bak_acc" 2>/dev/null || true
+            return 0
+        fi
+
+        if [ "$attempt" -ge "$max_retry" ]; then
+            xmg_warn "警告：连续检测到疑似送中 IP (YouTube Premium 不可用, 地区: ${yt_cc:-CN})！"
+            xmg_warn "已达最大重试次数 ($max_retry)。可稍后执行 xmg warp rekey / xmg warp optimize 或导入干净凭据: xmg warp import <account.json>"
+            [ "$had_bak" -eq 1 ] && rm -f -- "$bak_acc" 2>/dev/null || true
+            return 10
+        fi
+
+        attempt=$((attempt + 1))
+        xmg_warn "检测到当前 WARP 出口为送中 IP (YouTube Premium 不可用, 地区: ${yt_cc:-CN})，正在尝试规避 ($attempt/$max_retry)..."
+
+        # 前两次轮换不同 Anycast 网段与 UDP 端口（不消耗注册 API 频次），之后重注册新凭据
+        if [ "$attempt" -le 2 ] && [ -f "$XMG_WARP_ACCOUNT_FILE" ]; then
+            local _ei=$((attempt - 1))
+            if xmg_warp_is_ipv6_only; then
+                _xmg_warp_account_set_ep "endpoint_v6" "${alt_v6_eps[$((_ei % ${#alt_v6_eps[@]}))]}"
+            else
+                _xmg_warp_account_set_ep "endpoint_v4" "${alt_v4_eps[$((_ei % ${#alt_v4_eps[@]}))]}"
+            fi
+        else
+            if ! _xmg_warp_register 1; then
+                xmg_warn "重新注册 WARP 凭据失败（可能触发 Cloudflare 429 限频），恢复原有可用凭据"
+                [ "$had_bak" -eq 1 ] && cp -p -- "$bak_acc" "$XMG_WARP_ACCOUNT_FILE" 2>/dev/null || true
+                [ "$had_bak" -eq 1 ] && rm -f -- "$bak_acc" 2>/dev/null || true
+                return 10
+            fi
+        fi
+
+        if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "$(xmg_state_get WARP_ENABLED 0 2>/dev/null || echo 0)" = "1" ]; then
+            xmg_warp_enable global >/dev/null 2>&1 || true
+        fi
+    done
+)
+
+xmg_warp_check_cn_cmd() (
+    trap '_xmg_warp_stop_ephemeral_socks' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    local p_url="" used_eph=0 yt_res="" yt_st="" yt_cc="" yt_why="" rc=0
+    if [ "${XMG_TEST_MODE:-0}" != "1" ]; then
+        p_url="$(_xmg_warp_local_socks_proxy_url 2>/dev/null || true)"
+        if [ -z "$p_url" ] && [ -f "$XMG_WARP_ACCOUNT_FILE" ]; then
+            if _xmg_warp_start_ephemeral_socks 2>/dev/null; then
+                p_url="$_XMG_WARP_EPHEMERAL_URL"
+                used_eph=1
+            fi
+        fi
+    fi
+    yt_res="$(_xmg_warp_check_youtube_premium "$p_url")" || rc=$?
+    [ "$used_eph" -eq 1 ] && _xmg_warp_stop_ephemeral_socks
+    IFS='|' read -r yt_st yt_cc yt_why <<< "$yt_res"
+    case "$yt_st" in
+        clean)
+            xmg_info "YouTube Premium 检测: 非送中 IP (地区: ${yt_cc:-OK})"
+            return 0
+            ;;
+        cn)
+            xmg_warn "YouTube Premium 检测: 疑似送中 IP (${yt_why}, 地区: ${yt_cc:-CN})！"
+            return 10
+            ;;
+        *)
+            xmg_warn "YouTube Premium 检测: 无法确定 (${yt_why:-unknown})"
+            return 1
+            ;;
+    esac
+)
+
+xmg_warp_rekey_cmd() {
+    [ "${XMG_TEST_MODE:-0}" = "1" ] || xmg_require_root
+    _xmg_warp_register 1 || return 1
+    if [ "$(xmg_state_get WARP_ENABLED 0 2>/dev/null || echo 0)" = "1" ]; then
+        xmg_warp_enable global || return 1
+    fi
+    _xmg_warp_ensure_clean_ip "${XMG_WARP_CLEAN_MAX_RETRY:-3}" || true
+}
+
+xmg_warp_stack_cmd() {
+    _xmg_warp_load_state || return 1
+    local req="${1:-}"
+    if [ -z "$req" ]; then
+        local cur=""
+        cur="$(_xmg_warp_get_stack)"
+        printf '当前 WARP 协议栈: %s (%s)\n' "$cur" "$(_xmg_warp_stack_label "$cur")"
+        return 0
+    fi
+    local norm=""
+    norm="$(_xmg_warp_norm_stack "$req")" || {
+        xmg_error "非法 WARP 协议栈: '$req'（仅支持 ipv4 / ipv6 / dual）"
+        return 2
+    }
+    if [ "$(xmg_state_get WARP_ENABLED 0 2>/dev/null || echo 0)" = "1" ]; then
+        xmg_warp_enable global --stack "$norm"
+        return $?
+    fi
+    if declare -F xmg_state_set >/dev/null 2>&1; then
+        xmg_state_set WARP_STACK "$norm" || return 1
+    fi
+    _xmg_warp_env_set "WARP_STACK=$norm" || true
+    xmg_info "已设置 WARP 协议栈为: $norm ($(_xmg_warp_stack_label "$norm"))，启用 WARP 时生效"
     return 0
 }
 
@@ -1640,8 +1857,7 @@ _xmg_warp_render_managed_config() {
 
 xmg_warp_enable() {
     _xmg_warp_load_state || return 1
-    local mode="${1:-global}"
-    local geo_want=""
+    local req_stack="" avoid_cn=0
     local -A _warp_stage_before=()
     if declare -p XMG_STATE_STAGE >/dev/null 2>&1; then
         local _stage_key
@@ -1649,71 +1865,72 @@ xmg_warp_enable() {
     fi
     [ "${XMG_TEST_MODE:-0}" = "1" ] || xmg_require_root
 
-    # 第二种写法是 xmg warp enable routing --geo slim|std|full|off|auto
-    if [ "${2:-}" = "--geo" ]; then
-        geo_want="${3:-auto}"
-    elif [ -n "${2:-}" ]; then
-        geo_want="$2"
-    fi
-    case "$geo_want" in
-        ''|auto|off|slim|std|full) ;;
-        *)
-            xmg_warn "未知地理数据档位: '$geo_want'，按 auto 处理"
-            geo_want="auto"
-            ;;
-    esac
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            global)
+                shift
+                ;;
+            routing|--geo|--geo=*)
+                xmg_error "WARP 已重构为纯全局出站模式，不再支持 routing 或 --geo 参数"
+                xmg_warn "如需开启 Xray 回国流量/去广告/内网拦截，请执行: xmg xray geo on"
+                return 2
+                ;;
+            --stack)
+                req_stack="${2:-}"
+                [ -n "$req_stack" ] || { xmg_error "--stack 需要参数: ipv4 / ipv6 / dual"; return 2; }
+                shift 2
+                ;;
+            --stack=*)
+                req_stack="${1#--stack=}"
+                shift
+                ;;
+            --avoid-cn)
+                avoid_cn=1
+                shift
+                ;;
+            *)
+                xmg_error "非法参数: '$1'（用法: xmg warp enable [global] [--stack ipv4|ipv6|dual] [--avoid-cn]）"
+                return 2
+                ;;
+        esac
+    done
 
-    # 模式必须先归一：任意字符串都会被当作 global 注入，但非法值会原样写进
-    # state.env，之后每次 xmg proxy apply 都在校验阶段被判非法，只能手改文件恢复。
-    case "$mode" in
-        global|routing) ;;
-        *)
-            xmg_error "非法 WARP 模式: '$mode'（仅支持 global / routing）"
+    local eff_stack=""
+    if [ -n "$req_stack" ]; then
+        eff_stack="$(_xmg_warp_norm_stack "$req_stack")" || {
+            xmg_error "非法 WARP 协议栈: '$req_stack'（仅支持 ipv4 / ipv6 / dual）"
             return 2
-            ;;
-    esac
-
-    if [ "$mode" = "routing" ]; then
-        xmg_info "正在启用 Xray 原生 WireGuard (WARP) 出站【流媒体与 AI 智能分流模式】..."
+        }
     else
-        xmg_info "正在启用 Xray 原生 WireGuard (WARP) 出站【全局清洁出站接管模式】..."
-        xmg_info "核心目标: 彻底隐藏高污染本机 IP，节点代理流量全局默认走 WARP 出口"
+        eff_stack="$(_xmg_warp_get_stack)"
     fi
 
-    # routing 专属：确保地理数据就绪。
-    # 下载或校验失败只降级为硬编码，不阻断启用 —— 分流失效比「完全没网」更可接受。
-    local geo_effective=""
-    if [ "$mode" = "routing" ]; then
-        if [ -z "$geo_want" ]; then
-            geo_want="$(_xmg_render_get_val WARP_GEO_MODE auto)"
-        fi
-        _xmg_warp_geo_prepare "$geo_want"
-        geo_effective="$XMG_WARP_GEO_EFFECTIVE"
-        if [ "$geo_effective" = "off" ]; then
-            xmg_info "地理数据档位: off (使用内置硬编码域名，零 dat 加载开销)"
-        else
-            xmg_info "地理数据档位: $geo_effective (geosite 标签已合并进分流规则)"
-        fi
-    fi
+    xmg_info "正在启用 Xray 原生 WireGuard (WARP) 出站【全局清洁接管模式 | 协议栈: $(_xmg_warp_stack_label "$eff_stack")】..."
+    xmg_info "说明: GEO 分流已独立至 Xray 管理 (xmg xray geo)；WARP 仅负责全局清洁出口"
 
     # 1. 确保账号凭据就绪 (含 client_id / reserved)
     if [ ! -f "$XMG_WARP_ACCOUNT_FILE" ]; then
         _xmg_warp_register 0 || return 1
     fi
 
-    # 确保宿主机网络栈变量已探测就绪，避免路由分流与端点选择误判为 IPv4
+    # 确保宿主机网络栈变量已探测就绪，避免端点与策略误判
     _xmg_warp_ensure_net_detected
 
-    # 2. 提取凭据并 stage 到 state 内存中
+    # 2. 提取凭据并校验所选 WARP_STACK 地址可用性
     local WARP_ACC_PRIVKEY="" WARP_ACC_PUBKEY="" WARP_ACC_IPV4="" WARP_ACC_IPV6="" WARP_ACC_ENDPOINT="" WARP_ACC_RESERVED=""
     _xmg_warp_get_account_vars || return 1
+    if [ "$eff_stack" = "ipv4" ] && [ -z "$WARP_ACC_IPV4" ]; then
+        xmg_error "WARP 账号缺少 IPv4 地址，无法启用仅 IPv4 栈（可改用 --stack dual 或 --stack ipv6）"
+        return 1
+    fi
+    if [ "$eff_stack" = "ipv6" ] && [ -z "$WARP_ACC_IPV6" ]; then
+        xmg_error "WARP 账号缺少 IPv6 地址，无法启用仅 IPv6 栈（可改用 --stack dual 或 --stack ipv4）"
+        return 1
+    fi
 
     if declare -F xmg_state_stage >/dev/null 2>&1; then
         xmg_state_stage WARP_ENABLED 1
-        xmg_state_stage WARP_MODE "$mode"
-        if [ "$mode" = "routing" ] && [ -n "$geo_want" ]; then
-            xmg_state_stage WARP_GEO_MODE "$geo_want"
-        fi
+        xmg_state_stage WARP_STACK "$eff_stack"
         xmg_state_stage WARP_ENDPOINT "$WARP_ACC_ENDPOINT"
         xmg_state_stage WARP_PRIVATE_KEY "$WARP_ACC_PRIVKEY"
         xmg_state_stage WARP_PUBLIC_KEY "$WARP_ACC_PUBKEY"
@@ -1723,18 +1940,12 @@ xmg_warp_enable() {
     fi
 
     # 3. 导出出站片段供兼容使用
-    xmg_warp_export_xray_outbound "$XMG_WARP_XRAY_OUTBOUND" || return 1
+    xmg_warp_export_xray_outbound "$XMG_WARP_XRAY_OUTBOUND" "$eff_stack" || return 1
 
-    # 4. warp.env 的写入推迟到配置注入成功之后
-    #    提前写会让 xmg warp status（只读 warp.env）在注入失败时报「已启用」，
-    #    而配置文件里根本没有 warp-out
-
-    # 5. 定位当前生效的 Xray 主配置
+    # 4. 定位当前生效的 Xray 主配置
     local xray_cfg=""
     xray_cfg="$(_xmg_warp_find_xray_config)"
     xmg_info "定位到生效的 Xray 主配置文件: $xray_cfg"
-    # 把实际生效路径交给 xray.sh 的硬重启：否则 unit 自愈会按默认路径回写，
-    # 服务被拉起后读的是另一份配置，表现为「改了却没生效，必须手工重启」
     [ -n "$xray_cfg" ] && export XMG_XRAY_CONFIG="$xray_cfg"
 
     local bak="" txn_dir="" txn_cfg="" txn_state="" txn_env=""
@@ -1746,7 +1957,6 @@ xmg_warp_enable() {
     txn_env_existed="$(_xmg_warp_snapshot_file "$XMG_WARP_ENV_FILE" "$txn_env")" || { rm -f "$txn_cfg" "$txn_state"; return 1; }
 
     if [ -f "$xray_cfg" ]; then
-        # ===== 增量无损合成: 100% 保留现有所有 inbounds/节点/证书/路由，仅注入/置顶 warp-out =====
         local warp_json=""
         warp_json="$(cat "$XMG_WARP_XRAY_OUTBOUND" 2>/dev/null || true)"
         if [ -z "$warp_json" ]; then
@@ -1765,77 +1975,35 @@ xmg_warp_enable() {
         local merged_ok=0
 
         local ssh_p=22
-        if declare -F xmg_ssh_get_port >/dev/null 2>&1; then
+        if declare -F _xmg_render_self_ssh_port >/dev/null 2>&1; then
+            ssh_p="$(_xmg_render_self_ssh_port)"
+        elif [ -n "${XMG_SSH_PORT:-}" ]; then
+            ssh_p="$XMG_SSH_PORT"
+        elif declare -F xmg_ssh_get_port >/dev/null 2>&1; then
             ssh_p="$(xmg_ssh_get_port 2>/dev/null || echo 22)"
+        elif [ "${XMG_TEST_MODE:-0}" != "1" ] && command -v sshd >/dev/null 2>&1; then
+            ssh_p="$(sshd -T 2>/dev/null | awk 'tolower($1)=="port"{print $2; exit}' || echo 22)"
         fi
         [[ "$ssh_p" =~ ^[0-9]+$ ]] && [ "$ssh_p" -gt 0 ] && [ "$ssh_p" -le 65535 ] || ssh_p=22
 
         if [ "${XMG_WARP_NO_JQ:-0}" != "1" ] && command -v jq >/dev/null 2>&1; then
             local jq_file="$txn_dir/merge.jq"
-            if [ "$mode" = "routing" ]; then
-                local _wtun="" _wfb=0 _wcond="[]" v6_fallback_rule=""
-                _wtun="$(_xmg_warp_tunnel_family "$WARP_ACC_IPV4" "$WARP_ACC_IPV6")"
-                if _xmg_warp_need_ip_match "$_wtun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}"; then
-                    _wfb=1
-                fi
-                # 只有「隧道单栈 + 宿主有另一族」才给域名规则挂 ip 条件。
-                # 双栈隧道没有「承载族」概念，硬拼会得到空串，内核直接报
-                # illegal ip rule / unsupported address family，整份配置起不来。
-                if _xmg_warp_family_fallback "$_wtun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}"; then
-                    local _wc=""
-                    _wc="$(_xmg_warp_carrier_cidr "$_wtun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}")"
-                    if [ -n "$_wc" ]; then
-                        _wcond="[\"$_wc\"]"
-                    fi
-                fi
-                # 宿主缺失、隧道能承载的那一族全量走 WARP（纯 v4 宿主 + 双栈隧道 → ::/0）
-                local _wonly=""
-                _wonly="$(_xmg_warp_tunnel_only_cidr "$_wtun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}" || true)"
-                if [ -n "$_wonly" ]; then
-                    # 全量网段前必须先放行私有/保留段，否则回环与内网目标会被吞进隧道
-                    v6_fallback_rule="$(printf ', { "type": "field", "outboundTag": "direct", "ip": %s }, { "type": "field", "outboundTag": "warp-out", "ip": [ "%s" ] }' "$(_xmg_warp_private_cidrs_json)" "$_wonly")"
-                fi
-                cat > "$jq_file" << EOF_ROUTING_JQ
-(.outbounds = (
-  [ (.outbounds // [])[] | select(.tag != "warp-out") |
-    if .protocol == "freedom" then
-      (if .settings and .settings.domainStrategy then
-         .streamSettings = (.streamSettings // {}) |
-         .streamSettings.sockopt = (.streamSettings.sockopt // {}) |
-         .streamSettings.sockopt.domainStrategy = (.streamSettings.sockopt.domainStrategy // .settings.domainStrategy) |
-         del(.settings.domainStrategy)
-       else . end) |
-      .settings = (.settings // {}) |
-      .settings.finalRules = [
-        {
-          "action": "allow",
-          "network": "tcp",
-          "port": "$ssh_p"
-        },
-        {
-          "action": "allow"
-        }
-      ]
-    else . end
-  ] + [ $warp_json ]
-)) |
-(.routing = (.routing // { "domainStrategy": "AsIs", "rules": [] })) |
-(.routing.domainStrategy = (if \$warp_fb then "IPIfNonMatch" else (.routing.domainStrategy // "AsIs") end)) |
-(.routing.rules = (
-  [ (.routing.rules // [])[] |
-    select(
-      (.outboundTag // "") != "warp-out"
-      and ((.port // "") | tostring) != "$ssh_p"
-      and ((((.outboundTag // "") == "direct") and (((.ip // []) | index("10.0.0.0/8")) != null) and (((.ip // []) | index("fc00::/7")) != null)) | not)
-    )
-  ] + [
-    ({ "type": "field", "outboundTag": "warp-out", "domain": \$domains }
-     + (if (\$warp_ip_cond | length) > 0 then { "ip": \$warp_ip_cond } else {} end))$v6_fallback_rule
-  ]
-))
-EOF_ROUTING_JQ
+            # 构建严格限定本机 IP/域名的自连 SSH 直连规则，防止经代理 SSH 连代理机自身失联
+            local self_ips_json="[]" self_dom="" self_ssh_rules="[]"
+            if declare -F _xmg_render_self_ips >/dev/null 2>&1; then
+                self_ips_json="$(_xmg_render_self_ips | jq -Rsc 'split("\n") | map(select(length > 0))' 2>/dev/null || printf '[]')"
             else
-                cat > "$jq_file" << EOF_GLOBAL_JQ
+                self_ips_json='["127.0.0.1/32","::1/128"]'
+            fi
+            if declare -F _xmg_render_self_ssh_domain >/dev/null 2>&1; then
+                self_dom="$(_xmg_render_self_ssh_domain 2>/dev/null || true)"
+            fi
+            self_ssh_rules="$(jq -nc --arg p "$ssh_p" --argjson ips "$self_ips_json" --arg dom "$self_dom" '
+              (if ($ips | length) > 0 then [{"type":"field","network":"tcp","port":$p,"ip":$ips,"outboundTag":"direct"}] else [] end) +
+              (if ($dom | length) > 0 then [{"type":"field","network":"tcp","port":$p,"domain":["full:"+$dom],"outboundTag":"direct"}] else [] end)
+            ' 2>/dev/null || printf '[]')"
+
+            cat > "$jq_file" << EOF_GLOBAL_JQ
 (.outbounds = (
   [ $warp_json ] + [ (.outbounds // [])[] | select(.tag != "warp-out") |
     if .protocol == "freedom" then
@@ -1847,52 +2015,39 @@ EOF_ROUTING_JQ
        else . end) |
       .settings = (.settings // {}) |
       .settings.finalRules = [
-        {
-          "action": "allow",
-          "network": "tcp",
-          "port": "$ssh_p"
-        },
-        {
-          "action": "allow"
-        }
+        { "action": "allow", "network": "tcp", "port": "$ssh_p" },
+        { "action": "allow" }
       ]
     else . end
   ]
 )) |
-(.routing = (.routing // {})) |
-(if (.routing.rules // null) != null then
-   .routing.rules = (
-     [ (.routing.rules // [])[] |
-       select(
-         (.outboundTag // "") != "warp-out"
-         and ((.port // "") | tostring) != "$ssh_p"
-         and ((((.outboundTag // "") == "direct") and (((.ip // []) | index("10.0.0.0/8")) != null) and (((.ip // []) | index("fc00::/7")) != null)) | not)
-       ) ]
-   )
- else . end) |
-(if ((.routing.rules // []) | length) == 0 then del(.routing) else . end)
+# 清除遗留 warp-out 规则与无 IP/域名约束的旧 port==ssh_p 全局直连规则（或旧版托管自连 SSH 规则），
+# 但完整保留 blocked / Xray GEO / 用户针对其他远端主机的自定义规则
+[ ((.routing // {}).rules // [])[] |
+  select(
+    (.outboundTag // "") != "warp-out"
+    and (
+      ((.outboundTag // "") == "direct" and ((.port // "") | tostring) == "$ssh_p" and (
+        ((((.ip // []) | length) == 0) and (((.domain // []) | length) == 0))
+        or ((.network // "") == "tcp" and ((.ip // []) | length) > 0 and all((.ip // [])[]; . as \$x | (\$self_ips | index(\$x)) != null))
+        or ((.network // "") == "tcp" and \$self_dom != "" and (.domain // []) == ["full:" + \$self_dom])
+      )) | not
+    )
+    and ((((.outboundTag // "") == "direct") and (((.ip // []) | index("10.0.0.0/8")) != null) and (((.ip // []) | index("fc00::/7")) != null)) | not)
+  )
+] as \$kept_rules |
+(\$self_ssh_rules + \$kept_rules) as \$final_rules |
+if (\$final_rules | length) > 0 then
+  .routing = ((.routing // { "domainStrategy": "AsIs" }) | .rules = \$final_rules)
+else
+  del(.routing)
+end
 EOF_GLOBAL_JQ
-            fi
-            # 分流域名清单由 render.sh 统一生成（硬编码 + geosite 标签），
-            # jq 只负责把数组塞进配置，不再自己持有域名列表。
-            local domains_json="[]"
-            local _wfb_json="false"
-            if [ "$mode" = "routing" ]; then
-                domains_json="$(xmg_warp_routing_domains_json "${geo_effective:-off}")"
-            fi
-            if [ "${_wfb:-0}" -eq 1 ]; then
-                _wfb_json="true"
-            fi
-            if jq --argjson domains "$domains_json" \
-                  --argjson warp_fb "$_wfb_json" \
-                  --argjson warp_ip_cond "${_wcond:-[]}" \
-                  -f "$jq_file" < "$xray_cfg" > "$tmp_cfg" 2>/dev/null; then
+            if jq --argjson self_ssh_rules "$self_ssh_rules" --argjson self_ips "$self_ips_json" --arg self_dom "$self_dom" -f "$jq_file" < "$xray_cfg" > "$tmp_cfg" 2>/dev/null; then
                 merged_ok=1
-            else
-                rm -f "$jq_file" "$tmp_cfg" 2>/dev/null || true
             fi
+            rm -f "$jq_file" 2>/dev/null || true
         else
-            # 无 jq：XMG 托管配置交给纯 Bash 渲染器重建，外部配置直接报错
             local _rrc=0
             _xmg_warp_render_managed_config "$xray_cfg" "$tmp_cfg" || _rrc=$?
             if [ "$_rrc" -eq 0 ]; then
@@ -1910,7 +2065,7 @@ EOF_GLOBAL_JQ
         fi
 
         if [ "$merged_ok" -eq 1 ]; then
-            local xray_bin=""
+            local xray_bin="" asset_dir=""
             if declare -F xmg_xray_get_bin >/dev/null 2>&1; then
                 xray_bin="$(xmg_xray_get_bin 2>/dev/null || true)"
             elif command -v xray >/dev/null 2>&1; then
@@ -1918,77 +2073,40 @@ EOF_GLOBAL_JQ
             elif [ -x /usr/local/bin/xray ]; then
                 xray_bin="/usr/local/bin/xray"
             fi
+            asset_dir="${XMG_XRAY_ASSET_DIR:-${XMG_CORE_GEODATA_DIR:-/usr/local/share/xray}}"
 
-            # 单栈主机 + WARP 全局接管：把 DNS/出站策略从 UseIPv6 放开为 UseIP
-            if ! _xmg_warp_relax_stack_strategy "$tmp_cfg" "$mode" "$WARP_ACC_IPV4"; then
+            local _eff_v4="" _eff_v6=""
+            [ "$eff_stack" != "ipv6" ] && _eff_v4="$WARP_ACC_IPV4"
+            [ "$eff_stack" != "ipv4" ] && _eff_v6="$WARP_ACC_IPV6"
+            if ! _xmg_warp_relax_stack_strategy "$tmp_cfg" "global" "$_eff_v4"; then
                 rm -f "$tmp_cfg" 2>/dev/null || true
-                if [ -n "${jq_file:-}" ]; then rm -f "$jq_file" 2>/dev/null || true; fi
                 _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
                 return 1
+            fi
+            # 单栈宿主机切换 WARP_STACK 后，若隧道不再提供缺失协议族，必须把 dns.queryStrategy 收紧回宿主原生协议族
+            if xmg_warp_is_ipv6_only && [ -z "$_eff_v4" ]; then
+                _xmg_warp_restore_stack_strategy "$tmp_cfg" >/dev/null 2>&1 || true
+            elif [ "${XMG_NET_IPV4:-}" = "1" ] && [ "${XMG_NET_IPV6:-}" = "0" ] && [ -z "$_eff_v6" ]; then
+                if [ "${XMG_WARP_NO_JQ:-0}" != "1" ] && command -v jq >/dev/null 2>&1; then
+                    local _tight_tmp="${tmp_cfg}.tight"
+                    if jq 'if (.dns // {}).queryStrategy == "UseIP" then .dns.queryStrategy = "UseIPv4" else . end' "$tmp_cfg" > "$_tight_tmp" 2>/dev/null && [ -s "$_tight_tmp" ]; then
+                        mv -f "$_tight_tmp" "$tmp_cfg" || rm -f "$_tight_tmp" 2>/dev/null || true
+                    else
+                        rm -f "$_tight_tmp" 2>/dev/null || true
+                    fi
+                fi
             fi
 
             if [ -n "$xray_bin" ] && [ -x "$xray_bin" ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; then
                 local test_out=""
-                if ! test_out="$("$xray_bin" run -test -format json -c "$tmp_cfg" 2>&1)"; then
-                    # geosite 标签名在不同 dat 版本间有差异，且内核在配置解析期就会失败。
-                    # 整块回滚会让用户误判「WARP 不可用」，所以先自动回退硬编码再校验一次。
-                    if [ "$mode" = "routing" ] && [ "${geo_effective:-off}" != "off" ]; then
-                        xmg_warn "含 geosite 规则的配置未通过内核校验，自动回退硬编码域名重试..."
-                        geo_effective="off"
-                        local fallback_ok=0
-                        if [ -f "${jq_file:-/nonexistent}" ]; then
-                            domains_json="$(xmg_warp_routing_domains_json off)"
-                            jq --argjson domains "$domains_json" \
-                               --argjson warp_fb "$_wfb_json" \
-                               --argjson warp_ip_cond "${_wcond:-[]}" \
-                                            -f "$jq_file" < "$xray_cfg" > "$tmp_cfg" 2>/dev/null && fallback_ok=1
-                        else
-                            # 纯 Bash 渲染路径：用环境开关强制关掉 geosite 重渲染托管配置
-                            XMG_WARP_GEO_DISABLE=1 _xmg_warp_render_managed_config "$xray_cfg" "$tmp_cfg" && fallback_ok=1
-                        fi
-                        if [ "$fallback_ok" -eq 1 ]; then
-                            if ! _xmg_warp_relax_stack_strategy "$tmp_cfg" "$mode" "$WARP_ACC_IPV4"; then
-                                rm -f "$tmp_cfg" 2>/dev/null || true
-                                if [ -n "${jq_file:-}" ]; then rm -f "$jq_file" 2>/dev/null || true; fi
-                                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
-                                return 1
-                            fi
-                            if ! test_out="$("$xray_bin" run -test -format json -c "$tmp_cfg" 2>&1)"; then
-                                xmg_error "回退后仍校验失败，取消应用，详细错误信息如下:"
-                                printf '%s\n' "$test_out" >&2
-                                rm -f "$tmp_cfg" 2>/dev/null || true
-                                [ -n "${jq_file:-}" ] && rm -f "$jq_file" 2>/dev/null
-                                _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
-                                return 1
-                            fi
-                            xmg_info "已回退为硬编码分流规则，并通过内核校验"
-                            # 状态必须同步降级：否则下一次 proxy apply 走 render.sh 重渲染时，
-                            # 会按 state 里的原档位把 geosite 加回来，再撞一次同样的校验失败，
-                            # 而用户看到的是「改个端口就失败」，根本联想不到是地理数据。
-                            geo_want="off"
-                            geo_effective="off"
-                            if declare -F xmg_state_stage >/dev/null 2>&1; then
-                                xmg_state_stage WARP_GEO_MODE off
-                            fi
-                        else
-                            xmg_error "回退硬编码规则失败，取消应用"
-                            rm -f "$tmp_cfg" 2>/dev/null || true
-                            [ -n "${jq_file:-}" ] && rm -f "$jq_file" 2>/dev/null
-                            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
-                            return 1
-                        fi
-                    else
-                        xmg_error "Xray 内核校验新配置失败，取消应用，详细错误信息如下:"
-                        printf '%s\n' "$test_out" >&2
-                        rm -f "$tmp_cfg" 2>/dev/null || true
-                        [ -n "${jq_file:-}" ] && rm -f "$jq_file" 2>/dev/null
-                        _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
-                        return 1
-                    fi
+                if ! test_out="$(XRAY_LOCATION_ASSET="$asset_dir" "$xray_bin" run -test -format json -c "$tmp_cfg" 2>&1)"; then
+                    xmg_error "Xray 内核校验新配置失败，取消应用，详细错误信息如下:"
+                    printf '%s\n' "$test_out" >&2
+                    rm -f "$tmp_cfg" 2>/dev/null || true
+                    _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+                    return 1
                 fi
-                [ -n "${jq_file:-}" ] && rm -f "$jq_file" 2>/dev/null
             fi
-            [ -n "${jq_file:-}" ] && rm -f "$jq_file" 2>/dev/null || true
 
             if ! _xmg_warp_preserve_file_mode "$xray_cfg" "$tmp_cfg" || ! mv -f "$tmp_cfg" "$xray_cfg"; then
                 rm -f "$tmp_cfg" 2>/dev/null || true
@@ -2001,9 +2119,6 @@ EOF_GLOBAL_JQ
                 cp -f "$xray_cfg" "$alt_cfg" 2>/dev/null || true
             fi
 
-            # 机型参数可能随版本升级变化（例如 GOMEMLIMIT 分档口径调整），
-            # 借这次重启顺手刷新 drop-in / init 脚本，否则用户升级后参数仍停在旧值。
-            # xray.sh 是懒加载的，这里必须先显式拉起来，否则函数不存在会静默跳过。
             _warp_load_xray_lib 2>/dev/null || true
             if declare -F xmg_xray_patch_systemd_unit >/dev/null 2>&1; then
                 xmg_xray_patch_systemd_unit "$xray_cfg" >/dev/null 2>&1 || true
@@ -2011,11 +2126,7 @@ EOF_GLOBAL_JQ
                 xmg_core_patch_systemd_unit "$xray_cfg" >/dev/null 2>&1 || true
             fi
 
-            if [ "$mode" = "routing" ]; then
-                xmg_info "Xray 配置增量注入完成: 原有所有入站节点/证书/端口 100% 毫发无损，已追加 warp-out 流媒体/AI 智能分流"
-            else
-                xmg_info "Xray 配置增量注入完成: 原有所有入站节点/证书/端口 100% 毫发无损，warp-out 已设为默认清洁出站接管"
-            fi
+            xmg_info "Xray 配置增量注入完成: 原有入站/证书/GEO 规则完整保留，warp-out 已置顶为全局出站"
         else
             rm -f "$tmp_cfg" 2>/dev/null || true
             xmg_error "增量注入 WARP 出站失败，取消应用"
@@ -2023,16 +2134,11 @@ EOF_GLOBAL_JQ
             return 1
         fi
 
-        # 仅同步状态草稿记录，绝对不调用全量重新渲染覆写的 xmg_state_commit
-        # 不再用 "-f $XMG_STATE_FILE" 做守卫：首装即启 WARP 时 state.env 还不存在，
-        # 跳过落盘会让下一次 xmg proxy apply 按默认值把 warp-out 静默撤掉。
-        # commit_draft 自身会创建目录与文件。
         if declare -F xmg_state_commit_draft >/dev/null 2>&1 && ! xmg_state_commit_draft >/dev/null 2>&1; then
             _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
             return 1
         fi
     else
-        # 仅当宿主机完全不存在任何 Xray 配置文件时，才通过模板生成初始骨架配置
         if declare -F xmg_state_commit >/dev/null 2>&1; then
             local _tc_set=0
             if [ "${XMG_TEST_MODE:-0}" = "1" ] && [ -z "${XMG_XRAY_CONFIG_TESTCMD:-}" ]; then
@@ -2050,21 +2156,11 @@ EOF_GLOBAL_JQ
         fi
     fi
 
-    # 4.5 配置已成功落盘，此刻才把启用状态写进 warp.env（兼容副本，纯 Bash 零 sed）
-    if [ "$mode" = "routing" ]; then
-        _xmg_warp_env_set "WARP_ENABLED=1" "WARP_MODE=$mode" "WARP_GEO_MODE=${geo_want:-auto}" || {
-            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
-            return 1
-        }
-    else
-        _xmg_warp_env_set "WARP_ENABLED=1" "WARP_MODE=$mode" || {
-            _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
-            return 1
-        }
-    fi
-    # 事务快照保留到服务重启确认成功。
+    _xmg_warp_env_set "WARP_ENABLED=1" "WARP_STACK=$eff_stack" || {
+        _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
+        return 1
+    }
 
-    # 6. 清理任何可能存在的第三方 wireproxy 残留服务
     if [ "${XMG_TEST_MODE:-0}" != "1" ] && _warp_can_manage_service; then
         xmg_svc_stop xmg-warp >/dev/null 2>&1 || true
         xmg_svc_disable xmg-warp >/dev/null 2>&1 || true
@@ -2074,13 +2170,9 @@ EOF_GLOBAL_JQ
         xmg_svc_reload_manager
     fi
 
-    # 7. 无论服务当前是否在运行，都要走一次硬重启（停→启→验证 active）
-    #    WARP 出站只在进程启动时建立，配置变了必须换进程；服务已停时也要拉起
-    #    若外层升级/批量流水线显式设置 XMG_PROXY_NO_RELOAD=1，则跳过重启交由外层统一单次重启
     if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ]; then
         local s_name="${XMG_XRAY_SERVICE:-xray}"
         if ! _warp_can_manage_service; then
-            # 无服务管理器不能回滚：配置本身是好的，只是本环境无法托管进程
             _warp_warn_manual_restart "生效"
         elif ! _warp_restart_xray 2>/dev/null; then
             xmg_error "重启 $s_name 服务失败，正在自动回滚 WARP 配置..."
@@ -2094,9 +2186,11 @@ EOF_GLOBAL_JQ
 
     rm -f "$txn_cfg" "$txn_state" "$txn_env"
     rmdir "$txn_dir" 2>/dev/null || true
-    xmg_info "Xray WARP 出站已成功启用 (出站标签: warp-out, 模式: $mode)"
+    xmg_info "Xray WARP 全局出站已启用 (标签: warp-out, 协议栈: $(_xmg_warp_stack_label "$eff_stack"))"
     xmg_info "配置片段位置: $XMG_WARP_XRAY_OUTBOUND"
-    xmg_info "宿主机 100% 零侵入、零网卡接管、零系统路由改动，SSH 物理级绝对防断网！"
+    if [ "$avoid_cn" -eq 1 ]; then
+        _xmg_warp_ensure_clean_ip "${XMG_WARP_CLEAN_MAX_RETRY:-3}" || true
+    fi
     return 0
 }
 
@@ -2301,6 +2395,7 @@ _xmg_warp_restore_stack_strategy() {
     local cfg="$1"
 
     [ -f "$cfg" ] || return 0
+    _xmg_warp_ensure_net_detected
     xmg_warp_is_ipv6_only || return 0
 
     if [ "${XMG_WARP_NO_JQ:-0}" != "1" ] && command -v jq >/dev/null 2>&1; then
@@ -2309,6 +2404,7 @@ _xmg_warp_restore_stack_strategy() {
             (if (.dns // {}).queryStrategy == "UseIP" then .dns.queryStrategy = "UseIPv6" else . end)
             | (.outbounds // []) |= map(
                 if (((.streamSettings // {}).sockopt // {}).domainStrategy // "") == "UseIP"
+                   or (((.streamSettings // {}).sockopt // {}).domainStrategy // "") == "UseIPv4v6"
                 then .streamSettings.sockopt.domainStrategy = "UseIPv6"
                 else . end)
         ' "$cfg" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
@@ -2337,6 +2433,8 @@ _xmg_warp_restore_stack_strategy() {
 
 xmg_warp_disable() {
     _xmg_warp_load_state || return 1
+    # 停用前务必确保网络栈探测已完成，否则纯 IPv6 主机可能无法正确恢复 UseIPv6
+    _xmg_warp_ensure_net_detected
     local -A _warp_stage_before=()
     if declare -p XMG_STATE_STAGE >/dev/null 2>&1; then
         local _stage_key
@@ -2443,8 +2541,8 @@ EOF_DISABLE_JQ
             fi
 
             if [ -n "$xray_bin" ] && [ -x "$xray_bin" ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; then
-                local test_out=""
-                if ! test_out="$("$xray_bin" run -test -format json -c "$tmp_cfg" 2>&1)"; then
+                local test_out="" _asset_dir="${XMG_XRAY_ASSET_DIR:-${XMG_CORE_GEODATA_DIR:-/usr/local/share/xray}}"
+                if ! test_out="$(XRAY_LOCATION_ASSET="$_asset_dir" "$xray_bin" run -test -format json -c "$tmp_cfg" 2>&1)"; then
                     xmg_error "Xray 内核校验新配置失败，取消停用 WARP:"
                     printf '%s\n' "$test_out" >&2
                     rm -f "$tmp_cfg" 2>/dev/null || true
@@ -2508,11 +2606,50 @@ EOF_DISABLE_JQ
 
 xmg_warp_auto_apply() {
     [ "${XMG_TEST_MODE:-0}" = "1" ] || xmg_require_root
+    local req_stack="" req_port=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --stack)
+                if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+                    xmg_error "--stack 需要参数: ipv4 / ipv6 / dual"
+                    return 2
+                fi
+                req_stack="$2"
+                shift 2
+                ;;
+            --stack=*)
+                req_stack="${1#--stack=}"
+                shift
+                ;;
+            --port)
+                if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+                    xmg_error "--port 需要指定端口号 (1-65535)"
+                    return 2
+                fi
+                req_port="$2"
+                shift 2
+                ;;
+            --port=*)
+                req_port="${1#--port=}"
+                shift
+                ;;
+            *) shift ;;
+        esac
+    done
+    if [ -n "$req_stack" ]; then
+        req_stack="$(_xmg_warp_norm_stack "$req_stack")" || {
+            xmg_error "非法 WARP 协议栈: '$req_stack'（仅支持 ipv4 / ipv6 / dual）"
+            return 2
+        }
+    fi
+    if [ -n "$req_port" ] && { ! [[ "$req_port" =~ ^[0-9]+$ ]] || [ "$req_port" -lt 1 ] || [ "$req_port" -gt 65535 ]; }; then
+        xmg_error "非法端点端口: '$req_port'（有效范围 1-65535，Cloudflare 支持 2408/500/1701/4500）"
+        return 2
+    fi
+
     xmg_info "=================================================================="
-    xmg_info "正在执行 Xray 原生 WireGuard (WARP) 出站全自动极速配置..."
-    xmg_info "核心目标: 彻底隐藏高污染本机 IP，节点代理流量全局走 WARP 清洁出口"
-    xmg_info "架构设计: 宿主机 100% 零侵入、零网卡、零路由修改、零 DNS 篡改"
-    xmg_info "防失联保证: SSH 物理级绝对不可能失联！"
+    xmg_info "正在执行 Xray 原生 WireGuard (WARP) 全局出站全自动配置..."
+    xmg_info "架构设计: 宿主机零侵入、零网卡/路由修改；GEO 拦截由 Xray 独立管理"
     xmg_info "=================================================================="
 
     # 1. 物理机房与原生地理嗅探
@@ -2523,16 +2660,25 @@ xmg_warp_auto_apply() {
     _xmg_warp_register 0 || return 1
 
     # 3. 本地机房低延迟 Anycast 端点优选并写入 account.json
-    _XMG_WARP_IN_AUTO_APPLY=1 xmg_warp_optimize_endpoint || return 1
+    local -a opt_args=()
+    [ -n "$req_port" ] && opt_args+=(--port "$req_port")
+    _XMG_WARP_IN_AUTO_APPLY=1 xmg_warp_optimize_endpoint "${opt_args[@]}" || return 1
 
-    # 4. 导出出站并启用 (默认 global 全局清洁模式)
-    xmg_warp_enable "global" || return 1
+    # 4. 导出出站并启用（纯全局模式）
+    local -a en_args=(global)
+    [ -n "$req_stack" ] && en_args+=(--stack "$req_stack")
+    xmg_warp_enable "${en_args[@]}" || return 1
+
+    # 5. 使用 YouTube Premium 页面检测并尽量规避送中 IP
+    if [ "${XMG_WARP_AVOID_CN_IP:-1}" != "0" ]; then
+        _xmg_warp_ensure_clean_ip "${XMG_WARP_CLEAN_MAX_RETRY:-3}" || true
+    fi
 
     _xmg_warp_save_probe_cache "已启用全局清洁出站 (原生: ${XMG_WARP_NATIVE_LOC:-未知}/${XMG_WARP_NATIVE_COLO:-未知})"
 
     xmg_info "=================================================================="
-    xmg_info "WARP 原生 Xray 出站配置就绪！"
-    xmg_info "提示: 流量已在 Xray 进程内由 WireGuard 出站接管，宿主机网络 0 变动！"
+    xmg_info "WARP 原生 Xray 全局出站配置就绪！"
+    xmg_info "提示: 如需管理回国流量/广告/内网拦截，请执行: xmg xray geo status"
     xmg_info "=================================================================="
     return 0
 }
@@ -2580,8 +2726,8 @@ xmg_warp_uninstall() {
 # ===== 运行状态与出口诊断 =====
 
 _xmg_warp_read_local_state() {
-    local _out_en="$1" _out_mode="$2" _out_geo="$3"
-    local _l_en=0 _l_mode="global" _l_geo="auto"
+    local _out_en="$1" _out_stack="$2"
+    local _l_en=0 _l_stack="dual"
     local _state_file="${XMG_STATE_FILE:-${XMG_XRAY_STATE_DIR:-${XMG_ETC_DIR:-${XMG_HOME:-/opt/xmg}/etc}/xray}/state.env}"
     local _sk="" _sv=""
     if [ -r "$_state_file" ]; then
@@ -2598,8 +2744,7 @@ _xmg_warp_read_local_state() {
                     [ "$_sv" = "1" ] && _l_en=1
                     [ "$_sv" = "0" ] && _l_en=0
                     ;;
-                WARP_MODE)     [ -n "$_sv" ] && _l_mode="$_sv" ;;
-                WARP_GEO_MODE) [ -n "$_sv" ] && _l_geo="$_sv" ;;
+                WARP_STACK) [ -n "$_sv" ] && _l_stack="$_sv" ;;
             esac
         done < "$_state_file"
     fi
@@ -2619,35 +2764,34 @@ _xmg_warp_read_local_state() {
                     [ "$_wv" = "1" ] && _l_en=1
                     [ "$_wv" = "0" ] && _l_en=0
                     ;;
-                WARP_MODE)     [ -n "$_wv" ] && _l_mode="$_wv" ;;
-                WARP_GEO_MODE) [ -n "$_wv" ] && _l_geo="$_wv" ;;
+                WARP_STACK) [ -n "$_wv" ] && _l_stack="$_wv" ;;
             esac
         done < "$XMG_WARP_ENV_FILE"
     elif [ -f "$XMG_WARP_XRAY_OUTBOUND" ]; then
         _l_en=1
     fi
 
+    _l_stack="$(_xmg_warp_norm_stack "$_l_stack" 2>/dev/null || printf 'dual')"
     printf -v "$_out_en" '%s' "$_l_en"
-    printf -v "$_out_mode" '%s' "$_l_mode"
-    printf -v "$_out_geo" '%s' "$_l_geo"
+    printf -v "$_out_stack" '%s' "$_l_stack"
 }
 
 xmg_warp_status() {
     _xmg_warp_ensure_net_detected
     echo "==================== WARP 运行状态与出口诊断 ===================="
-    printf "架构模式        : Xray 原生 WireGuard 进程内出站 (方案 A)\n"
-    printf "防失联保护      : 宿主机 100%% 零网卡/零路由接管，SSH 物理级绝对不失联\n"
+    printf "架构模式        : Xray 原生 WireGuard 全局出站 (GEO 分流已独立至 xmg xray geo)\n"
+    printf "防失联保护      : 宿主机零网卡/路由改动 + 代理自连 SSH 直连规则\n"
 
-    local is_enabled=0 cur_mode="global" _geo_mode="auto"
-    _xmg_warp_read_local_state is_enabled cur_mode _geo_mode
+    local is_enabled=0 cur_stack="dual"
+    _xmg_warp_read_local_state is_enabled cur_stack
 
     printf "服务状态        : "
     if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
-        echo "已启用 (Xray 原生 WireGuard 出站就绪)"
+        echo "已启用 (全局出站就绪, 协议栈: $(_xmg_warp_stack_label "$cur_stack"))"
     elif [ "$is_enabled" -eq 1 ]; then
-        echo "已启用 (Xray 原生 WireGuard 出站就绪, 模式: ${cur_mode:-global})"
+        echo "已启用 (全局出站就绪, 协议栈: $(_xmg_warp_stack_label "$cur_stack"))"
     else
-        echo "未启用"
+        echo "未启用 (预设协议栈: $(_xmg_warp_stack_label "$cur_stack"))"
     fi
 
     local _st_acc_raw=""
@@ -2663,7 +2807,10 @@ xmg_warp_status() {
             _tmp_r="${_tmp_r%%\]*}"
             _tmp_r="${_tmp_r//[$'\r\n']/}"; cur_res="[${_tmp_r// /}]"
         fi
-        printf "虚拟内网 IPv4   : %s\n" "${cur_v4:-未分配}"
+        printf "隧道内网 IPv4   : %s (固定隧道地址，非公网出口 IP)\n" "${cur_v4:-未分配}"
+        local _cur_v6=""
+        _cur_v6="$(_xmg_warp_json_val "$_st_acc_raw" "address_v6")"
+        printf "隧道内网 IPv6   : %s\n" "${_cur_v6:-未分配}"
         printf "握手保留字节    : %s\n" "$cur_res"
         if xmg_warp_is_ipv6_only; then
             printf "当前对端端点    : %s\n" "${cur_ep_v6:-$XMG_WARP_ENDPOINT_V6}"
@@ -2716,38 +2863,7 @@ xmg_warp_status() {
     [ -z "$egress_colo" ] && egress_colo="$colo6"
 
     echo "-------------------- Xray 节点代理清洁出口诊断 --------------------"
-    printf "接管模式        : %s\n" "$([ "$cur_mode" = "routing" ] && echo "流媒体/AI 智能分流" || echo "全局清洁接管 (默认出站走 WARP，隐藏高污染本机 IP)")"
-    if [ "$cur_mode" = "routing" ]; then
-        local geo_set="" geo_eff="" geo_note=""
-        geo_set="${_geo_mode:-auto}"
-        geo_eff="$(xmg_warp_geo_mode_resolve "$geo_set")"
-        if xmg_warp_geo_available; then
-            geo_note="$(xmg_warp_geo_dir)/geosite.dat $(( $(_xmg_warp_geo_size "$XMG_WARP_GEOSITE_FILE") / 1024 ))KB"
-        else
-            geo_note="未就绪 (已回退硬编码)"
-        fi
-        printf "地理数据档位  : %s (设置: %s, 内存约 %sMB)\n" \
-            "$geo_eff" "$geo_set" "$(( $(xmg_detect_mem_total_kb 2>/dev/null || echo 0) / 1024 ))"
-        printf "地理数据文件  : %s\n" "$geo_note"
-
-        # 协议族覆盖：隧道承载不了的那一族是否已回退直连
-        local _tv4="" _tv6="" _tfam="" _sfb=""
-        _tv4="$(_xmg_warp_json_val "$_st_acc_raw" "address_v4")"
-        _tv6="$(_xmg_warp_json_val "$_st_acc_raw" "address_v6")"
-        _tfam="$(_xmg_warp_tunnel_family "$_tv4" "$_tv6")"
-        local _sonly=""
-        _sonly="$(_xmg_warp_tunnel_only_cidr "$_tfam" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}" || true)"
-        if [ -n "$_sonly" ]; then
-            _sfb="已开启 (宿主机缺失的 $_sonly 全量走 WARP)"
-        elif _xmg_warp_family_fallback "$_tfam" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}"; then
-            _sfb="已开启 (隧道承载不了的一族回退宿主机直连)"
-        elif [ "$_tfam" = "dual" ]; then
-            _sfb="不需要 (隧道双栈，两族都走 WARP)"
-        else
-            _sfb="不可用 (宿主机与隧道都没有那一族，回退也无处可走)"
-        fi
-        printf "协议族覆盖    : %s\n" "$_sfb"
-    fi
+    printf "接管模式        : 全局清洁接管 (协议栈: %s；GEO 拦截请用 xmg xray geo)\n" "$(_xmg_warp_stack_label "$cur_stack")"
     local _px_ip="" _px_loc="" _px_colo="" _px_warp=""
     if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "$is_enabled" -eq 1 ]; then
         local _px_url=""
@@ -2781,7 +2897,7 @@ xmg_warp_status() {
         local _tr_warp="${warp4:-${warp6:-off}}"
         _st_summary="${_tr_ip} (${egress_loc:-未知}, ${egress_colo:-未知}, warp=${_tr_warp})"
     elif [ "$is_enabled" -eq 1 ]; then
-        _st_summary="已启用 (${cur_mode:-global}, 出口探测超时)"
+        _st_summary="已启用 (全局/${cur_stack}, 出口探测超时)"
     else
         _st_summary="未启用 (出口未探测)"
     fi
@@ -2791,104 +2907,7 @@ xmg_warp_status() {
     echo "=================================================================="
 }
 
-# ===== 地理数据管理 =====
-# xmg warp geo [status|update|clean]
-xmg_warp_geo_cmd() {
-    _xmg_warp_load_state || return 1
-    local action="${1:-status}"
-    local dir="" f="" want="" eff="" sz=0
-
-    dir="$(xmg_warp_geo_dir)"
-    f="${dir}/geosite.dat"
-    XMG_WARP_GEOSITE_FILE="$f"
-    export XMG_WARP_GEOSITE_FILE
-
-    want="$(xmg_state_get WARP_GEO_MODE auto 2>/dev/null || true)"
-    [ -n "$want" ] || want="auto"
-    eff="$(xmg_warp_geo_mode_resolve "$want")"
-
-    case "$action" in
-        status)
-            local mem_mb=0 cpu_pct=100
-            mem_mb="$(( $(xmg_detect_mem_total_kb 2>/dev/null || echo 0) / 1024 ))"
-            cpu_pct="$(_xmg_warp_cpu_pct 2>/dev/null || echo 100)"
-            echo "==================== WARP 地理数据分流状态 ===================="
-            printf "设置档位        : %s\n" "$want"
-            printf "当前生效档位    : %s (内存分档 + CPU 降档后的结果)\n" "$eff"
-            printf "内存 / 有效CPU  : %sMB / %s%%\n" "$mem_mb" "$cpu_pct"
-            printf "数据文件        : %s\n" "$f"
-            if xmg_warp_geo_available; then
-                sz="$(_xmg_warp_geo_size "$f")"
-                printf "文件状态        : 可用 (%s KB)\n" "$(( sz / 1024 ))"
-            else
-                printf "文件状态        : 缺失或不可用 (分流只使用硬编码域名)\n"
-            fi
-            printf "geosite 标签    : %s\n" "$(_xmg_warp_geo_tags "$eff")"
-            local _dom_cnt=0 _dl=""
-            while IFS= read -r _dl; do
-                _dom_cnt=$((_dom_cnt + 1))
-            done < <(xmg_warp_routing_domains "$eff")
-            printf "分流条目数      : %s (硬编码 + geosite)\n" "$_dom_cnt"
-            echo "=============================================================="
-            ;;
-        update)
-            xmg_require_root
-            if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
-                xmg_info "[测试模式] 跳过地理数据下载"
-                return 0
-            fi
-            eff="$(xmg_warp_geo_mode_resolve "$want")"
-            if [ "$eff" = "off" ]; then
-                # off 档不阻止用户预先准备好数据：下载本身不改变当前规则，
-                # 只是切到 slim/std/full 时才真正加载。
-                xmg_warn "当前档位为 off，数据下载后不会自动生效"
-                xmg_info "启用方式: xmg warp enable routing --geo slim"
-            fi
-            xmg_info "刷新地理数据: $f"
-            mkdir -p "$dir" 2>/dev/null || { xmg_error "无法创建目录: $dir"; return 1; }
-            if _xmg_warp_geo_download "$f" && xmg_warp_geo_available; then
-                rm -f "${XMG_WARP_GEO_FAIL_MARK:-${XMG_WARP_DIR}/.geodata_failed}" 2>/dev/null || true
-                xmg_info "地理数据已更新 ($(( $(_xmg_warp_geo_size "$f") / 1024 )) KB)"
-                if [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] && _warp_can_manage_service; then
-                    if _warp_restart_xray >/dev/null 2>&1; then
-                        xmg_info "已自动重启 Xray 服务使新地理数据立即生效"
-                    else
-                        xmg_warn "自动重启 Xray 失败，请执行: xmg xray restart"
-                    fi
-                else
-                    xmg_warn "规则未变，重启 Xray 后新数据才会被加载: xmg xray restart"
-                fi
-                return 0
-            fi
-            xmg_error "地理数据更新失败（网络不可达或产物异常）"
-            return 1
-            ;;
-        clean)
-            xmg_require_root
-            rm -f "${XMG_WARP_GEO_FAIL_MARK:-${XMG_WARP_DIR}/.geodata_failed}" 2>/dev/null || true
-            if [ -f "$f" ]; then
-                rm -f "$f" 2>/dev/null || true
-                xmg_info "已删除地理数据文件: $f"
-                if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] && _warp_can_manage_service; then
-                    if _warp_restart_xray >/dev/null 2>&1; then
-                        xmg_info "已自动重启 Xray 服务，分流已切换为纯硬编码域名"
-                    else
-                        xmg_warn "分流将回退为硬编码域名，请执行 xmg xray restart 生效"
-                    fi
-                else
-                    xmg_warn "分流将回退为硬编码域名，重启 Xray 后生效"
-                fi
-            else
-                xmg_info "地理数据文件不存在，无需清理"
-            fi
-            ;;
-        *)
-            xmg_error "未知的 geo 子命令: '$action'（支持 status / update / clean）"
-            return 2
-            ;;
-    esac
-    return 0
-}
+# (GEO 数据与拦截规则管理已迁移至 lib/xray.sh: xmg xray geo)
 
 _XMG_WARP_EPHEMERAL_PID=""
 _XMG_WARP_EPHEMERAL_DIR=""
@@ -3135,15 +3154,22 @@ xmg_warp_test_unlock() (
         fi
     fi
 
-    # 3. YouTube 地区与 Premium
-    printf "测试 YouTube 地区标识       : "
-    local yt_loc=""
-    yt_loc="$(curl "${curl_proxy_args[@]}" -sSL -A "$ua" --connect-timeout 5 --max-time 8 https://www.youtube.com 2>/dev/null | grep -o '"countryCode":"[A-Z]*"' | head -1 | cut -d'"' -f4 || true)"
-    if [ -n "$yt_loc" ]; then
-        echo "已定位 ($( _xmg_warp_country_name "$yt_loc" ))"
-    else
-        echo "未获取到地区标识"
-    fi
+    # 3. YouTube Premium 送中检测
+    printf "测试 YouTube Premium/送中   : "
+    local yt_res="" yt_st="" yt_cc="" yt_why=""
+    yt_res="$(_xmg_warp_check_youtube_premium "${curl_proxy_args[1]:-}" 2>/dev/null || true)"
+    IFS='|' read -r yt_st yt_cc yt_why <<< "$yt_res"
+    case "$yt_st" in
+        clean)
+            echo "支持，非送中 IP ($(_xmg_warp_country_name "${yt_cc:-OK}"))"
+            ;;
+        cn)
+            echo "警告：疑似送中 IP (${yt_why}, 地区: ${yt_cc:-CN})！建议执行 xmg warp rekey 或 xmg warp optimize"
+            ;;
+        *)
+            echo "未能确定地区状态 (${yt_why:-unknown})"
+            ;;
+    esac
 
     # 4. Google 搜索验证码防风控
     printf "测试 Google 搜索风控状态    : "
@@ -3229,16 +3255,12 @@ _xmg_warp_last_probe_summary() {
 }
 
 _xmg_warp_read_local_summary() {
-    local is_enabled=0 cur_mode="global" geo_mode="auto"
-    _xmg_warp_read_local_state is_enabled cur_mode geo_mode
+    local is_enabled=0 cur_stack="dual"
+    _xmg_warp_read_local_state is_enabled cur_stack
 
-    local status_str="未启用 (直连出站)"
+    local status_str="未启用 (直连出站, 预设栈: $(_xmg_warp_stack_label "$cur_stack"))"
     if [ "$is_enabled" -eq 1 ]; then
-        if [ "$cur_mode" = "routing" ]; then
-            status_str="已启用 (智能分流, GEO: ${geo_mode:-auto})"
-        else
-            status_str="已启用 (全局清洁接管)"
-        fi
+        status_str="已启用 (全局接管, 协议栈: $(_xmg_warp_stack_label "$cur_stack"))"
     fi
 
     local cred_str="未注册 (可一键配置或导入)"
@@ -3271,21 +3293,21 @@ xmg_warp_menu() {
 
     while true; do
         if declare -F xmg_ui_banner >/dev/null 2>&1; then
-            xmg_ui_banner "WARP 原生出站管理 (Xray WireGuard)" "零网卡零路由修改 | SSH 绝对不失联"
+            xmg_ui_banner "WARP 全局出站管理 (Xray WireGuard)" "零网卡零路由修改 | GEO 分流请前往 Xray 管理"
         else
             [ "${XMG_NO_CLEAR:-0}" = "1" ] || clear 2>/dev/null || true
-            echo "========== WARP 原生出站管理 (Xray WireGuard) =========="
+            echo "========== WARP 全局出站管理 (Xray WireGuard) =========="
             echo
         fi
 
         _xmg_warp_read_local_summary
         echo "------------------------------------------------------------"
-        echo "1. 一键全自动极速配置 (原生嗅探 + 纯净凭据 + 优选 + 全局)"
-        echo "2. 启用智能分流并选择 GEO 地理数据档位"
+        echo "1. 一键全自动配置 WARP 全局出站 (含端点优选与送中检测)"
+        echo "2. 切换 WARP 协议栈 (仅 IPv4 / 仅 IPv6 / 双栈 IPv4 优先)"
         echo "3. 关闭 WARP 出站 (恢复直连)"
-        echo "4. 查看运行状态与流媒体 / AI 解锁测试"
-        echo "5. 优选低延迟本地 Anycast 端点"
-        echo "6. GEO 地理数据与凭据高级管理"
+        echo "4. 查看运行状态 / YouTube Premium 送中与解锁测试"
+        echo "5. 优选低延迟本地 Anycast 端点 (支持 --port 指定端口)"
+        echo "6. 凭据与高级管理 (重注册避送中/导入/导出/卸载)"
         echo "0. 返回"
         echo
         printf "请选择: "
@@ -3298,14 +3320,17 @@ xmg_warp_menu() {
                 xmg_pause
                 ;;
             2)
-                local _geo_sel="auto"
+                local _cur_st="" _st_sel=""
+                _cur_st="$(_xmg_warp_get_stack)"
                 if declare -F xmg_ui_prompt_input >/dev/null 2>&1; then
-                    if xmg_ui_prompt_input _geo_sel "选择 GEO 分流档位 (auto/slim/std/full/off)" "auto" 0; then
-                        xmg_warp_enable "routing" --geo "$_geo_sel" || true
+                    if xmg_ui_prompt_input _st_sel "选择 WARP 协议栈 (ipv4 / ipv6 / dual)" "$_cur_st" 0; then
+                        xmg_warp_stack_cmd "$_st_sel" || true
                         xmg_pause
                     fi
                 else
-                    xmg_warp_enable "routing" --geo "auto" || true
+                    printf "输入 WARP 协议栈 [ipv4/ipv6/dual] (当前 %s): " "$_cur_st"
+                    read -r _st_sel || true
+                    [ -n "$_st_sel" ] && xmg_warp_stack_cmd "$_st_sel" || true
                     xmg_pause
                 fi
                 ;;
@@ -3316,7 +3341,7 @@ xmg_warp_menu() {
             4)
                 xmg_warp_status || true
                 if declare -F xmg_ui_confirm >/dev/null 2>&1; then
-                    if xmg_ui_confirm "是否继续执行流媒体 / ChatGPT / Google 解锁测试?" N; then
+                    if xmg_ui_confirm "是否继续执行流媒体 / YouTube Premium 送中 / ChatGPT 测试?" N; then
                         xmg_warp_test_unlock || true
                     fi
                 fi
@@ -3340,103 +3365,23 @@ xmg_warp_menu() {
     done
 }
 
-xmg_warp_geo_menu() {
-    _xmg_warp_load_common_lib || true
-    local choice=""
-
-    while true; do
-        if declare -F xmg_ui_banner >/dev/null 2>&1; then
-            xmg_ui_banner "WARP GEO 地理分流管理" "按设备内存自适应分档 | 极低配自动回退硬编码"
-        else
-            [ "${XMG_NO_CLEAR:-0}" = "1" ] || clear 2>/dev/null || true
-            echo "========== WARP GEO 地理分流管理 =========="
-            echo
-        fi
-
-        local want="" eff="" _gk="" _gv=""
-        if declare -F xmg_state_get >/dev/null 2>&1; then
-            want="$(xmg_state_get WARP_GEO_MODE "" 2>/dev/null || true)"
-        fi
-        if [ -z "$want" ] && [ -f "$XMG_WARP_ENV_FILE" ]; then
-            while IFS='=' read -r _gk _gv || [ -n "$_gk" ]; do
-                if [ "$_gk" = "WARP_GEO_MODE" ]; then
-                    _gv="${_gv%$'\r'}"; _gv="${_gv//\"/}"; _gv="${_gv//[[:space:]]/}"
-                    want="$_gv"
-                    break
-                fi
-            done < "$XMG_WARP_ENV_FILE"
-        fi
-        [ -n "$want" ] || want="auto"
-        if declare -F xmg_warp_geo_mode_resolve >/dev/null 2>&1; then
-            eff="$(xmg_warp_geo_mode_resolve "$want" 2>/dev/null || printf '%s' "$want")"
-        else
-            eff="$want"
-        fi
-
-        printf '当前 GEO 档位 : %s (实际生效: %s)\n\n' "$want" "$eff"
-        echo "1. 查看 GEO 数据与分流条目状态"
-        echo "2. 切换 GEO 分流档位并启用 (auto / slim / std / full / off)"
-        echo "3. 下载 / 更新 geosite.dat 地理数据"
-        echo "4. 清理 geosite.dat 缓存 (回退硬编码域名)"
-        echo "0. 返回"
-        echo
-        printf "请选择: "
-
-        read -r choice || return 0
-
-        case "$choice" in
-            1)
-                xmg_warp_geo_cmd status || true
-                xmg_pause
-                ;;
-            2)
-                local _new_geo="$want"
-                if declare -F xmg_ui_prompt_input >/dev/null 2>&1; then
-                    if xmg_ui_prompt_input _new_geo "输入目标 GEO 档位 (auto/slim/std/full/off)" "$want" 0; then
-                        xmg_warp_enable "routing" --geo "$_new_geo" || true
-                        xmg_pause
-                    fi
-                else
-                    xmg_warp_enable "routing" --geo "$want" || true
-                    xmg_pause
-                fi
-                ;;
-            3)
-                xmg_warp_geo_cmd update || true
-                xmg_pause
-                ;;
-            4)
-                xmg_warp_geo_cmd clean || true
-                xmg_pause
-                ;;
-            0|q|Q)
-                return 0
-                ;;
-            *)
-                xmg_warn "无效选择"
-                xmg_pause
-                ;;
-        esac
-    done
-}
-
 xmg_warp_manage_menu() {
     _xmg_warp_load_common_lib || true
     local choice=""
 
     while true; do
         if declare -F xmg_ui_banner >/dev/null 2>&1; then
-            xmg_ui_banner "WARP 高级管理与凭据维护" "GEO 分流 / 配置导出 / 凭据注册与导入 / 卸载"
+            xmg_ui_banner "WARP 高级管理与凭据维护" "协议栈 / 送中检测 / 凭据重注册 / 导入导出 / 卸载"
         else
             [ "${XMG_NO_CLEAR:-0}" = "1" ] || clear 2>/dev/null || true
             echo "========== WARP 高级管理与凭据维护 =========="
             echo
         fi
 
-        echo "1. GEO 地理分流数据管理 (查看/切换档位/更新/清理)"
-        echo "2. 启用全局清洁出站 (仅切换为 global 模式)"
+        echo "1. 启用 / 刷新 WARP 全局出站"
+        echo "2. YouTube Premium 送中检测"
         echo "3. 导出 / 查看 Xray 原生 WireGuard 出站配置片段"
-        echo "4. 重新注册 Cloudflare WARP 纯净账号凭据"
+        echo "4. 重新注册 Cloudflare WARP 凭据 (含送中自动规避)"
         echo "5. 导入已有 WARP 凭据 (account.json)"
         echo "6. 清理 / 卸载 WARP 配置与凭据"
         echo "0. 返回"
@@ -3447,10 +3392,11 @@ xmg_warp_manage_menu() {
 
         case "$choice" in
             1)
-                xmg_warp_geo_menu
+                xmg_warp_enable global || true
+                xmg_pause
                 ;;
             2)
-                xmg_warp_enable "global" || true
+                xmg_warp_check_cn_cmd || true
                 xmg_pause
                 ;;
             3)
@@ -3458,7 +3404,7 @@ xmg_warp_manage_menu() {
                 xmg_pause
                 ;;
             4)
-                _xmg_warp_register 1 || true
+                xmg_warp_rekey_cmd || true
                 xmg_pause
                 ;;
             5)

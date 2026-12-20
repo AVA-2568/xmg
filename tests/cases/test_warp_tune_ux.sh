@@ -95,29 +95,19 @@ _bad_rc=0
 ) >/dev/null 2>&1 || _bad_rc=$?
 t_equals "_xmg_warp_save_probe_cache 目录不可创建时在 pipefail 下安全返回 0" "$_bad_rc" "0"
 
-# 1.4 GEO 菜单与高级管理菜单
+# 1.4 协议栈与高级管理菜单
 : > "$_curl_log"
-_geo_rc=0
-_geo_out="$(xmg_warp_geo_menu <<< $'0\n' 2>&1)" || _geo_rc=$?
-t_equals "xmg_warp_geo_menu 输入 0 退出码为 0" "$_geo_rc" "0"
-t_equals "xmg_warp_geo_menu 不发起 curl 请求" "$(cat "$_curl_log")" ""
-t_contains "xmg_warp_geo_menu 显示当前 GEO 档位" "$_geo_out" "auto"
-
-_geo_st_rc=0
-_geo_st_out="$(xmg_warp_geo_menu <<< $'1\n0\n' 2>&1)" || _geo_st_rc=$?
-t_equals "xmg_warp_geo_menu 查看状态并退出返回 0" "$_geo_st_rc" "0"
-t_contains "xmg_warp_geo_menu 状态包含分流条目数" "$_geo_st_out" "分流条目数"
-
 _mgr_rc=0
 _mgr_out="$(xmg_warp_manage_menu <<< $'0\n' 2>&1)" || _mgr_rc=$?
 t_equals "xmg_warp_manage_menu 输入 0 退出码为 0" "$_mgr_rc" "0"
-t_contains "xmg_warp_manage_menu 包含 GEO 管理入口" "$_mgr_out" "GEO"
+t_contains "xmg_warp_manage_menu 包含 YouTube Premium 送中检测入口" "$_mgr_out" "送中"
 
-# 1.5 主菜单 -> 6 高级管理 -> 1 GEO 菜单 -> 0 -> 0 -> 0 完整导航闭环
+# 1.5 主菜单 -> 6 高级管理 -> 0 -> 0 完整导航闭环
 _nav_rc=0
-_nav_out="$(xmg_warp_menu <<< $'6\n1\n0\n0\n0\n' 2>&1)" || _nav_rc=$?
-t_equals "warp_menu 导航进入 manage_menu 与 geo_menu 后完整退出返回 0" "$_nav_rc" "0"
-t_contains "导航输出经过 GEO 管理标题" "$_nav_out" "GEO"
+_nav_out="$(xmg_warp_menu <<< $'6\n0\n0\n' 2>&1)" || _nav_rc=$?
+t_equals "warp_menu 导航进入 manage_menu 后完整退出返回 0" "$_nav_rc" "0"
+t_contains "warp_menu 包含协议栈切换入口" "$_nav_out" "协议栈"
+t_equals "xmg_warp_menu 导航不发起 curl 请求" "$(cat "$_curl_log")" ""
 
 # 1.6 status / test_unlock / auto_apply 顺带更新 .last_probe 缓存
 export XMG_TEST_MODE=1
@@ -180,7 +170,7 @@ bash -c '
     source "$XMG_LIB_DIR/warp.sh"
     declare -F xmg_xray_restart_hard >/dev/null && exit 91
     xmg_warp_menu <<< "0" >/dev/null
-    xmg_warp_geo_menu <<< "0" >/dev/null
+    xmg_warp_manage_menu <<< "0" >/dev/null
 ' >/dev/null 2>&1 || _std_warp_rc=$?
 t_equals "warp.sh 独立加载并在 pipefail 下运行菜单退出 0 且不提前加载 xray.sh" "$_std_warp_rc" "0"
 

@@ -188,8 +188,7 @@ PROXY_SOCKS_UDP=1
 EOF
 cat > "$XMG_WARP_ENV_FILE" <<'EOF'
 WARP_ENABLED=1
-WARP_MODE=routing
-WARP_GEO_MODE=slim
+WARP_STACK=dual
 EOF
 printf '104.28.55.66 (JP, NRT, warp=on)\n' > "$XMG_WARP_DIR/.last_probe"
 
@@ -239,7 +238,7 @@ _du_show_out="$(xmg_menu_show 2>&1)"
 t_contains "主面板包含【代理配置与出站】主线" "$_du_show_out" "【代理配置与出站】"
 t_contains "主面板包含【VPS 维护与安全】主线" "$_du_show_out" "【VPS 维护与安全】"
 t_contains "主面板包含 1. 节点代理管理" "$_du_show_out" "1. 节点代理管理"
-t_contains "主面板包含 2. WARP 出站与分流" "$_du_show_out" "2. WARP 出站与分流"
+t_contains "主面板包含 2. WARP 全局出站" "$_du_show_out" "2. WARP 全局出站"
 t_contains "主面板包含 3. 内核与 Xray 服务" "$_du_show_out" "3. 内核与 Xray 服务"
 t_contains "主面板包含 4. 防火墙与 SSH 安全" "$_du_show_out" "4. 防火墙与 SSH 安全"
 t_contains "主面板包含 5. 系统与网络调优" "$_du_show_out" "5. 系统与网络调优"
@@ -402,8 +401,7 @@ EOF
 _du_mon_warp="$_DU_TMP/mon_warp.env"
 cat > "$_du_mon_warp" <<'EOF'
 WARP_ENABLED=1
-WARP_MODE=routing
-WARP_GEO_MODE=slim
+WARP_STACK=dual
 EOF
 _du_mon_multi="$(
     XMG_STATE_FILE="$_du_mon_state"

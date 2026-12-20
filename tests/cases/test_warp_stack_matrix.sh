@@ -48,9 +48,9 @@ _warp_profile_of() {
     _xmg_warp_tunnel_profile "$1" "$2" "$3" 2>/dev/null
 }
 
-t_equals "双栈隧道+双栈主机：保留双栈能力" \
+t_equals "双栈隧道+双栈主机：保留双栈且 IPv4 优先" \
     "$(_warp_profile_of 172.16.0.2 2606:4700:110::1 0)" \
-    '"0.0.0.0/0", "::/0"|"1.1.1.1", "8.8.8.8"|UseIP'
+    '"0.0.0.0/0", "::/0"|"1.1.1.1", "8.8.8.8"|UseIPv4v6'
 
 t_equals "双栈隧道+纯v6主机：强制 v4 才拿得到 WARP 出口" \
     "$(_warp_profile_of 172.16.0.2 2606:4700:110::1 1)" \
@@ -114,9 +114,9 @@ for _mx_path in bash jq; do
     t_assert "[$_mx_path] 渲染结果必须是合法 JSON" \
         "printf '%s' \"\$_mx_cfg\" | jq -e . >/dev/null"
 
-    t_equals "[$_mx_path] 双栈主机+双栈隧道 targetStrategy=UseIP" \
+    t_equals "[$_mx_path] 双栈主机+双栈隧道 targetStrategy=UseIPv4v6" \
         "$(printf '%s' "$_mx_cfg" | jq -r '.outbounds[]? | select(.tag=="warp-out") | .targetStrategy')" \
-        "UseIP"
+        "UseIPv4v6"
 
     t_equals "[$_mx_path] 双栈隧道 allowedIPs 全量且不下套数组" \
         "$(printf '%s' "$_mx_cfg" | jq -c '.outbounds[]? | select(.tag=="warp-out") | .settings.peers[0].allowedIPs')" \
@@ -140,25 +140,16 @@ done
 unset XMG_CONFIG_TEMPLATE
 
 # ------------------------------------------------------------------
-# 2.5 22 端口不得被强制直连
-#     旧版在 routing 里插 {"tcp/22" -> direct}，没有 inboundTag 约束，
-#     会把所有经代理访问 22 端口的流量改成用宿主机真实 IP 直连（流量泄漏）。
-#     宿主 SSH 压根不经过 Xray，这条规则保护不了任何东西。
+# 2.5 自连 SSH 保护：仅限本机 IP/域名 + ssh 端口走 direct，绝不无条件泄漏全部 22 端口流量
 # ------------------------------------------------------------------
-XMG_STATE_STAGE[WARP_MODE]=global
-_mx_cfg="$(xmg_render_config 0 0 2>/dev/null)"
-t_equals "global 模式不生成 routing 段" \
-    "$(printf '%s' "$_mx_cfg" | jq -r 'if .routing then "HAS" else "NONE" end')" "NONE"
+unset XMG_STATE_STAGE[WARP_MODE] 2>/dev/null || true
+_mx_cfg="$(XMG_MOCK_SELF_IPS="203.0.113.10,127.0.0.1,::1" XMG_SSH_PORT=22 xmg_render_config 0 0 2>/dev/null)"
 t_equals "global 模式默认出站是 warp-out" \
     "$(printf '%s' "$_mx_cfg" | jq -r '.outbounds[0].tag')" "warp-out"
-
-XMG_STATE_STAGE[WARP_MODE]=routing
-_mx_cfg="$(xmg_render_config 0 0 2>/dev/null)"
-t_equals "routing 模式不含 tcp/22 强制直连规则" \
-    "$(printf '%s' "$_mx_cfg" | jq '[.routing.rules[]? | select(.port == "22" and .outboundTag == "direct")] | length')" "0"
-t_equals "routing 模式仍保留域名分流规则" \
-    "$(printf '%s' "$_mx_cfg" | jq '[.routing.rules[]? | select(.outboundTag == "warp-out")] | length')" "1"
-XMG_STATE_STAGE[WARP_MODE]=global
+t_equals "global 模式不含无 IP 约束的 tcp/22 全局直连规则" \
+    "$(printf '%s' "$_mx_cfg" | jq '[.routing.rules[]? | select(.port == "22" and .outboundTag == "direct" and ((.ip // []) | length) == 0 and ((.domain // []) | length) == 0)] | length')" "0"
+t_equals "global 模式仅对本机 IP 的 tcp/22 直连防失联" \
+    "$(printf '%s' "$_mx_cfg" | jq '[.routing.rules[]? | select(.port == "22" and .outboundTag == "direct" and ((.ip // []) | index("203.0.113.10/32") != null))] | length')" "1"
 
 # ------------------------------------------------------------------
 # 3. 仅 v4 隧道：allowedIPs 必须收敛，不能声明 ::/0
@@ -212,25 +203,23 @@ t_equals "REALITY 入站未受出站改动影响" \
 t_equals "routing 未按入站排除任何方案" \
     "$(printf '%s' "$_mx_cfg" | jq '[.routing.rules[]? | select(.inboundTag != null)] | length')" "0"
 
-# 分流模式：direct 才是默认出站，warp-out 仅接指定域名，两边都不能丢字段
-XMG_STATE_STAGE[WARP_MODE]=routing
+# 三入站共存时 WARP 全局模式下 warp-out 保持首位且无旧 routing 规则
+unset XMG_STATE_STAGE[WARP_MODE] 2>/dev/null || true
 _mx_cfg="$(xmg_render_config 1 1 2>/dev/null)"
 
-t_equals "分流模式默认出站是 direct" \
-    "$(printf '%s' "$_mx_cfg" | jq -r '.outbounds[0].tag')" "direct"
+t_equals "全局模式默认出站是 warp-out" \
+    "$(printf '%s' "$_mx_cfg" | jq -r '.outbounds[0].tag')" "warp-out"
 
-t_equals "分流模式 warp-out 仍带 targetStrategy" \
-    "$(printf '%s' "$_mx_cfg" | jq -r '.outbounds[]? | select(.tag=="warp-out") | .targetStrategy')" "UseIP"
+t_equals "全局模式 warp-out 仍带 targetStrategy=UseIPv4v6" \
+    "$(printf '%s' "$_mx_cfg" | jq -r '.outbounds[]? | select(.tag=="warp-out") | .targetStrategy')" "UseIPv4v6"
 
-t_equals "分流模式 warp-out 仍带 remoteDNS" \
+t_equals "全局模式 warp-out 仍带 remoteDNS" \
     "$(printf '%s' "$_mx_cfg" | jq -c '.outbounds[]? | select(.tag=="warp-out") | .settings.remoteDNS')" \
     '["1.1.1.1","8.8.8.8"]'
 
-t_equals "分流模式 direct 仍带兜底 allow" \
+t_equals "全局模式 direct 仍带兜底 allow" \
     "$(printf '%s' "$_mx_cfg" | jq -c '.outbounds[]? | select(.tag=="direct") | .settings.finalRules[-1]')" \
     '{"action":"allow"}'
-
-XMG_STATE_STAGE[WARP_MODE]=global
 
 # 归还测试环境
 declare -A XMG_STATE_STAGE=()
@@ -268,14 +257,14 @@ _v4_rt_json="$(
     export MOCK_NET_IPV4=1 MOCK_NET_IPV6=0 XMG_NET_IPV4=1 XMG_NET_IPV6=0 XMG_NET_STACK=ipv4_only
     xmg_state_init
     xmg_state_set WARP_ENABLED 1
-    xmg_state_set WARP_MODE routing
+    xmg_state_set WARP_STACK dual
     xmg_state_set WARP_ENDPOINT "engage.cloudflareclient.com:2408"
     xmg_state_set WARP_PRIVATE_KEY "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
     xmg_state_set WARP_IPV4 "172.16.0.2"
     xmg_state_set WARP_IPV6 "2606:4700:110:8972:7cb3:bc95:c470:cfa4"
     xmg_render_config 0 1
 )"
-t_equals "纯IPv4+WARP routing 时 direct 出站锁定 UseIPv4" "$(printf '%s' "$_v4_rt_json" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.domainStrategy')" "UseIPv4"
+t_equals "纯IPv4+WARP global 时 direct 出站锁定 UseIPv4" "$(printf '%s' "$_v4_rt_json" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.domainStrategy')" "UseIPv4"
 t_equals "纯IPv4渲染阶段域名 WARP_ENDPOINT 自动收敛为 IPv4 字面量" "$(printf '%s' "$_v4_rt_json" | jq -r '.outbounds[] | select(.tag=="warp-out") | .settings.peers[0].endpoint')" "162.159.192.1:2408"
 
 # IPv6 的尾部 :0 属于地址时不得误改成端口 2408；显式方括号端点保留真实端口。
@@ -285,7 +274,7 @@ _v6_zero_ep_json="$(
     export MOCK_NET_IPV4=0 MOCK_NET_IPV6=1 XMG_NET_IPV4=0 XMG_NET_IPV6=1 XMG_NET_STACK=ipv6_only
     xmg_state_init
     xmg_state_set WARP_ENABLED 1
-    xmg_state_set WARP_MODE global
+    xmg_state_set WARP_STACK dual
     xmg_state_set WARP_ENDPOINT "2606:4700:d0::0"
     xmg_state_set WARP_PRIVATE_KEY "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
     xmg_state_set WARP_IPV4 "172.16.0.2"
@@ -300,7 +289,7 @@ _v4_v6_ep_json="$(
     export MOCK_NET_IPV4=1 MOCK_NET_IPV6=0 XMG_NET_IPV4=1 XMG_NET_IPV6=0 XMG_NET_STACK=ipv4_only
     xmg_state_init
     xmg_state_set WARP_ENABLED 1
-    xmg_state_set WARP_MODE global
+    xmg_state_set WARP_STACK dual
     xmg_state_set WARP_ENDPOINT "[2606:4700:d0::a29f:c001]:51820"
     xmg_state_set WARP_PRIVATE_KEY "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
     xmg_state_set WARP_IPV4 "172.16.0.2"

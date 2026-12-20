@@ -287,6 +287,17 @@ _xmg_render_recover_warp_privkey() {
     return 0
 }
 
+# 按 WARP_STACK (ipv4|ipv6|dual) 过滤隧道可用地址族。
+# 输出: <effective_v4>|<effective_v6>
+_xmg_warp_effective_addrs() {
+    local stack="${1:-dual}" raw_v4="${2:-}" raw_v6="${3:-}"
+    case "$stack" in
+        ipv4|v4|4) printf '%s|' "$raw_v4" ;;
+        ipv6|v6|6) printf '|%s' "$raw_v6" ;;
+        *)         printf '%s|%s' "$raw_v4" "$raw_v6" ;;
+    esac
+}
+
 _xmg_warp_tunnel_profile() {
     local tun_v4="${1:-}" tun_v6="${2:-}" host_v6_only="${3:-0}"
     local allowed="" dns="" strat=""
@@ -318,328 +329,290 @@ _xmg_warp_tunnel_profile() {
         # 纯 IPv6 主机靠隧道补 IPv4 出口，强制 v4 才能拿到 WARP 的收益
         strat="UseIPv4"
     else
-        # 双栈主机 + 双栈隧道：保留原生双栈能力
-        strat="UseIP"
+        # 双栈主机 + 双栈隧道：有 IPv4 时严格优先 IPv4，无 A 记录时回退 IPv6
+        strat="UseIPv4v6"
     fi
 
     printf '%s|%s|%s' "$allowed" "$dns" "$strat"
 }
 
-# ===== WARP 分流：地理数据文件与规则集 =====
-# 为什么分档而不是一律开 geosite：
-#   Xray 引用 geosite: 标签时，启动阶段要按标签逐个扫描整个 dat 文件；常驻内存
-#   只保留被引用标签的 matcher（增量约 1~3MB），但 11MB 级全量包在 80~215MB 机型
-#   上会挤压 Xray 原本 20~35MB 的 RSS，进而触发 GOMEMLIMIT 抖动。
-#   仅使用经 SHA256 校验的 XTLS 官方 geosite.dat；低内存机型使用内置域名。
-XMG_WARP_GEOSITE_FILE="${XMG_WARP_GEOSITE_FILE:-${XMG_XRAY_ASSET_DIR:-/usr/local/share/xray}/geosite.dat}"
-
-# 档位 -> geosite 标签集合。标签越少，启动扫描次数与 matcher 内存越小。
-_xmg_warp_geo_tags() {
-    case "${1:-off}" in
-        slim) printf '%s' 'openai anthropic google-gemini netflix' ;;
-        std)  printf '%s' 'openai anthropic google-gemini netflix disney hbo primevideo spotify youtube' ;;
-        full) printf '%s' 'openai anthropic google-gemini netflix disney hbo primevideo spotify youtube tiktok telegram twitter github' ;;
-        *)    printf '' ;;
-    esac
+# ===== Xray 服务端 GEO 分流与防断连规则（与 WARP 完全正交） =====
+xmg_xray_geo_dir() {
+    printf '%s' "${XMG_XRAY_ASSET_DIR:-${XMG_CORE_GEODATA_DIR:-/usr/local/share/xray}}"
 }
 
-# 有效 CPU 百分比（100 = 1 核）。cgroup v2 的 0.2C 会写成 cpu.max "20000 100000"，
-# 整数除法会抹成 0 再被兜底成 1 核，所以这里单独按百分比算，不复用核数探测。
-_xmg_warp_cpu_pct() {
-    local quota='' period='' pct=''
-    local cpu_max="${XMG_CGROUP_CPU_MAX:-/sys/fs/cgroup/cpu.max}"
-    if [ -r "$cpu_max" ]; then
-        read -r quota period _ < "$cpu_max" 2>/dev/null || true
-        if [[ "$quota" =~ ^[0-9]+$ ]] && [[ "$period" =~ ^[0-9]+$ ]] && [ "$period" -gt 0 ]; then
-            pct=$(( quota * 100 / period ))
-            printf '%s' "$pct"
-            return 0
-        fi
-    fi
-
-    local quota_f="${XMG_CGROUP_CPU_QUOTA:-/sys/fs/cgroup/cpu/cpu.cfs_quota_us}"
-    local period_f="${XMG_CGROUP_CPU_PERIOD:-/sys/fs/cgroup/cpu/cpu.cfs_period_us}"
-    if [ -r "$quota_f" ] && [ -r "$period_f" ]; then
-        read -r quota < "$quota_f" 2>/dev/null || true
-        read -r period < "$period_f" 2>/dev/null || true
-        if [[ "$quota" =~ ^[0-9]+$ ]] && [[ "$period" =~ ^[0-9]+$ ]] && [ "$period" -gt 0 ]; then
-            pct=$(( quota * 100 / period ))
-            printf '%s' "$pct"
-            return 0
-        fi
-    fi
-
-    local cores=''
-    if declare -F xmg_detect_cpu_cores >/dev/null 2>&1; then
-        cores="$(xmg_detect_cpu_cores 2>/dev/null || true)"
-    fi
-    [[ "$cores" =~ ^[0-9]+$ ]] && [ "$cores" -gt 0 ] || cores=1
-    printf '%s' $(( cores * 100 ))
-}
-
-# 内存 -> 默认档位。auto 的语义是「按机型自己选」，用户可显式覆盖。
-# 判据用「有效内存」而不是标称总内存：512MB 机器只剩 218MB 可用时，
-# 按 512MB 判 std 会多加载 5 个标签，而 geosite 加载峰值正好落在这段余量里。
-# 只做分流档位判断，不参与 tune.sh 的内核调优分档，两者互不影响。
-xmg_warp_geo_auto_mode() {
-    local mb=0 cpu_pct=100 base=''
-    if declare -F xmg_mem_effective_mb >/dev/null 2>&1; then
-        mb="$(xmg_mem_effective_mb 2>/dev/null || printf 0)"
-    elif declare -F xmg_detect_mem_total_mb >/dev/null 2>&1; then
-        mb="$(xmg_detect_mem_total_mb 2>/dev/null || printf 0)"
-    fi
-    [[ "$mb" =~ ^[0-9]+$ ]] || mb=0
-
-    if [ "$mb" -le 0 ]; then
-        printf 'off'       # 探测失败：按最保守处理，不拿稳定性赌
-        return 0
-    elif [ "$mb" -le 128 ]; then
-        base='off'         # 80MB 级：零地理数据开销，纯硬编码
-    elif [ "$mb" -le 256 ]; then
-        base='slim'        # 129~256MB：4 个核心标签
-    elif [ "$mb" -le 512 ]; then
-        base='std'
-    else
-        base='full'
-    fi
-
-    # 0.2C 这类弱 CPU：dat 扫描是启动期的 CPU 密集操作，档位再收一档。
-    # 只收档不下探到 off —— 弱 CPU 机型往往内存也不大，slim 已是可用的最低档。
-    cpu_pct="$(_xmg_warp_cpu_pct 2>/dev/null || printf 100)"
-    [[ "$cpu_pct" =~ ^[0-9]+$ ]] || cpu_pct=100
-    if [ "$cpu_pct" -le 20 ]; then
-        case "$base" in
-            full) base='slim' ;;
-            std)  base='slim' ;;
-        esac
-    elif [ "$cpu_pct" -le 50 ]; then
-        case "$base" in
-            full) base='std' ;;
-            std)  base='slim' ;;
-        esac
-    fi
-
-    printf '%s' "$base"
-    return 0
-}
-
-xmg_warp_geo_mode_resolve() {
-    case "${1:-auto}" in
-        auto|'') xmg_warp_geo_auto_mode ;;
-        off|slim|std|full) printf '%s' "$1" ;;
-        *) printf 'off' ;;
-    esac
-}
-
-# dat 是否可用：1MB 下限能挡掉 404 HTML 与被截断的半包。
-# XMG_WARP_GEO_DISABLE=1 是渲染期的强制降级开关：内核 -test 判定 geosite
-# 不可用时（tag 不存在/文件损坏），调用方靠它重渲染一版纯硬编码配置。
-xmg_warp_geo_available() {
-    local f="${XMG_WARP_GEOSITE_FILE:-/usr/local/share/xray/geosite.dat}" sz=0
-    [ "${XMG_WARP_GEO_DISABLE:-0}" = "1" ] && return 1
-    [ -s "$f" ] || return 1
+_xmg_xray_geo_file_ok() {
+    local f="${1:-}" min_bytes="${2:-0}" sz=0
+    [ "${XMG_XRAY_GEO_DISABLE:-0}" = "1" ] && return 1
+    [ -n "$f" ] && [ -r "$f" ] && [ -s "$f" ] || return 1
     sz="$(wc -c < "$f" 2>/dev/null || true)"
     sz="${sz//[[:space:]]/}"
     [[ "$sz" =~ ^[0-9]+$ ]] || return 1
-    [ "$sz" -ge 1048576 ] || return 1
+    [ "$sz" -ge "$min_bytes" ] || return 1
     return 0
 }
 
-# 分流条目唯一真源。
-#   硬编码核心永远排在最前：geosite 缺失、档位为 off、或 dat 被删时，
-#   这批域名仍能保证 AI / 主流流媒体走 WARP，功能不会整块失效。
-#   geosite 只做「扩展覆盖」，不替代硬编码。
-xmg_warp_routing_domains() {
-    local mode='' m='' t=''
-    mode="${1:-auto}"
-    m="$(xmg_warp_geo_mode_resolve "$mode")"
-
-    printf '%s\n' \
-        'domain:openai.com' \
-        'domain:chatgpt.com' \
-        'domain:oaistatic.com' \
-        'domain:oaiusercontent.com' \
-        'domain:sora.com' \
-        'domain:anthropic.com' \
-        'domain:claude.ai' \
-        'domain:gemini.google.com' \
-        'domain:bard.google.com' \
-        'domain:generativeai.googleapis.com' \
-        'domain:makersuite.google.com' \
-        'domain:deepmind.com' \
-        'domain:deepmind.google' \
-        'domain:copilot.microsoft.com' \
-        'domain:sydney.bing.com' \
-        'domain:perplexity.ai' \
-        'domain:pplx.ai' \
-        'domain:midjourney.com' \
-        'domain:huggingface.co' \
-        'domain:groq.com' \
-        'domain:poe.com' \
-        'domain:cursor.com' \
-        'domain:cursor.sh' \
-        'domain:netflix.com' \
-        'domain:netflix.net' \
-        'domain:nflximg.net' \
-        'domain:nflxvideo.net' \
-        'domain:nflxext.com' \
-        'domain:nflxso.net' \
-        'domain:disneyplus.com' \
-        'domain:disney-portal.my.onetrust.com' \
-        'domain:dssott.com' \
-        'domain:bamgrid.com' \
-        'domain:disneystreaming.com' \
-        'domain:spotify.com' \
-        'domain:scdn.co' \
-        'domain:spoti.fi' \
-        'domain:max.com' \
-        'domain:hbo.com' \
-        'domain:hbomax.com' \
-        'domain:primevideo.com' \
-        'domain:aiv-cdn.net' \
-        'domain:amazonvideo.com' \
-        'domain:tv.apple.com' \
-        'domain:hulu.com' \
-        'domain:peacocktv.com' \
-        'domain:paramountplus.com' \
-        'domain:tiktok.com' \
-        'domain:byteoversea.com' \
-        'domain:ibytedtos.com' \
-        'domain:musical.ly' \
-        'domain:tiktokcdn.com' \
-        'domain:tiktokv.com' \
-        'domain:gamer.com.tw' \
-        'domain:bilibili.tv' \
-        'domain:viu.com' \
-        'domain:viu.tv'
-
-    if [ "$m" != 'off' ] && xmg_warp_geo_available; then
-        for t in $(_xmg_warp_geo_tags "$m"); do
-            printf 'geosite:%s\n' "$t"
-        done
-    fi
+_xmg_xray_geo_has_geosite() {
+    local f="${XMG_XRAY_GEOSITE_FILE:-$(xmg_xray_geo_dir)/geosite.dat}"
+    local min_b="${XMG_XRAY_GEOSITE_MIN_BYTES:-65536}"
+    _xmg_xray_geo_file_ok "$f" "$min_b"
 }
 
-# 同一份条目的 JSON 数组形态，供 jq 引擎与 warp.sh 增量合并复用。
-# 两条渲染路径都从这里取，避免又出现「bash 版 33 条 / jq 版 55 条」的漂移。
-xmg_warp_routing_domains_json() {
-    local first=1 d=''
-    printf '['
-    while IFS= read -r d; do
-        [ -n "$d" ] || continue
-        if [ "$first" -eq 1 ]; then
-            first=0
-        else
-            printf ','
-        fi
-        printf '"%s"' "$d"
-    done < <(xmg_warp_routing_domains "${1:-auto}")
-    printf ']'
+_xmg_xray_geo_has_geoip() {
+    local f="${XMG_XRAY_GEOIP_FILE:-$(xmg_xray_geo_dir)/geoip.dat}"
+    local min_b="${XMG_XRAY_GEOIP_MIN_BYTES:-32768}"
+    _xmg_xray_geo_file_ok "$f" "$min_b"
 }
 
-# ===== WARP 协议族兜底 =====
-# 隧道承载不了的那一族目标，不能塞进 warp-out：
-#   UseIPv4 的隧道拿不到 A 记录就判死，而路由一旦选中出站就没有回退机制
-#   （Xray 的 outbound 没有 fallback 字段）。所以把「隧道可承载的协议族」
-#   作为 ip 条件挂在同一条规则上，目标解析出另一族时规则不命中，自然落到 direct。
-# 代价是 domainStrategy 必须 IPIfNonMatch（未命中第一轮的连接多一次解析），
-# 因此只在「宿主有另一族」时启用：单栈宿主回退也访问不了，不必付这个代价。
-
-# 输出隧道可承载的协议族：v4 / v6 / dual / none
-_xmg_warp_tunnel_family() {
-    local v4="${1:-}" v6="${2:-}"
-    if [ -n "$v4" ] && [ -n "$v6" ]; then
-        printf 'dual'
-    elif [ -n "$v4" ]; then
-        printf 'v4'
-    elif [ -n "$v6" ]; then
-        printf 'v6'
-    else
-        printf 'none'
-    fi
-}
-
-# 是否需要协议族兜底：$1=隧道族 $2=宿主 IPv4(1/0) $3=宿主 IPv6(1/0)
-_xmg_warp_family_fallback() {
-    local tun="${1:-none}" hv4="${2:-0}" hv6="${3:-0}"
-    case "$tun" in
-        v4) [ "$hv6" = "1" ] && return 0 ;;
-        v6) [ "$hv4" = "1" ] && return 0 ;;
-        dual)
-            # 双栈隧道本身两族都能走，但纯 IPv6 宿主的 warp-out 会被
-            # _xmg_warp_tunnel_profile 锁成 UseIPv4（宿主没有 v4 原生出口，
-            # 必须强制走隧道 v4）。此时 IPv6 目标只能回宿主机直连，
-            # 所以域名规则要挂 v4 条件，把 AAAA-only 目标挡在隧道外。
-            [ "$hv4" = "0" ] && [ "$hv6" = "1" ] && return 0
-            ;;
-    esac
+_xmg_render_ssh_conf_port_in() {
+    local file="$1" depth="${2:-0}" line="" k="" val="" rest="" pat="" f=""
+    [ "$depth" -le 8 ] || return 1
+    [ -r "$file" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+        read -r k val rest <<< "$line"
+        case "${k,,}" in
+            match)
+                # sshd 主段后的 Match 块仅覆盖特定条件，不作为全局监听端口
+                break
+                ;;
+            include)
+                pat="$val"
+                case "$pat" in
+                    '') continue ;;
+                    /*|[A-Za-z]:[\\/]*) ;;
+                    *) pat="/etc/ssh/$pat" ;;
+                esac
+                # shellcheck disable=SC2086
+                for f in $pat; do
+                    [ -r "$f" ] || continue
+                    val="$(_xmg_render_ssh_conf_port_in "$f" $((depth + 1)) 2>/dev/null || true)"
+                    [ -n "$val" ] && { printf '%s' "$val"; return 0; }
+                done
+                ;;
+            port)
+                if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ] && [ "$val" -le 65535 ]; then
+                    printf '%s' "$val"
+                    return 0
+                fi
+                ;;
+        esac
+    done < "$file"
     return 1
 }
 
-# warp-out 实际能承载的那一族（由 targetStrategy 决定，不等于隧道地址族）：
-#   纯 IPv6 宿主即便隧道双栈，targetStrategy 也会被锁成 UseIPv4，
-#   此时域名规则只能挂 v4 条件，否则 AAAA-only 目标会进隧道后失败。
-_xmg_warp_carrier_cidr() {
-    local tun="${1:-none}" hv4="${2:-0}" hv6="${3:-0}"
-    case "$tun" in
-        v4) printf '0.0.0.0/0' ;;
-        v6) printf '::/0' ;;
-        dual)
-            if [ "$hv4" = "0" ] && [ "$hv6" = "1" ]; then
-                printf '0.0.0.0/0'
-            fi
-            ;;
-    esac
+_xmg_render_self_ssh_port() {
+    local p=""
+    if [ -n "${XMG_SSH_PORT:-}" ]; then
+        p="$XMG_SSH_PORT"
+    elif declare -F xmg_ssh_get_port >/dev/null 2>&1; then
+        p="$(xmg_ssh_get_port 2>/dev/null || printf '')"
+    fi
+    # 当 ssh.sh 未加载时（如直接调用 xmg proxy apply / warp enable / xray geo），
+    # 直接探测生效 SSH 端口，防止非 22 自定义端口 VPS 的自连 SSH 保护规则失效。
+    if [ -z "$p" ] && { [ "${XMG_TEST_MODE:-0}" != "1" ] || [ -n "${XMG_SSH_CONFIG:-}" ]; }; then
+        if [ "${XMG_TEST_MODE:-0}" != "1" ] && command -v sshd >/dev/null 2>&1; then
+            p="$(sshd -T 2>/dev/null | awk 'tolower($1)=="port"{print $2; exit}' || true)"
+        fi
+        if [ -z "$p" ]; then
+            local _ssh_cfg="${XMG_SSH_CONFIG:-/etc/ssh/sshd_config}"
+            p="$(_xmg_render_ssh_conf_port_in "$_ssh_cfg" 0 2>/dev/null || true)"
+        fi
+    fi
+    [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || p="22"
+    printf '%s' "$p"
 }
 
-# 隧道族 -> 该族的目标 CIDR（用于给 warp 规则挂 ip 条件）
-_xmg_warp_tunnel_cidr() {
-    case "${1:-none}" in
-        v4) printf '0.0.0.0/0' ;;
-        v6) printf '::/0' ;;
-        *) printf '' ;;
-    esac
+_xmg_render_is_ipv4_literal() {
+    local ip="${1:-}" o=""
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    local -a octs=()
+    IFS='.' read -r -a octs <<< "$ip"
+    for o in "${octs[@]}"; do
+        [ "$((10#$o))" -le 255 ] 2>/dev/null || return 1
+    done
+    return 0
 }
 
-# 宿主缺失、但隧道能承载的协议族 CIDR。
-#   WARP 是用户态 gVisor 栈，隧道内地址族与宿主机无关：
-#   纯 IPv4 宿主只要隧道拿到 v6 地址，IPv6 目标就全部可以走 WARP，
-#   没必要让它去撞宿主那条根本不存在的 v6 路由。
-#   反向同理（纯 IPv6 宿主 + 隧道有 v4），原来只对 v4 做了，v6 侧是缺的。
-_xmg_warp_tunnel_only_cidr() {
-    local tun="${1:-none}" hv4="${2:-0}" hv6="${3:-0}"
-    # 两族都探不到是探测失败，不是「宿主真的两族都没有」：
-    # 按最保守处理，不生成全量转发规则，避免把本可直连的流量误塞进隧道。
-    if [ "$hv4" = "0" ] && [ "$hv6" = "0" ]; then
+_xmg_render_is_ipv6_literal() {
+    local ip="${1:-}"
+    ip="${ip#[}"; ip="${ip%]}"
+    [[ "$ip" == *:* ]] || return 1
+    [[ "$ip" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+    return 0
+}
+
+_xmg_render_norm_host_cidr() {
+    local raw="${1:-}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    raw="${raw#[}"; raw="${raw%]}"
+    [ -n "$raw" ] || return 1
+    if [[ "$raw" == */* ]]; then
+        local _addr="${raw%/*}" _plen="${raw#*/}"
+        [[ "$_plen" =~ ^[0-9]+$ ]] || return 1
+        if _xmg_render_is_ipv4_literal "$_addr" && [ "$((10#$_plen))" -le 32 ]; then
+            printf '%s/%d' "$_addr" "$((10#$_plen))"
+            return 0
+        fi
+        if _xmg_render_is_ipv6_literal "$_addr" && [ "$((10#$_plen))" -le 128 ]; then
+            printf '%s/%d' "$_addr" "$((10#$_plen))"
+            return 0
+        fi
         return 1
     fi
-    if [ "$hv4" = "0" ] && { [ "$tun" = "v4" ] || [ "$tun" = "dual" ]; }; then
-        _xmg_warp_tunnel_cidr v4
+    if _xmg_render_is_ipv4_literal "$raw"; then
+        printf '%s/32' "$raw"
         return 0
     fi
-    if [ "$hv6" = "0" ] && { [ "$tun" = "v6" ] || [ "$tun" = "dual" ]; }; then
-        _xmg_warp_tunnel_cidr v6
+    if _xmg_render_is_ipv6_literal "$raw"; then
+        printf '%s/128' "$raw"
         return 0
     fi
     return 1
 }
 
-# 私有/保留网段：全量转发规则必须把它们排除在外。
-#   ::/0 与 0.0.0.0/0 字面上包含回环、ULA、链路本地、CGNAT，
-#   这些目标塞进 WARP 隧道只会失败（隧道不承载内网路由），必须先直连。
-_xmg_warp_private_cidrs_json() {
-    printf '["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","127.0.0.0/8","169.254.0.0/16","100.64.0.0/10","::1/128","fc00::/7","fe80::/10"]'
+# 收集代理机自身的 IP（供自连 SSH 直连规则使用，避免经代理 SSH 连本机时被 WARP 或 geoip:private/cn 阻断）
+_xmg_render_self_ips() {
+    local -A seen=()
+    local -a out=()
+    local item="" cidr=""
+
+    _add_ip() {
+        local c=""
+        c="$(_xmg_render_norm_host_cidr "$1")" || return 0
+        # 跳过 link-local / 云元数据地址，避免放开 SSRF 风险
+        case "${c,,}" in
+            169.254.*|fe80:*|0.0.0.0/*|::/*) return 0 ;;
+        esac
+        if [ -z "${seen[$c]+set}" ]; then
+            seen["$c"]=1
+            out+=("$c")
+        fi
+    }
+
+    if [ "${XMG_TEST_MODE:-0}" = "1" ] && [ -n "${XMG_MOCK_SELF_IPS+set}" ]; then
+        local _mraw="${XMG_MOCK_SELF_IPS//,/ }"
+        for item in $_mraw; do
+            _add_ip "$item"
+        done
+    else
+        local pub_h=""
+        pub_h="$(_xmg_render_get_val PROXY_PUBLIC_HOST "")"
+        [ -n "$pub_h" ] && _add_ip "$pub_h"
+
+        if [ "${XMG_TEST_MODE:-0}" != "1" ] && command -v ip >/dev/null 2>&1; then
+            local _line="" _addr=""
+            while IFS= read -r _line; do
+                if [[ "$_line" =~ inet6?[[:space:]]+([0-9A-Fa-f:.]+)/[0-9]+ ]]; then
+                    _addr="${BASH_REMATCH[1]}"
+                    _add_ip "$_addr"
+                fi
+            done < <(ip -o addr show scope global 2>/dev/null || true)
+        fi
+        _add_ip "127.0.0.1"
+        _add_ip "::1"
+    fi
+
+    for cidr in "${out[@]}"; do
+        printf '%s\n' "$cidr"
+    done
 }
 
-# 是否需要 domainStrategy=IPIfNonMatch（先解析目标再按 ip 规则匹配）。
-# 只要有一条 ip 规则参与分流就必须开：
-#   - 回退直连规则（宿主有、隧道没有的那一族）
-#   - 全量走隧道规则（宿主没有、隧道能承载的那一族，典型是纯 v4 宿主 + 双栈隧道）
-_xmg_warp_need_ip_match() {
-    local tun="${1:-none}" hv4="${2:-0}" hv6="${3:-0}"
-    _xmg_warp_family_fallback "$tun" "$hv4" "$hv6" && return 0
-    _xmg_warp_tunnel_only_cidr "$tun" "$hv4" "$hv6" >/dev/null 2>&1 && return 0
-    return 1
+_xmg_render_self_ssh_domain() {
+    local pub_h=""
+    pub_h="$(_xmg_render_get_val PROXY_PUBLIC_HOST "")"
+    pub_h="${pub_h#"${pub_h%%[![:space:]]*}"}"
+    pub_h="${pub_h%"${pub_h##*[![:space:]]}"}"
+    [ -n "$pub_h" ] || return 1
+    _xmg_render_is_ipv4_literal "$pub_h" && return 1
+    _xmg_render_is_ipv6_literal "$pub_h" && return 1
+    [[ "$pub_h" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+    printf '%s' "$pub_h"
+}
+
+# 生成纯 Bash / jq 共用的 Xray routing JSON（唯一真源）。
+# 返回空串表示当前无需任何 routing 规则。
+_xmg_render_routing_json() {
+    local warp_on="${1:-0}"
+    local geo_on="" block_cn="" block_ads="" block_priv=""
+    geo_on="$(_xmg_render_get_val XRAY_GEO_ENABLED 1)"
+    block_cn="$(_xmg_render_get_val XRAY_GEO_BLOCK_CN 1)"
+    block_ads="$(_xmg_render_get_val XRAY_GEO_BLOCK_ADS 1)"
+    block_priv="$(_xmg_render_get_val XRAY_GEO_BLOCK_PRIVATE 1)"
+    [ "${XMG_XRAY_GEO_DISABLE:-0}" = "1" ] && geo_on="0"
+
+    local -a dom_block=() ip_block=()
+    if [ "$geo_on" = "1" ]; then
+        if _xmg_xray_geo_has_geosite; then
+            [ "$block_ads" = "1" ] && dom_block+=("geosite:category-ads-all")
+            [ "$block_cn" = "1" ] && dom_block+=("geosite:cn")
+        fi
+        if _xmg_xray_geo_has_geoip; then
+            [ "$block_priv" = "1" ] && ip_block+=("geoip:private")
+            [ "$block_cn" = "1" ] && ip_block+=("geoip:cn")
+        fi
+    fi
+
+    local geo_active=0
+    if [ "${#dom_block[@]}" -gt 0 ] || [ "${#ip_block[@]}" -gt 0 ]; then
+        geo_active=1
+    fi
+
+    local -a rules=()
+    # Rule 0: 经代理 SSH 访问代理机自身时强制直连（严格限定 tcp + ssh_port + 本机 IP/域名，绝不泄漏其他 22 端口流量）
+    if [ "$warp_on" = "1" ] || [ "$geo_active" -eq 1 ]; then
+        local ssh_p="" self_dom="" _sip="" _sip_json="" _esc=""
+        ssh_p="$(_xmg_render_self_ssh_port)"
+        while IFS= read -r _sip; do
+            [ -n "$_sip" ] || continue
+            _xmg_json_escape_into _esc "$_sip"
+            _sip_json="${_sip_json:+$_sip_json, }\"$_esc\""
+        done < <(_xmg_render_self_ips)
+        if [ -n "$_sip_json" ]; then
+            rules+=("{\"type\": \"field\", \"network\": \"tcp\", \"port\": \"$ssh_p\", \"ip\": [$_sip_json], \"outboundTag\": \"direct\"}")
+        fi
+        self_dom="$(_xmg_render_self_ssh_domain 2>/dev/null || true)"
+        if [ -n "$self_dom" ]; then
+            _xmg_json_escape_into _esc "$self_dom"
+            rules+=("{\"type\": \"field\", \"network\": \"tcp\", \"port\": \"$ssh_p\", \"domain\": [\"full:$_esc\"], \"outboundTag\": \"direct\"}")
+        fi
+    fi
+
+    # Rule 1: 域名拦截（广告 / 回国域名优先拦截，命中即阻断，省去多余 DNS 解析与 WARP 负载）
+    if [ "${#dom_block[@]}" -gt 0 ]; then
+        local _d="" _dj=""
+        for _d in "${dom_block[@]}"; do
+            _dj="${_dj:+$_dj, }\"$_d\""
+        done
+        rules+=("{\"type\": \"field\", \"domain\": [$_dj], \"outboundTag\": \"blocked\"}")
+    fi
+
+    # Rule 2: IP 拦截（私有内网防 SSRF + 回国 IP）
+    if [ "${#ip_block[@]}" -gt 0 ]; then
+        local _i="" _ij=""
+        for _i in "${ip_block[@]}"; do
+            _ij="${_ij:+$_ij, }\"$_i\""
+        done
+        rules+=("{\"type\": \"field\", \"ip\": [$_ij], \"outboundTag\": \"blocked\"}")
+    fi
+
+    [ "${#rules[@]}" -gt 0 ] || return 0
+
+    local strategy="AsIs"
+    # 存在 IP 拦截规则时必须 IPIfNonMatch，防止未收录国内域名或 DNS rebind 绕过拦截
+    [ "${#ip_block[@]}" -gt 0 ] && strategy="IPIfNonMatch"
+
+    local r="" r_json=""
+    for r in "${rules[@]}"; do
+        r_json="${r_json:+$r_json,
+      }$r"
+    done
+    printf '{\n    "domainStrategy": "%s",\n    "rules": [\n      %s\n    ]\n  }' "$strategy" "$r_json"
 }
 
 # ===== 自适应策略与 WARP MTU 辅助（jq 与纯 Bash 双路径共用）=====
@@ -862,10 +835,10 @@ _xmg_render_config_bash() {
     local socks_listen="$6" socks_port="$7" socks_user="$8" socks_pass="$9" socks_udp_bool="${10}"
     local vless_listen="${11}" vless_port="${12}" vless_domain="${13}" vless_uuid="${14}"
     local vless_path="${15}" vless_mode="${16}" vless_cert_file="${17}" vless_key_file="${18}"
-    local warp_on="" warp_mode="" warp_endpoint="" warp_privkey=""
+    local warp_on="" warp_stack="" warp_endpoint="" warp_privkey=""
     local warp_pubkey="" warp_v4="" warp_v6="" warp_reserved=""
     warp_on="${19:-$(_xmg_render_get_val WARP_ENABLED 0)}"
-    warp_mode="${20:-$(_xmg_render_get_val WARP_MODE global)}"
+    warp_stack="$(_xmg_render_get_val WARP_STACK dual)"
     warp_endpoint="${21:-$(_xmg_render_get_val WARP_ENDPOINT "")}"
     warp_privkey="${22:-$(_xmg_render_get_val WARP_PRIVATE_KEY "")}"
     warp_pubkey="${23:-$(_xmg_render_get_val WARP_PUBLIC_KEY "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=")}"
@@ -940,11 +913,15 @@ _xmg_render_config_bash() {
             warp_on="0"
         fi
     fi
-    [ -n "$warp_mode" ] || warp_mode="global"
+    [ -n "$warp_stack" ] || warp_stack="dual"
     warp_endpoint="$(_xmg_render_normalize_warp_endpoint "$warp_endpoint" "$is_ipv6_only" "${XMG_NET_IPV4:-}" "${XMG_NET_IPV6:-}")"
     [ -n "$warp_pubkey" ] || warp_pubkey="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-    # 仅当账号没有提供任何地址族时使用旧版 IPv4 默认值；纯 IPv6 账号不得伪造 IPv4。
-    if [ -z "$warp_v4" ] && [ -z "$warp_v6" ]; then warp_v4="172.16.0.2"; fi
+    # 仅当账号没有提供任何地址族且未指定纯 IPv6 时使用旧版 IPv4 默认值；纯 IPv6 账号/栈不得伪造 IPv4。
+    if [ -z "$warp_v4" ] && [ -z "$warp_v6" ] && [ "$warp_stack" != "ipv6" ]; then warp_v4="172.16.0.2"; fi
+    local _weff=""
+    _weff="$(_xmg_warp_effective_addrs "$warp_stack" "$warp_v4" "$warp_v6")"
+    warp_v4="${_weff%%|*}"
+    warp_v6="${_weff#*|}"
     [[ -z "$warp_v4" || "$warp_v4" == */* ]] || warp_v4="${warp_v4}/32"
     if [ -n "$warp_v6" ] && [[ "$warp_v6" != */* ]]; then
         warp_v6="${warp_v6}/128"
@@ -986,7 +963,7 @@ _xmg_render_config_bash() {
     if [ "$is_ipv6_only" = "true" ] && { [ "$warp_on" != "1" ] || [ -z "$warp_v4" ]; }; then
         dns_query_strat="UseIPv6"
         out_strat="UseIPv6"
-    elif [ "$is_ipv6_only" = "true" ] && [ "$warp_mode" = "routing" ]; then
+    elif [ "$is_ipv6_only" = "true" ]; then
         dns_query_strat="UseIP"
         out_strat="UseIPv6"
     elif [ "$_is_ipv4_only" = "true" ] && { [ "$warp_on" != "1" ] || [ -z "$warp_v6" ]; }; then
@@ -996,8 +973,9 @@ _xmg_render_config_bash() {
         dns_query_strat="UseIP"
         out_strat="UseIPv4"
     else
+        # 双栈或未知网络栈：dns.queryStrategy 保持 UseIP；direct 优先 IPv4，无 A 记录回退 IPv6
         dns_query_strat="UseIP"
-        out_strat="UseIP"
+        out_strat="UseIPv4v6"
     fi
 
     local policy_params="" conn_idle=180 uplink_only=1 downlink_only=2 he_max_concurrent=2
@@ -1137,6 +1115,8 @@ _xmg_render_config_bash() {
         printf '\n  ],\n'
     fi
 
+    local ssh_port=""
+    ssh_port="$(_xmg_render_self_ssh_port)"
     local direct_sockopt_json=""
     direct_sockopt_json="$(_xmg_render_direct_sockopt_json "$out_strat" "$is_ipv6_only" "$he_max_concurrent")"
     local direct_outbound
@@ -1148,7 +1128,7 @@ _xmg_render_config_bash() {
           {
             "action": "allow",
             "network": "tcp",
-            "port": "22"
+            "port": "'"$ssh_port"'"
           },
           {
             "action": "allow"
@@ -1230,86 +1210,17 @@ _xmg_render_config_bash() {
 
     printf '  "outbounds": [\n'
     if [ "$warp_on" = "1" ]; then
-        if [ "$warp_mode" = "routing" ]; then
-            printf '%s,\n%s,\n%s\n' "$direct_outbound" "$warp_outbound" "$blocked_outbound"
-        else
-            printf '%s,\n%s,\n%s\n' "$warp_outbound" "$direct_outbound" "$blocked_outbound"
-        fi
+        printf '%s,\n%s,\n%s\n' "$warp_outbound" "$direct_outbound" "$blocked_outbound"
     else
         printf '%s,\n%s\n' "$direct_outbound" "$blocked_outbound"
     fi
     printf '  ]'
 
-    # global 模式不生成 routing：
-    #   默认出站就是 warp-out（outbounds 第一位），无需任何规则；
-    #   旧版在这里插了一条 {"tcp/22" -> direct}，它没有 inboundTag 约束，
-    #   会把所有经代理访问 22 端口的流量强制用宿主机真实 IP 直连（流量泄漏），
-    #   而且宿主 SSH 压根不经过 Xray，这条规则保护不了任何东西。
-    if [ "$warp_on" = "1" ] && [ "$warp_mode" = "routing" ]; then
-        local _wgm='' _wd='' _wfirst=1
-        local _wtun='' _wfb=0 _wcond=''
-        _wgm="$(_xmg_render_get_val WARP_GEO_MODE auto)"
-        _wtun="$(_xmg_warp_tunnel_family "$warp_v4" "$warp_v6")"
-        _wcond="$(_xmg_warp_carrier_cidr "$_wtun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}")"
-        if _xmg_warp_need_ip_match "$_wtun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}"; then
-            _wfb=1
-        fi
-
-        printf ',\n'
-        printf '  "routing": {\n'
-        # 挂协议族条件时必须 IPIfNonMatch：第一轮域名匹配因 ip 为空而不命中，
-        # 解析出目标地址族后第二轮才能判断这条规则是否适用。
-        # 没有协议族条件时用 AsIs，避免每条未命中域名的连接白做一次 DNS。
-        if [ "$_wfb" -eq 1 ]; then
-            printf '    "domainStrategy": "IPIfNonMatch",\n'
-        else
-            printf '    "domainStrategy": "AsIs",\n'
-        fi
-        printf '    "rules": [\n'
-        printf '      {\n'
-        printf '        "type": "field",\n'
-        printf '        "outboundTag": "warp-out",\n'
-        printf '        "domain": [\n'
-        while IFS= read -r _wd; do
-            [ -n "$_wd" ] || continue
-            if [ "$_wfirst" -eq 1 ]; then
-                _wfirst=0
-                printf '          "%s"' "$_wd"
-            else
-                printf ',\n          "%s"' "$_wd"
-            fi
-        done < <(xmg_warp_routing_domains "$_wgm")
-        printf '\n        ]'
-        # 协议族兜底：给 WARP 规则挂上「隧道能承载的地址族」条件。
-        # 目标解析出另一族时规则不命中，自然落回默认出站 direct —— 不需要显式写回退规则。
-        # 仅当宿主确实有那一族（回退真能通）时才启用，单栈宿主不为此付 DNS 解析开销。
-        if [ "$_wfb" -eq 1 ] && [ -n "$_wcond" ]; then
-            printf ',\n        "ip": [\n          "%s"\n        ]' "$_wcond"
-        fi
-        printf '\n      }'
-        # 宿主缺失的那一族，只要隧道能承载就全量交给 WARP：
-        # 纯 IPv4 宿主 + 双栈隧道时，IPv6 目标只有隧道这一条路能走。
-        local _wonly=""
-        _wonly="$(_xmg_warp_tunnel_only_cidr "$_wtun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}" || true)"
-        if [ -n "$_wonly" ]; then
-            # 先放行私有/保留段：全量网段字面上包含回环与内网，塞进隧道只会失败
-            printf ',\n'
-            printf '      {\n'
-            printf '        "type": "field",\n'
-            printf '        "outboundTag": "direct",\n'
-            printf '        "ip": %s\n' "$(_xmg_warp_private_cidrs_json)"
-            printf '      }'
-            printf ',\n'
-            printf '      {\n'
-            printf '        "type": "field",\n'
-            printf '        "outboundTag": "warp-out",\n'
-            printf '        "ip": [\n'
-            printf '          "%s"\n' "$_wonly"
-            printf '        ]\n'
-            printf '      }'
-        fi
-        printf '\n    ]\n'
-        printf '  }\n'
+    # 独立路由模块：Self-SSH 保护（Rule 0）+ Xray 服务端 GEO 拦截规则（与 WARP 正交）
+    local _routing_json=""
+    _routing_json="$(_xmg_render_routing_json "$warp_on")"
+    if [ -n "$_routing_json" ]; then
+        printf ',\n  "routing": %s\n' "$_routing_json"
     else
         printf '\n'
     fi
@@ -1432,10 +1343,10 @@ xmg_render_config() {
 
     # IPv6 模式判断已在顶部处理
 
-    # 提取 WARP 参数
-    local warp_on warp_mode warp_endpoint warp_privkey warp_pubkey warp_v4 warp_v6 warp_reserved
+    # 提取 WARP 参数（纯全局出站模式；WARP_STACK 控制隧道 IPv4 / IPv6 / 双栈）
+    local warp_on warp_stack warp_endpoint warp_privkey warp_pubkey warp_v4 warp_v6 warp_reserved
     warp_on="$(_xmg_render_get_val WARP_ENABLED 0)"
-    warp_mode="$(_xmg_render_get_val WARP_MODE global)"
+    warp_stack="$(_xmg_render_get_val WARP_STACK dual)"
     warp_endpoint="$(_xmg_render_get_val WARP_ENDPOINT "")"
     warp_privkey="$(_xmg_render_get_val WARP_PRIVATE_KEY "")"
     warp_pubkey="$(_xmg_render_get_val WARP_PUBLIC_KEY "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=")"
@@ -1449,18 +1360,23 @@ xmg_render_config() {
             warp_on="0"
         fi
     fi
-    local warp_bool=false
-    [ "$warp_on" = "1" ] && warp_bool=true
-    [ -n "$warp_mode" ] || warp_mode="global"
+    [ -n "$warp_stack" ] || warp_stack="dual"
     warp_endpoint="$(_xmg_render_normalize_warp_endpoint "$warp_endpoint" "$is_ipv6_only" "${XMG_NET_IPV4:-}" "${XMG_NET_IPV6:-}")"
     [ -n "$warp_pubkey" ] || warp_pubkey="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-    # 仅当账号没有提供任何地址族时使用旧版 IPv4 默认值；纯 IPv6 账号不得伪造 IPv4。
-    if [ -z "$warp_v4" ] && [ -z "$warp_v6" ]; then warp_v4="172.16.0.2"; fi
+    # 仅当账号没有提供任何地址族且未指定纯 IPv6 时使用旧版 IPv4 默认值；纯 IPv6 账号/栈不得伪造 IPv4。
+    if [ -z "$warp_v4" ] && [ -z "$warp_v6" ] && [ "$warp_stack" != "ipv6" ]; then warp_v4="172.16.0.2"; fi
+    local _weff=""
+    _weff="$(_xmg_warp_effective_addrs "$warp_stack" "$warp_v4" "$warp_v6")"
+    warp_v4="${_weff%%|*}"
+    warp_v6="${_weff#*|}"
     [[ -z "$warp_v4" || "$warp_v4" == */* ]] || warp_v4="${warp_v4}/32"
     if [ -n "$warp_v6" ] && [[ "$warp_v6" != */* ]]; then
         warp_v6="${warp_v6}/128"
     fi
     warp_reserved="$(_xmg_render_normalize_reserved "$warp_reserved")"
+
+    local warp_bool=false
+    [ "$warp_on" = "1" ] && warp_bool=true
 
     local warp_addr_json="["
     if [ -n "$warp_v4" ]; then warp_addr_json="${warp_addr_json}\"$(xmg_json_escape "$warp_v4")\""; fi
@@ -1538,81 +1454,8 @@ xmg_render_config() {
 ) as $warp_out |
 (
   if $warp_on then
-    if $warp_mode == "routing" then
-      .outbounds = [
-        {
-          "protocol": "freedom",
-          "tag": "direct",
-          "settings": {
-            "finalRules": [
-              {
-                "action": "allow",
-                "network": "tcp",
-                "port": "22"
-              },
-              {
-                "action": "allow"
-              }
-            ]
-          },
-          "streamSettings": {
-            "sockopt": $direct_sockopt
-          }
-        },
-        $warp_out,
-        {
-          "protocol": "blackhole",
-          "tag": "blocked",
-          "settings": {}
-        }
-      ] |
-      .routing = {
-        "domainStrategy": $warp_strategy,
-        "rules": (
-          [
-            {
-              "type": "field",
-              "outboundTag": "warp-out",
-              "domain": $routing_domains
-            } + (if ($warp_ip_cond | length) > 0 then { "ip": $warp_ip_cond } else {} end)
-          ]
-          + (if ($warp_only_cidr | length) > 0 then [
-               { "type": "field", "outboundTag": "direct", "ip": $warp_private_cidrs },
-               { "type": "field", "outboundTag": "warp-out", "ip": $warp_only_cidr }
-             ] else [] end)
-        )
-      }
-    else
-      .outbounds = [
-        $warp_out,
-        {
-          "protocol": "freedom",
-          "tag": "direct",
-          "settings": {
-            "finalRules": [
-              {
-                "action": "allow",
-                "network": "tcp",
-                "port": "22"
-              },
-              {
-                "action": "allow"
-              }
-            ]
-          },
-          "streamSettings": {
-            "sockopt": $direct_sockopt
-          }
-        },
-        {
-          "protocol": "blackhole",
-          "tag": "blocked",
-          "settings": {}
-        }
-      ]
-    end
-  else
     .outbounds = [
+      $warp_out,
       {
         "protocol": "freedom",
         "tag": "direct",
@@ -1621,7 +1464,7 @@ xmg_render_config() {
             {
               "action": "allow",
               "network": "tcp",
-              "port": "22"
+              "port": $ssh_port
             },
             {
               "action": "allow"
@@ -1637,10 +1480,71 @@ xmg_render_config() {
         "tag": "blocked",
         "settings": {}
       }
-    ] |
-    (if .routing and .routing.rules then
-      .routing.rules = [.routing.rules[] | select((.outboundTag // "") != "warp-out")]
-     else . end)
+    ]
+  else
+    .outbounds = [
+      {
+        "protocol": "freedom",
+        "tag": "direct",
+        "settings": {
+          "finalRules": [
+            {
+              "action": "allow",
+              "network": "tcp",
+              "port": $ssh_port
+            },
+            {
+              "action": "allow"
+            }
+          ]
+        },
+        "streamSettings": {
+          "sockopt": $direct_sockopt
+        }
+      },
+      {
+        "protocol": "blackhole",
+        "tag": "blocked",
+        "settings": {}
+      }
+    ]
+  end
+) |
+(
+  # 无论 WARP 开关状态如何，一律清除自定义模板中残留的历史 warp-out 规则；
+  # 仅精确剥离 XMG 托管的自连 SSH 规则与 GEO blocked 规则，完整保留用户自定义规则。
+  ["geosite:category-ads-all", "geosite:cn"] as $m_geo_dom |
+  ["geoip:private", "geoip:cn"] as $m_geo_ip |
+  [ ((.routing // {}).rules // [])[] |
+    select(
+      (.outboundTag // "") != "warp-out"
+      and (
+        ((.outboundTag // "") == "direct" and ((.port // "") | tostring) == $ssh_port and (
+          ((((.ip // []) | length) == 0) and (((.domain // []) | length) == 0))
+          or ((.network // "") == "tcp" and ((.ip // []) | length) > 0 and all((.ip // [])[]; . as $x | ($self_ips | index($x)) != null))
+          or ((.network // "") == "tcp" and $self_dom != "" and (.domain // []) == ["full:" + $self_dom])
+        )) | not
+      )
+      and (
+        ((.outboundTag // "") == "blocked" and (
+          (((.domain // []) | length) > 0 and ((.ip // []) | length) == 0 and all((.domain // [])[]; . as $x | ($m_geo_dom | index($x)) != null))
+          or (((.ip // []) | length) > 0 and ((.domain // []) | length) == 0 and all((.ip // [])[]; . as $x | ($m_geo_ip | index($x)) != null))
+        )) | not
+      )
+    )
+  ] as $custom_rules |
+  (($managed_routing.rules // []) + $custom_rules) as $all_rules |
+  if ($all_rules | length) > 0 then
+    .routing = {
+      "domainStrategy": (
+        if ($managed_routing.domainStrategy // "") == "IPIfNonMatch" then "IPIfNonMatch"
+        else ((.routing // {}).domainStrategy // ($managed_routing.domainStrategy // "AsIs"))
+        end
+      ),
+      "rules": $all_rules
+    }
+  else
+    del(.routing)
   end
 ) |
 (
@@ -1733,15 +1637,16 @@ xmg_render_config() {
 ) as $active_inbounds |
 .inbounds = $active_inbounds'
 
-        # 协议族兜底：jq 路径与纯 Bash 路径共用同一套判定函数
-        local _stack_strategy="UseIP" _out_strategy="UseIP" _is_ipv4_only="false"
+        # 协议族策略矩阵：jq 路径与纯 Bash 路径严格一致
+        # 有 IPv4 时优先 IPv4（direct=UseIPv4v6，dns.queryStrategy 保持 UseIP）
+        local _stack_strategy="UseIP" _out_strategy="UseIPv4v6" _is_ipv4_only="false"
         if [ "$is_ipv6_only" != "true" ] && [ "${XMG_NET_IPV4:-}" = "1" ] && [ "${XMG_NET_IPV6:-}" = "0" ]; then
             _is_ipv4_only="true"
         fi
         if [ "$is_ipv6_only" = "true" ] && { [ "$warp_bool" != "true" ] || [ -z "$warp_v4" ]; }; then
             _stack_strategy="UseIPv6"
             _out_strategy="UseIPv6"
-        elif [ "$is_ipv6_only" = "true" ] && [ "$warp_mode" = "routing" ]; then
+        elif [ "$is_ipv6_only" = "true" ]; then
             _stack_strategy="UseIP"
             _out_strategy="UseIPv6"
         elif [ "$_is_ipv4_only" = "true" ] && { [ "$warp_bool" != "true" ] || [ -z "$warp_v6" ]; }; then
@@ -1751,17 +1656,14 @@ xmg_render_config() {
             _stack_strategy="UseIP"
             _out_strategy="UseIPv4"
         fi
-        local _warp_tun="" _warp_strategy="AsIs" _warp_ip_cond="[]" _warp_only="[]"
-        _warp_tun="$(_xmg_warp_tunnel_family "$warp_v4" "$warp_v6")"
-        local _wo=""
-        _wo="$(_xmg_warp_tunnel_only_cidr "$_warp_tun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}" || true)"
-        if [ -n "$_wo" ]; then _warp_only="[\"$_wo\"]"; fi
-        if _xmg_warp_need_ip_match "$_warp_tun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}"; then
-            _warp_strategy="IPIfNonMatch"
-            local _wc=""
-            _wc="$(_xmg_warp_carrier_cidr "$_warp_tun" "${XMG_NET_IPV4:-1}" "${XMG_NET_IPV6:-0}")"
-            if [ -n "$_wc" ]; then _warp_ip_cond="[\"$_wc\"]"; fi
-        fi
+
+        local _warp_on_eff="0" _managed_routing="null" _ssh_port="" _self_ips_json="[]" _self_dom=""
+        [ "$warp_bool" = "true" ] && _warp_on_eff="1"
+        _managed_routing="$(_xmg_render_routing_json "$_warp_on_eff")"
+        [ -n "$_managed_routing" ] || _managed_routing="null"
+        _ssh_port="$(_xmg_render_self_ssh_port)"
+        _self_dom="$(_xmg_render_self_ssh_domain 2>/dev/null || true)"
+        _self_ips_json="$(_xmg_render_self_ips | jq -Rsc 'split("\n") | map(select(length > 0))' 2>/dev/null || printf '[]')"
 
         local policy_params="" conn_idle=180 uplink_only=1 downlink_only=2 he_max_concurrent=2
         policy_params="$(_xmg_render_policy_params "$bufsz")"
@@ -1782,11 +1684,10 @@ xmg_render_config() {
             --argjson is_ipv6_only "$is_ipv6_only"
             --arg stack_strategy "$_stack_strategy"
             --arg out_strategy "$_out_strategy"
-            --arg warp_strategy "$_warp_strategy"
-            --argjson warp_ip_cond "$_warp_ip_cond"
-            --argjson warp_only_cidr "$_warp_only"
-            --argjson warp_private_cidrs "$(_xmg_warp_private_cidrs_json)"
-            --argjson routing_domains "$(xmg_warp_routing_domains_json "$(_xmg_render_get_val WARP_GEO_MODE auto)")"
+            --arg ssh_port "$_ssh_port"
+            --argjson self_ips "$_self_ips_json"
+            --arg self_dom "$_self_dom"
+            --argjson managed_routing "$_managed_routing"
             --argjson socks_on "$socks_bool"
             --arg socks_listen "$socks_listen"
             --argjson socks_port "$socks_port"
@@ -1811,7 +1712,6 @@ xmg_render_config() {
             --argjson reality_on "$([ "$reality_on" = "1" ] && printf 'true' || printf 'false')"
             --argjson reality_inbound "$reality_json"
             --argjson warp_on "$warp_bool"
-            --arg warp_mode "$warp_mode"
             --arg warp_endpoint "$warp_endpoint"
             --arg warp_privkey "$warp_privkey"
             --arg warp_pubkey "$warp_pubkey"
@@ -1841,7 +1741,7 @@ xmg_render_config() {
             "$socks_listen" "$socks_port" "$socks_user" "$socks_pass" "$socks_udp_bool" \
             "$vless_listen" "$vless_port" "$vless_domain" "$vless_uuid" \
             "$vless_path" "$vless_mode" "$vless_cert_file" "$vless_key_file" \
-            "$warp_on" "$warp_mode" "$warp_endpoint" "$warp_privkey" "$warp_pubkey" \
+            "$warp_on" "global" "$warp_endpoint" "$warp_privkey" "$warp_pubkey" \
             "$warp_v4" "$warp_v6" "$warp_reserved"
     fi
 }

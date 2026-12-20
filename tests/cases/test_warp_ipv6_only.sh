@@ -113,41 +113,33 @@ cat > "$XMG_XRAY_CONFIG" <<'JSON'
 JSON
 
 xmg_state_init
-t_assert "纯 IPv6 启用 routing 模式成功" xmg_warp_enable routing off
+t_assert "纯 IPv6 启用 global 模式成功" xmg_warp_enable global
 
-t_equals "纯 IPv6 routing 模式 warp-out 使用 IPv6 endpoint" \
+t_equals "纯 IPv6 global 模式 warp-out 使用 IPv6 endpoint" \
     "$(jq -r '.outbounds[] | select(.tag=="warp-out") | .settings.peers[0].endpoint' "$XMG_XRAY_CONFIG")" \
     "[2606:4700:d0::a29f:c001]:2408"
 
-t_equals "纯 IPv6 routing 模式 warp-out targetStrategy=UseIPv4" \
+t_equals "纯 IPv6 global 模式 warp-out targetStrategy=UseIPv4" \
     "$(jq -r '.outbounds[] | select(.tag=="warp-out") | .targetStrategy' "$XMG_XRAY_CONFIG")" \
     "UseIPv4"
 
-t_equals "纯 IPv6 routing 模式 dns.queryStrategy 放开为 UseIP" \
+t_equals "纯 IPv6 global 模式 dns.queryStrategy 放开为 UseIP" \
     "$(jq -r '.dns.queryStrategy' "$XMG_XRAY_CONFIG")" \
     "UseIP"
 
-t_equals "纯 IPv6 routing 模式直连 DoH 自动切为 IPv6" \
+t_equals "纯 IPv6 global 模式直连 DoH 自动切为 IPv6" \
     "$(jq -r '[.dns.servers[] | select(test("2606:4700:4700::1111"))] | length' "$XMG_XRAY_CONFIG")" \
     "1"
 
-t_equals "纯 IPv6 routing 模式 direct 出站保持 UseIPv6" \
-    "$(jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.domainStrategy' "$XMG_XRAY_CONFIG")" \
-    "UseIPv6"
-
-t_equals "纯 IPv6 routing 模式域名规则挂 0.0.0.0/0 条件" \
-    "$(jq -c '[.routing.rules[] | select(.outboundTag=="warp-out" and (.domain != null)) | .ip][0]' "$XMG_XRAY_CONFIG")" \
-    '["0.0.0.0/0"]'
-
-t_equals "纯 IPv6 routing 模式全量 IPv4 兜底走 WARP" \
-    "$(jq -c '[.routing.rules[] | select(.outboundTag=="warp-out" and (.domain == null)) | .ip][0]' "$XMG_XRAY_CONFIG")" \
-    '["0.0.0.0/0"]'
+t_equals "纯 IPv6 global 模式 warp-out 置顶为默认出站" \
+    "$(jq -r '.outbounds[0].tag' "$XMG_XRAY_CONFIG")" \
+    "warp-out"
 
 # 5. render.sh（bash 与 jq 双路径）在纯 IPv6 机下若残留 IPv4 endpoint 应自动纠正为 IPv6 endpoint
 export XMG_NET_IPV4=0
 export XMG_NET_IPV6=1
 xmg_state_stage WARP_ENABLED 1
-xmg_state_stage WARP_MODE routing
+xmg_state_stage WARP_STACK dual
 xmg_state_stage WARP_ENDPOINT "162.159.192.1:2408"
 xmg_state_stage WARP_IPV4 "172.16.0.2"
 xmg_state_stage WARP_IPV6 "2606:4700:110::1"
@@ -162,25 +154,22 @@ for _p in bash jq; do
     t_equals "[$_p] 纯 IPv6 渲染自动纠正 IPv4 endpoint 为 IPv6" \
         "$(printf '%s' "$_rcfg" | jq -r '.outbounds[] | select(.tag=="warp-out") | .settings.peers[0].endpoint')" \
         "[2606:4700:d0::a29f:c001]:2408"
-    t_equals "[$_p] 纯 IPv6 routing 渲染 dns.queryStrategy=UseIP" \
+    t_equals "[$_p] 纯 IPv6 global 渲染 dns.queryStrategy=UseIP" \
         "$(printf '%s' "$_rcfg" | jq -r '.dns.queryStrategy')" \
         "UseIP"
-    t_equals "[$_p] 纯 IPv6 routing 渲染 direct.domainStrategy=UseIPv6" \
+    t_equals "[$_p] 纯 IPv6 global 渲染 direct.domainStrategy=UseIPv6" \
         "$(printf '%s' "$_rcfg" | jq -r '.outbounds[] | select(.tag=="direct") | .streamSettings.sockopt.domainStrategy')" \
         "UseIPv6"
 done
 unset XMG_CONFIG_TEMPLATE
 
-# 6. 重复启用 routing 模式保持规则幂等，不重复追加私有网段直连规则；停用后彻底清理
-t_assert "纯 IPv6 重复启用 routing 模式成功" xmg_warp_enable routing off
-t_equals "重复启用 routing 后规则数保持 3 条（无重复）" \
-    "$(jq '.routing.rules | length' "$XMG_XRAY_CONFIG")" \
-    "3"
+# 6. 重复启用 global 模式保持幂等；停用后收回 UseIPv6
+t_assert "纯 IPv6 重复启用 global 模式成功" xmg_warp_enable global
+t_equals "重复启用 global 后 warp-out 仅保留 1 个" \
+    "$(jq '[.outbounds[] | select(.tag=="warp-out")] | length' "$XMG_XRAY_CONFIG")" \
+    "1"
 
 t_assert "纯 IPv6 停用 WARP 成功" xmg_warp_disable
-t_equals "停用后私有网段直连兜底规则已一并清理" \
-    "$(jq '.routing.rules | length' "$XMG_XRAY_CONFIG")" \
-    "0"
 t_equals "停用后 dns.queryStrategy 收回 UseIPv6" \
     "$(jq -r '.dns.queryStrategy' "$XMG_XRAY_CONFIG")" \
     "UseIPv6"
@@ -256,12 +245,17 @@ t_equals "0.0.0.0 监听生成 socks5h://127.0.0.1 代理 URL" \
     "socks5h://127.0.0.1:2080"
 XMG_XRAY_CONFIG="$_TV6_TMP/xray/config.json"
 
-# 9. 从 routing 模式切回 global 模式时，彻底清理私有网段 direct 规则并删除 .routing 段
-t_assert "纯 IPv6 从 routing 启用" xmg_warp_enable routing off
-t_assert "纯 IPv6 从 routing 切回 global 成功" xmg_warp_enable global
-t_equals "切回 global 后不残留 routing 段" \
-    "$(jq -r 'if .routing then "HAS" else "NONE" end' "$XMG_XRAY_CONFIG")" \
-    "NONE"
+# 9. 全局模式下拒绝 routing，且切换时清除遗留 warp-out/私有网段直连规则（仅保留限定本机 IP 的自连 SSH 直连规则）
+_r9_rc=0
+xmg_warp_enable routing off >/dev/null 2>&1 || _r9_rc=$?
+t_equals "纯 IPv6 下 xmg_warp_enable routing 返回 2" "$_r9_rc" "2"
+t_assert "纯 IPv6 启用 global 成功" xmg_warp_enable global
+t_equals "global 模式不残留旧 warp-out 规则" \
+    "$(jq '[.routing.rules[]? | select(.outboundTag == "warp-out")] | length' "$XMG_XRAY_CONFIG")" \
+    "0"
+t_equals "global 模式不残留私有网段 direct 规则" \
+    "$(jq '[.routing.rules[]? | select(.outboundTag == "direct" and ((.ip // []) | index("10.0.0.0/8") != null))] | length' "$XMG_XRAY_CONFIG")" \
+    "0"
 
 # 10. REALITY --reality-sni auto 自动优选伪装目标并同步 target
 source "$XMG_LIB_DIR/proxy.sh"

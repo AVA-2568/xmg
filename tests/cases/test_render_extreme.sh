@@ -87,7 +87,7 @@ t_assert "数字保底兜底后 JSON 语法完全合法" _is_valid_json "$out_nu
 # 4. WARP 原生出站注入 (WARP_ENABLED=1)
 # ============================================================================
 xmg_state_set WARP_ENABLED 1
-xmg_state_set WARP_MODE global
+xmg_state_set WARP_STACK dual
 xmg_state_set WARP_ENDPOINT "162.159.192.1:2408"
 xmg_state_set WARP_PRIVATE_KEY "test_private_key_abc="
 xmg_state_set WARP_PUBLIC_KEY "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
@@ -117,16 +117,15 @@ out_warp_bash="$(_xmg_render_config_bash 0 1 "/opt/xmg/log/error.log" 4 false "0
 t_contains "纯 Bash 渲染器输出包含 reserved" "$out_warp_bash" '"reserved": [230, 19, 10]'
 t_assert "纯 Bash 渲染器输出合法 JSON" _is_valid_json "$out_warp_bash"
 
-# 4.2 routing 模式：warp-out 置于 direct 之后，并注入 routing 规则
-xmg_state_set WARP_MODE routing
-out_warp_routing="$(xmg_render_config 0 1)"
-
-warp_r_pos="$(printf '%s' "$out_warp_routing" | grep -n '"tag": "warp-out"' | head -1 | cut -d: -f1)"
-direct_r_pos="$(printf '%s' "$out_warp_routing" | grep -n '"tag": "direct"' | head -1 | cut -d: -f1)"
-t_assert "routing 模式下 warp-out 置于 direct 之后" test "$direct_r_pos" -lt "$warp_r_pos"
-t_contains "routing 模式下生成 routing 分流规则" "$out_warp_routing" '"routing"'
-t_contains "routing 规则命中 warp-out" "$out_warp_routing" '"outboundTag": "warp-out"'
-t_assert "WARP routing 产物为合法 JSON" _is_valid_json "$out_warp_routing"
+# 4.2 升级兼容：即便旧 state 中残留 WARP_MODE=routing，WARP 仍恒为全局出站（warp-out 置于首位）
+xmg_state_stage WARP_MODE routing
+out_warp_compat="$(xmg_render_config 0 1)"
+warp_r_pos="$(printf '%s' "$out_warp_compat" | grep -n '"tag": "warp-out"' | head -1 | cut -d: -f1)"
+direct_r_pos="$(printf '%s' "$out_warp_compat" | grep -n '"tag": "direct"' | head -1 | cut -d: -f1)"
+t_assert "旧 WARP_MODE=routing 残留时 warp-out 仍置于 direct 之前（纯全局模式）" test "$warp_r_pos" -lt "$direct_r_pos"
+t_not_contains "不再生成旧 warp-out 域名分流规则" "$out_warp_compat" '"outboundTag": "warp-out"'
+t_assert "旧 WARP_MODE=routing 兼容产物为合法 JSON" _is_valid_json "$out_warp_compat"
+xmg_state_stage_clear
 
 # 4.3 禁用 WARP 状态
 xmg_state_set WARP_ENABLED 0

@@ -488,7 +488,7 @@ xmg_update_verify() {
 xmg_update_run() {
     local branch="${1:-$XMG_UPDATE_BRANCH}" force="${2:-$XMG_UPDATE_FORCE}" skip_verify="${3:-$XMG_UPDATE_SKIP_VERIFY}"
     local state_file="${XMG_STATE_FILE:-${XMG_ETC_DIR:-$XMG_HOME/etc}/xray/state.env}" warp_env="${XMG_WARP_ENV_FILE:-$XMG_HOME/warp/warp.env}"
-    local warp_on="" warp_mode="" warp_geo="" _has_managed_inbound=0 vless_on=0 vless_enc="" vless_dec="" vless_legacy_block=0 key="" value="" line="" post_rc=0 render_ok=1 restart_rc=0
+    local warp_on="" legacy_warp_mode="" _has_managed_inbound=0 vless_on=0 vless_enc="" vless_dec="" vless_legacy_block=0 key="" value="" line="" post_rc=0 render_ok=1 restart_rc=0
     xmg_require_root || return $?
 
     xmg_info "开始更新 XMG"
@@ -519,8 +519,7 @@ xmg_update_run() {
             value="${value//\"/}"; value="${value//[[:space:]]/}"
             case "$key" in
                 WARP_ENABLED) warp_on="$value" ;;
-                WARP_MODE) warp_mode="$value" ;;
-                WARP_GEO_MODE) warp_geo="$value" ;;
+                WARP_MODE) legacy_warp_mode="$value" ;;
                 PROXY_VLESS_ENABLED) [ "$value" = "1" ] && { vless_on=1; _has_managed_inbound=1; } ;;
                 PROXY_VLESS_ENCRYPTION) vless_enc="$value" ;;
                 PROXY_VLESS_DECRYPTION) vless_dec="$value" ;;
@@ -541,12 +540,13 @@ xmg_update_run() {
             value="${value//\"/}"; value="${value//[[:space:]]/}"
             case "$key" in
                 WARP_ENABLED) [ -n "$warp_on" ] || warp_on="$value" ;;
-                WARP_MODE) [ -n "$warp_mode" ] || warp_mode="$value" ;;
-                WARP_GEO_MODE) [ -n "$warp_geo" ] || warp_geo="$value" ;;
+                WARP_MODE) [ -n "$legacy_warp_mode" ] || legacy_warp_mode="$value" ;;
             esac
         done < "$warp_env"
     fi
-    case "$warp_mode" in global|routing) ;; *) warp_mode="global" ;; esac
+    if [ "$legacy_warp_mode" = "routing" ]; then
+        xmg_info "提示：旧版 WARP 域名分流已升级为纯全局接管；Xray 回国/去广告/内网拦截已独立至 Xray 管理 (xmg xray geo status)"
+    fi
 
     if [ "$vless_on" = "1" ]; then
         if [ -z "$vless_enc" ] || [ "$vless_enc" = "none" ] || [ -z "$vless_dec" ] || [ "$vless_dec" = "none" ] || [ "$vless_enc" = "$vless_dec" ]; then
@@ -558,12 +558,10 @@ xmg_update_run() {
         xmg_warn "检测到缺少有效密钥的旧 VLESS+TLS 节点；升级不会自动迁移、重渲染或重启。请先重新配置节点，再手动执行 xmg xray restart。"
     else
         if [ "$warp_on" = "1" ] && [ -x "$XMG_BIN" ]; then
-            local -a warp_args=(warp enable "$warp_mode")
-            if [ "$warp_mode" = "routing" ] && [ -n "$warp_geo" ]; then warp_args+=(--geo "$warp_geo"); fi
-            if XMG_PROXY_NO_RELOAD=1 "$XMG_BIN" "${warp_args[@]}"; then
-                xmg_info "WARP 状态与分流规则已同步"
+            if XMG_PROXY_NO_RELOAD=1 "$XMG_BIN" warp enable global; then
+                xmg_info "WARP 全局出站状态已同步"
             else
-                xmg_warn "自动同步 WARP 失败，请手动执行: xmg warp enable $warp_mode"
+                xmg_warn "自动同步 WARP 失败，请手动执行: xmg warp enable"
                 post_rc=1
             fi
         fi

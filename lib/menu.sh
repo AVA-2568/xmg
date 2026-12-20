@@ -543,7 +543,7 @@ xmg_menu_draw_dashboard() {
     local v_on="0" v_port="443" v_dom=""
     local s_on="0" s_port="1080" s_user="" s_udp="0"
     local ss2022_on="0" ss2022_listen="" ss2022_port="8388"
-    local w_on="0" w_mode="global" w_geo="auto"
+    local w_on="0" w_stack="dual" g_on="1" g_cn="1" g_ads="1" g_priv="1"
 
     if [ -r "$state_file" ]; then
         state_readable=1
@@ -569,9 +569,12 @@ xmg_menu_draw_dashboard() {
                 PROXY_SS2022_ENABLED) ss2022_on="${_sv//[[:space:]]/}" ;;
                 PROXY_SS2022_LISTEN)  ss2022_listen="${_sv//[[:space:]]/}" ;;
                 PROXY_SS2022_PORT)    [ -n "$_sv" ] && ss2022_port="${_sv//[[:space:]]/}" ;;
-                WARP_ENABLED)          w_on="${_sv//[[:space:]]/}" ;;
-                WARP_MODE)             [ -n "$_sv" ] && w_mode="${_sv//[[:space:]]/}" ;;
-                WARP_GEO_MODE)         [ -n "$_sv" ] && w_geo="${_sv//[[:space:]]/}" ;;
+                WARP_ENABLED)           w_on="${_sv//[[:space:]]/}" ;;
+                WARP_STACK)             [ -n "$_sv" ] && w_stack="${_sv//[[:space:]]/}" ;;
+                XRAY_GEO_ENABLED)       [ -n "$_sv" ] && g_on="${_sv//[[:space:]]/}" ;;
+                XRAY_GEO_BLOCK_CN)      [ -n "$_sv" ] && g_cn="${_sv//[[:space:]]/}" ;;
+                XRAY_GEO_BLOCK_ADS)     [ -n "$_sv" ] && g_ads="${_sv//[[:space:]]/}" ;;
+                XRAY_GEO_BLOCK_PRIVATE) [ -n "$_sv" ] && g_priv="${_sv//[[:space:]]/}" ;;
             esac
         done < "$state_file"
     fi
@@ -606,9 +609,8 @@ xmg_menu_draw_dashboard() {
             _wv="${_wv%\"}"
             _wv="${_wv//[[:space:]]/}"
             case "$_wk" in
-                WARP_ENABLED)  [ -n "$_wv" ] && w_on="$_wv" ;;
-                WARP_MODE)     [ -n "$_wv" ] && w_mode="$_wv" ;;
-                WARP_GEO_MODE) [ -n "$_wv" ] && w_geo="$_wv" ;;
+                WARP_ENABLED) [ -n "$_wv" ] && w_on="$_wv" ;;
+                WARP_STACK)   [ -n "$_wv" ] && w_stack="$_wv" ;;
             esac
         done < "$warp_env"
     elif [ -f "${XMG_WARP_XRAY_OUTBOUND:-${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}/xray_warp.json}" ]; then
@@ -664,15 +666,29 @@ xmg_menu_draw_dashboard() {
     fi
 
     if [ "$w_on" = "1" ]; then
-        local w_mode_txt="全局模式"
-        [ "$w_mode" = "routing" ] && w_mode_txt="分流模式(GEO:${w_geo:-auto})"
-        printf 'WARP : 已启用 (%s) | 最近出口: %s\n' "$w_mode_txt" "${warp_probe:-未探测}"
+        printf 'WARP : 已启用 (全局模式/%s) | 最近出口: %s\n' "${w_stack:-dual}" "${warp_probe:-未探测}"
     else
         if [ -n "$warp_probe" ]; then
             printf 'WARP : 未启用 | 最近探测: %s\n' "$warp_probe"
         else
             printf 'WARP : 未启用\n'
         fi
+    fi
+
+    if [ "$g_on" = "1" ]; then
+        local _g_parts=() _g_desc=""
+        [ "$g_cn" = "1" ] && _g_parts+=("回国")
+        [ "$g_ads" = "1" ] && _g_parts+=("广告")
+        [ "$g_priv" = "1" ] && _g_parts+=("内网")
+        if [ "${#_g_parts[@]}" -gt 0 ]; then
+            local _gi=""
+            for _gi in "${_g_parts[@]}"; do _g_desc="${_g_desc:+$_g_desc+}$_gi"; done
+        else
+            _g_desc="无启用规则"
+        fi
+        printf 'GEO  : 已启用 (%s)\n' "$_g_desc"
+    else
+        printf 'GEO  : 未启用\n'
     fi
 
     if [ "$xray_installed" -eq 0 ] || [ "$any_proxy" -eq 0 ]; then
@@ -717,7 +733,8 @@ xmg_menu_core_xray() {
         echo "4. 查看服务状态与最近 50 行日志"
         echo "5. 校验并查看配置文件 (config.json)"
         echo "6. 按当前机型重同步运行时与内存参数 (drop-in/OpenRC + bufferSize)"
-        echo "7. 高级维护 (安装诊断 / 恢复官方 unit / 卸载 Xray)"
+        echo "7. GEO 分流与拦截管理 (回国/广告/内网，独立于 WARP)"
+        echo "8. 高级维护 (安装诊断 / 恢复官方 unit / 卸载 Xray)"
         echo "0. 返回"
         echo
         printf '请选择: '
@@ -822,6 +839,15 @@ xmg_menu_core_xray() {
                 _xmg_menu_pause
                 ;;
             7)
+                if _xmg_menu_ensure_func xray.sh xmg_xray_geo_menu; then
+                    _xmg_menu_load_xray_state
+                    xmg_xray_geo_menu || true
+                else
+                    xmg_warn "xray.sh 不可用"
+                    _xmg_menu_pause
+                fi
+                ;;
+            8)
                 if _xmg_menu_ensure_func xray.sh xmg_xray_diag; then
                     _xmg_menu_load_xray_state
                     local adv_c=""
@@ -1273,8 +1299,8 @@ xmg_menu_show() {
     cat <<'EOF'
 【代理配置与出站】
   1. 节点代理管理        (REALITY / VLESS+TLS / SS2022 / SOCKS5 / 链接)
-  2. WARP 出站与分流     (全局清洁出口 / AI流媒体分流 / GEO 管理)
-  3. 内核与 Xray 服务    (安装切换版本 / 启停日志 / 机型同步)
+  2. WARP 全局出站       (全局清洁出口 / IPv4|IPv6|双栈 / 避送中)
+  3. 内核与 Xray 服务    (安装切换版本 / GEO 分流 / 启停日志)
 
 【VPS 维护与安全】
   4. 防火墙与 SSH 安全   (端口放行 / 防火墙开关 / SSH 加固 / fail2ban)

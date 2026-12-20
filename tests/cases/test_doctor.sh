@@ -299,7 +299,7 @@ fi
 # --- 11. doctor 独立加载并在主 shell 加载 state.env ---
 T_DOCTOR_STATE="$(mktemp -d)"
 mkdir -p "$T_DOCTOR_STATE/etc/xray"
-printf 'PROXY_SS2022_ENABLED=1\nPROXY_SS2022_PORT=2443\nWARP_ENABLED=0\nWARP_MODE=global\n' > "$T_DOCTOR_STATE/etc/xray/state.env"
+printf 'PROXY_SS2022_ENABLED=1\nPROXY_SS2022_PORT=2443\nWARP_ENABLED=0\nWARP_STACK=dual\n' > "$T_DOCTOR_STATE/etc/xray/state.env"
 _DOCTOR_STATE_OUT="$(XMG_HOME="$T_DOCTOR_STATE" XMG_ETC_DIR="$T_DOCTOR_STATE/etc" \
     XMG_XRAY_STATE_DIR="$T_DOCTOR_STATE/etc/xray" XMG_STATE_FILE="$T_DOCTOR_STATE/etc/xray/state.env" \
     XMG_LIB_DIR="$SRC/lib" MOCK_NET_IPV4=1 MOCK_NET_IPV6=1 MOCK_NET_NAT=0 MOCK_NET_NAT64=0 \
