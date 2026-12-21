@@ -371,39 +371,42 @@ xmg_update_pull() {
 }
 
 xmg_update_pull_impl() {
-    local branch="${1:-$XMG_UPDATE_BRANCH}" tmp_dir="" archive_url="" listing="" extracted_dir="" entry=""
-    case "$branch" in ''|*[!A-Za-z0-9._/-]*) xmg_error "分支名包含非法字符: $branch"; return 2 ;; esac
-    [[ "$branch" != *..* ]] || { xmg_error "分支名包含非法路径片段"; return 2; }
+    (
+        local branch="${1:-$XMG_UPDATE_BRANCH}" tmp_dir="" archive_url="" listing="" extracted_dir="" entry=""
+        case "$branch" in ''|*[!A-Za-z0-9._/-]*) xmg_error "分支名包含非法字符: $branch"; exit 2 ;; esac
+        [[ "$branch" != *..* ]] || { xmg_error "分支名包含非法路径片段"; exit 2; }
 
-    archive_url="https://github.com/$XMG_UPDATE_REPO/archive/refs/heads/$branch.tar.gz"
-    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/xmg-update.XXXXXX")" || { xmg_error "创建安全更新暂存目录失败"; return 1; }
-    trap 'rm -rf -- "$tmp_dir"' RETURN
-    xmg_info "从 GitHub 官方源拉取更新 (分支: $branch)"
-    xmg_info "下载地址: $archive_url"
+        archive_url="https://github.com/$XMG_UPDATE_REPO/archive/refs/heads/$branch.tar.gz"
+        tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/xmg-update.XXXXXX")" || { xmg_error "创建安全更新暂存目录失败"; exit 1; }
+        # 在子 shell 内使用 EXIT trap：避免 RETURN trap 泄漏到调用方导致 tmp_dir unbound variable
+        trap 'rm -rf -- "$tmp_dir"' EXIT
+        xmg_info "从 GitHub 官方源拉取更新 (分支: $branch)"
+        xmg_info "下载地址: $archive_url"
 
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 8 --max-time 60 "$archive_url" -o "$tmp_dir/repo.tar.gz" 2>/dev/null || {
-            xmg_error "GitHub 官方更新源下载失败；未尝试镜像或备用源"; return 1;
-        }
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 15 --tries=1 -O "$tmp_dir/repo.tar.gz" "$archive_url" 2>/dev/null || {
-            xmg_error "GitHub 官方更新源下载失败；未尝试镜像或备用源"; return 1;
-        }
-    else
-        xmg_error "更新需要 curl 或 wget"; return 1
-    fi
-    [ -s "$tmp_dir/repo.tar.gz" ] || { xmg_error "GitHub 官方更新包为空"; return 1; }
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --connect-timeout 8 --max-time 60 "$archive_url" -o "$tmp_dir/repo.tar.gz" 2>/dev/null || {
+                xmg_error "GitHub 官方更新源下载失败；未尝试镜像或备用源"; exit 1;
+            }
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q -T 15 --tries=1 -O "$tmp_dir/repo.tar.gz" "$archive_url" 2>/dev/null || {
+                xmg_error "GitHub 官方更新源下载失败；未尝试镜像或备用源"; exit 1;
+            }
+        else
+            xmg_error "更新需要 curl 或 wget"; exit 1
+        fi
+        [ -s "$tmp_dir/repo.tar.gz" ] || { xmg_error "GitHub 官方更新包为空"; exit 1; }
 
-    listing="$(tar -tzf "$tmp_dir/repo.tar.gz" 2>/dev/null)" || { xmg_error "GitHub 更新包不是有效 tar.gz"; return 1; }
-    while IFS= read -r entry; do
-        case "/$entry/" in */../*|//* ) xmg_error "更新包包含越界路径: $entry"; return 1 ;; esac
-    done <<< "$listing"
-    mkdir -m 0700 "$tmp_dir/unpack" || return 1
-    tar -xzf "$tmp_dir/repo.tar.gz" -C "$tmp_dir/unpack" || { xmg_error "更新包解压失败"; return 1; }
-    extracted_dir="$(find "$tmp_dir/unpack" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)"
-    [ -n "$extracted_dir" ] || { xmg_error "GitHub 更新包目录结构异常"; return 1; }
-    xmg_update_apply_atomic "$extracted_dir" || return $?
-    return 0
+        listing="$(tar -tzf "$tmp_dir/repo.tar.gz" 2>/dev/null)" || { xmg_error "GitHub 更新包不是有效 tar.gz"; exit 1; }
+        while IFS= read -r entry; do
+            case "/$entry/" in */../*|//* ) xmg_error "更新包包含越界路径: $entry"; exit 1 ;; esac
+        done <<< "$listing"
+        mkdir -m 0700 "$tmp_dir/unpack" || exit 1
+        tar -xzf "$tmp_dir/repo.tar.gz" -C "$tmp_dir/unpack" || { xmg_error "更新包解压失败"; exit 1; }
+        extracted_dir="$(find "$tmp_dir/unpack" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)"
+        [ -n "$extracted_dir" ] || { xmg_error "GitHub 更新包目录结构异常"; exit 1; }
+        xmg_update_apply_atomic "$extracted_dir" || exit $?
+        exit 0
+    )
 }
 # ===== 验证更新 =====
 xmg_update_verify() {

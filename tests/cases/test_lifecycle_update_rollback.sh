@@ -216,6 +216,69 @@ t_contains "更新生命周期识别 SS2022 托管入站" "$_up_content" "PROXY_
 t_contains "升级时明确要求用户重新配置既有 VLESS 节点" "$_up_content" "VLESS"
 t_not_contains "update.sh 不包含第三方镜像域名" "$_up_content" "ghfast.top"
 t_not_contains "update.sh 不包含备用镜像域名" "$_up_content" "ghproxy"
+
+# 回归测试：xmg_update_pull 在 set -Eeuo pipefail 下不得触发 RETURN trap 的 tmp_dir: unbound variable，
+# 且无论成功或失败都必须清理暂存目录、不残留 RETURN trap。
+_pull_test_out="$(
+    _pt="$_TUR_ROOT/pull-test"
+    mkdir -p "$_pt/src/xmg-main/lib" "$_pt/home/bin" "$_pt/home/lib" "$_pt/backups" "$_pt/etc/xray" "$_pt/bin-link" "$_pt/tmp-ok" "$_pt/tmp-fail"
+    printf '#!/usr/bin/env bash\necho PULLED_OK\n' > "$_pt/src/xmg-main/xmg"
+    printf '# pulled common\n' > "$_pt/src/xmg-main/lib/common.sh"
+    printf 'xmg\nlib/common.sh\nxmg.files\n' > "$_pt/src/xmg-main/xmg.files"
+    tar -czf "$_pt/archive.tar.gz" -C "$_pt/src" xmg-main
+    set -Eeuo pipefail
+    export XMG_HOME="$_pt/home" XMG_BIN="$_pt/home/bin/xmg" XMG_LIB_DIR="$_pt/home/lib"
+    export XMG_ETC_DIR="$_pt/etc" XMG_BACKUP_DIR="$_pt/backups" XMG_LINK="$_pt/bin-link/xmg"
+    export _PT_ARCHIVE="$_pt/archive.tar.gz"
+    if ! mkdir -m 0700 "$_pt/mode-probe" 2>/dev/null; then
+        mkdir() {
+            local -a _args=()
+            while [ "$#" -gt 0 ]; do
+                if [ "$1" = "-m" ] && [ "${2:-}" = "0700" ]; then shift 2; continue; fi
+                _args+=("$1"); shift
+            done
+            command mkdir "${_args[@]}"
+        }
+    fi
+    _pt_mode=ok
+    curl() {
+        local out=""
+        while [ "$#" -gt 0 ]; do
+            if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+            shift
+        done
+        if [ "$_pt_mode" = "ok" ]; then
+            cp "$_PT_ARCHIVE" "$out"
+            return 0
+        fi
+        return 22
+    }
+    _ok_rc=0
+    TMPDIR="$_pt/tmp-ok" xmg_update_pull main 2>&1 || _ok_rc=$?
+    printf 'OK_RC=%s\n' "$_ok_rc"
+    printf 'OK_TRAP=%s\n' "$(trap -p RETURN)"
+    _ok_left="$(find "$_pt/tmp-ok" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+    printf 'OK_LEFT=%s\n' "$_ok_left"
+    _pt_mode=fail
+    _fail_rc=0
+    TMPDIR="$_pt/tmp-fail" xmg_update_pull main 2>&1 || _fail_rc=$?
+    printf 'FAIL_RC=%s\n' "$_fail_rc"
+    printf 'FAIL_TRAP=%s\n' "$(trap -p RETURN)"
+    _fail_left="$(find "$_pt/tmp-fail" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+    printf 'FAIL_LEFT=%s\n' "$_fail_left"
+    unset -f curl
+)"
+_pull_test_rc=$?
+t_equals "xmg_update_pull 回归子进程正常完成" "$_pull_test_rc" "0"
+t_not_contains "xmg_update_pull 不报 tmp_dir 未绑定" "$_pull_test_out" "unbound variable"
+t_contains "xmg_update_pull 成功返回 0" "$_pull_test_out" "OK_RC=0"
+t_contains "xmg_update_pull 成功后不残留 RETURN trap" "$_pull_test_out" "OK_TRAP="
+t_not_contains "xmg_update_pull 成功后不残留 tmp_dir trap" "$_pull_test_out" "OK_TRAP=trap"
+t_contains "xmg_update_pull 成功后清理暂存目录" "$_pull_test_out" "OK_LEFT=0"
+t_not_contains "xmg_update_pull 下载失败返回非 0" "$_pull_test_out" "FAIL_RC=0"
+t_not_contains "xmg_update_pull 失败后不残留 tmp_dir trap" "$_pull_test_out" "FAIL_TRAP=trap"
+t_contains "xmg_update_pull 失败后清理暂存目录" "$_pull_test_out" "FAIL_LEFT=0"
+unset _pull_test_out _pull_test_rc
 unset _root_rc _outside_backup _outside_rc _rb_body _menu_out _menu_rc _up_content
 # 清理测试现场
 rm -rf "$_TUR_TMP"
