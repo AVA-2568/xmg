@@ -667,3 +667,75 @@ _w_curl_fb_out="$(
     xmg_warp_optimize_endpoint | tail -n 1
 )"
 t_equals "ping 100% 丢包时降级 curl TCP 测速并选出最快可达端点" "$_w_curl_fb_out" "188.114.96.1:2408"
+
+# 15. 回归：无 jq 下 _xmg_warp_account_set_ep 可更新单行 JSON 与补写缺失端点键
+_ep_no_jq_acc="$XMG_TMP/no_jq_acc.json"
+printf '{"private_key":"pk1","address_v4":"172.16.0.2"}\n' > "$_ep_no_jq_acc"
+(
+    export XMG_WARP_ACCOUNT_FILE="$_ep_no_jq_acc"
+    command() {
+        if [ "${1:-}" = "-v" ] && [ "${2:-}" = "jq" ]; then return 1; fi
+        builtin command "$@"
+    }
+    _xmg_warp_account_set_ep "endpoint_v4" "188.114.96.1:1701"
+)
+t_equals "无 jq 插入缺失 endpoint_v4 后 JSON 合法且值正确" \
+    "$(jq -r '[.private_key,.address_v4,.endpoint_v4] | join("|")' "$_ep_no_jq_acc")" \
+    "pk1|172.16.0.2|188.114.96.1:1701"
+
+printf '{"private_key":"pk2","endpoint_v4":"162.159.192.1:2408","address_v4":"172.16.0.2"}\n' > "$_ep_no_jq_acc"
+(
+    export XMG_WARP_ACCOUNT_FILE="$_ep_no_jq_acc"
+    command() {
+        if [ "${1:-}" = "-v" ] && [ "${2:-}" = "jq" ]; then return 1; fi
+        builtin command "$@"
+    }
+    _xmg_warp_account_set_ep "endpoint_v4" "188.114.97.1:4500"
+)
+t_equals "无 jq 更新单行 JSON endpoint_v4 不破坏相邻键" \
+    "$(jq -r '[.private_key,.address_v4,.endpoint_v4] | join("|")' "$_ep_no_jq_acc")" \
+    "pk2|172.16.0.2|188.114.97.1:4500"
+
+# 16. 回归：菜单路径未预载 XMG_STATE 时，rekey / rotate 仍会读取 warp.env/state.env 并触发 xmg_warp_enable global
+_rk_log="$XMG_TMP/rekey_calls.log"
+: > "$_rk_log"
+(
+    export XMG_TEST_MODE=1
+    export XMG_WARP_ACCOUNT_FILE="$XMG_TMP/rk_acc.json"
+    export XMG_WARP_ENV_FILE="$XMG_TMP/rk_warp.env"
+    export XMG_STATE_FILE="$XMG_TMP/rk_state.env"
+    printf 'WARP_ENABLED=0\n' > "$XMG_STATE_FILE"
+    printf 'WARP_ENABLED=1\nWARP_STACK=ipv4\n' > "$XMG_WARP_ENV_FILE"
+    printf '{"private_key":"old","address_v4":"172.16.0.2","endpoint_v4":"162.159.192.1:2408","reserved":[1,2,3]}\n' > "$XMG_WARP_ACCOUNT_FILE"
+    unset XMG_STATE XMG_STATE_STAGE
+    declare -gA XMG_STATE=() XMG_STATE_STAGE=()
+    _xmg_warp_register() { printf 'REG:%s\n' "$1" >> "$_rk_log"; return 0; }
+    xmg_warp_enable() { printf 'ENABLE:%s\n' "$*" >> "$_rk_log"; return 0; }
+    _xmg_warp_ensure_clean_ip() { return 0; }
+    xmg_warp_rekey_cmd >/dev/null 2>&1
+)
+t_contains "未预载 state 时 rekey 仍触发 xmg_warp_enable global" "$(cat "$_rk_log")" "ENABLE:global"
+
+_rot_log="$XMG_TMP/rot_calls.log"
+_rot_acc="$XMG_TMP/rot_acc.json"
+: > "$_rot_log"
+printf '{"private_key":"keep-me","address_v4":"172.16.0.2","endpoint_v4":"162.159.192.1:2408","reserved":[1,2,3]}\n' > "$_rot_acc"
+(
+    export XMG_TEST_MODE=1
+    export XMG_WARP_ACCOUNT_FILE="$_rot_acc"
+    export XMG_WARP_ENV_FILE="$XMG_TMP/rot_warp.env"
+    export XMG_STATE_FILE="$XMG_TMP/rot_state.env"
+    printf 'WARP_ENABLED=1\nWARP_STACK=ipv4\n' > "$XMG_STATE_FILE"
+    printf 'WARP_ENABLED=1\nWARP_STACK=ipv4\n' > "$XMG_WARP_ENV_FILE"
+    unset XMG_STATE XMG_STATE_STAGE
+    declare -gA XMG_STATE=() XMG_STATE_STAGE=()
+    _xmg_warp_register() { printf 'REG_FAIL\n' >> "$_rot_log"; return 1; }
+    xmg_warp_enable() { printf 'ENABLE:%s\n' "$*" >> "$_rot_log"; return 0; }
+    xmg_warp_rotate_cmd >/dev/null 2>&1
+)
+t_contains "rotate 在重注册失败时仍触发 xmg_warp_enable global" "$(cat "$_rot_log")" "ENABLE:global"
+t_equals "rotate 在重注册失败时保留原凭据" "$(jq -r '.private_key' "$_rot_acc")" "keep-me"
+t_assert "rotate 已切换到新端点" test "$(jq -r '.endpoint_v4' "$_rot_acc")" != "162.159.192.1:2408"
+
+_rot_menu_out="$(XMG_NO_CLEAR=1 xmg_warp_menu <<< $'0\n' 2>&1)"
+t_contains "xmg_warp_menu 包含 7. 切换/轮换出口 IP 入口" "$_rot_menu_out" "7. 切换 / 轮换 WARP 出口 IP"

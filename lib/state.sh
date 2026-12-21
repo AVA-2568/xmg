@@ -1170,20 +1170,18 @@ _xmg_xray_reload() {
         return 1
     fi
 
-    # 重启前自愈：注册文件缺失时补齐（重装/升级后常见）
-    if declare -F xmg_xray_patch_systemd_unit >/dev/null 2>&1; then
-        xmg_xray_patch_systemd_unit "${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}" >/dev/null 2>&1 || true
-    elif declare -F xmg_core_patch_systemd_unit >/dev/null 2>&1; then
-        xmg_core_patch_systemd_unit "${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}" >/dev/null 2>&1 || true
-    fi
-    xmg_svc_reload_manager
-
     # 统一走「停 → 等进程退出 → 启 → 等 active」，避免端口未释放导致新进程 bind 失败
+    # xmg_xray_restart_hard 内部已含 unit 同步与 daemon-reload，避免重复执行
     if declare -F xmg_xray_restart_hard >/dev/null 2>&1; then
         xmg_xray_restart_hard && return 0
         return 1
     fi
 
+    # 兜底路径（未加载 xray.sh 时）：重启前自愈并重载管理器
+    if declare -F xmg_core_patch_systemd_unit >/dev/null 2>&1; then
+        xmg_core_patch_systemd_unit "${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}" >/dev/null 2>&1 || true
+    fi
+    xmg_svc_reload_manager
     xmg_svc_restart_verified "$svc" 8 && return 0
 
     xmg_error "重启 $svc 服务失败 (init=$XMG_INIT_SYSTEM)，最近日志:"
@@ -1256,7 +1254,13 @@ xmg_state_commit() {
         return 3
     fi
 
-    dir_cfg="$(dirname "$XMG_XRAY_CONFIG")"
+    local cfg_target="$XMG_XRAY_CONFIG"
+    if [ -L "$cfg_target" ] && command -v readlink >/dev/null 2>&1; then
+        local _cfg_real=""
+        _cfg_real="$(readlink -f "$cfg_target" 2>/dev/null || true)"
+        [ -n "$_cfg_real" ] && cfg_target="$_cfg_real"
+    fi
+    dir_cfg="$(dirname "$cfg_target")"
     mkdir -p "$dir_cfg" || {
         [ "$need_clean_cfg" -eq 1 ] && rm -rf "$(dirname "$new_cfg")"
         xmg_error "无法创建配置目录"
@@ -1356,7 +1360,7 @@ xmg_state_commit() {
         return 4
     }
     chmod 600 "$staged_cfg" 2>/dev/null || true
-    mv -f "$staged_cfg" "$XMG_XRAY_CONFIG" || {
+    mv -f "$staged_cfg" "$cfg_target" || {
         rm -f "$staged_cfg"
         [ "$need_clean_cfg" -eq 1 ] && rm -rf "$(dirname "$new_cfg")"
         if [ -n "$old_state_backup" ] && [ -f "$old_state_backup" ]; then
@@ -1407,7 +1411,7 @@ xmg_state_commit() {
     # 回滚 config.json
     if rb_cfg_staged="$(mktemp "$dir_cfg/.config.rb.XXXXXX")" \
         && cp -a "$old_cfg_backup" "$rb_cfg_staged" 2>/dev/null \
-        && mv -f "$rb_cfg_staged" "$XMG_XRAY_CONFIG" 2>/dev/null; then
+        && mv -f "$rb_cfg_staged" "$cfg_target" 2>/dev/null; then
         rb_cfg_ok=1
     else
         [ -n "$rb_cfg_staged" ] && rm -f "$rb_cfg_staged" 2>/dev/null || true

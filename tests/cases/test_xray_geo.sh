@@ -213,7 +213,7 @@ cat > "$_tpl" <<'EOF'
   }
 }
 EOF
-XMG_NET_IPV4=1 XMG_NET_IPV6=1 XMG_CONFIG_TEMPLATE="$_tpl" _cfg_tpl="$(xmg_render_config 1 0)"
+_cfg_tpl="$(XMG_NET_IPV4=1 XMG_NET_IPV6=1 XMG_CONFIG_TEMPLATE="$_tpl" xmg_render_config 1 0)"
 t_not_contains "自定义模板残留 warp-out 规则被清除" "$_cfg_tpl" "stale.example"
 t_contains "自定义模板非 warp-out 规则被保留" "$_cfg_tpl" "keep.example"
 
@@ -706,5 +706,25 @@ _fresh_warp_st="$(
     xmg_warp_status 2>/dev/null || true
 )"
 t_contains "未加载 state 内存态时 xmg_warp_status 正确显示部分分流" "$_fresh_warp_st" "部分分流 (AI/流媒体走 WARP)"
+
+# 30. 回归：未预载 XMG_STATE 时 xmg_xray_geo_cmd 自动加载 state.env，且 geo on 缺 dat 时对 update 传 --no-reload
+_geo_fresh_log="$TEST_DIR/geo_fresh.log"
+: > "$_geo_fresh_log"
+xmg_state_set PROXY_REALITY_ENABLED 1
+xmg_state_set XRAY_GEO_ENABLED 0
+(
+    unset XMG_STATE XMG_STATE_STAGE
+    declare -gA XMG_STATE=() XMG_STATE_STAGE=()
+    _xmg_xray_geo_has_geosite() { return 1; }
+    _xmg_xray_geo_has_geoip() { return 1; }
+    xmg_xray_geo_update() { printf 'UPDATE:%s\n' "$*" >> "$_geo_fresh_log"; return 0; }
+    _xmg_xray_geo_apply_state() {
+        _xmg_xray_geo_has_managed_inbound && printf 'MANAGED=1\n' >> "$_geo_fresh_log" || printf 'MANAGED=0\n' >> "$_geo_fresh_log"
+        return 0
+    }
+    xmg_xray_geo_cmd on >/dev/null 2>&1
+)
+t_contains "geo on 缺 dat 时向 update 传入 --no-reload 避免双重启" "$(cat "$_geo_fresh_log")" "UPDATE:--no-reload"
+t_contains "未预载 XMG_STATE 时 xmg_xray_geo_cmd 正确识别托管入站" "$(cat "$_geo_fresh_log")" "MANAGED=1"
 
 

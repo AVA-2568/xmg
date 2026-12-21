@@ -47,8 +47,9 @@ XMG $XMG_VERSION
   xmg core version         查看内核版本
   xmg core status          查看内核状态
   xmg core menu            内核管理菜单
-  xmg warp [apply|auto|enable|disable|status|stack|check-cn|rekey|optimize|test|export|import|uninstall|menu] WARP 全局出站管理
+  xmg warp [apply|auto|enable|disable|status|stack|rotate|check-cn|rekey|optimize|test|export|import|uninstall|menu] WARP 全局出站管理
             enable [global] [--stack ipv4|ipv6|dual] [--avoid-cn]  纯全局出站与协议栈设置
+            rotate  轮换端点并尝试重新注册新凭据以切换 WARP 出口 IP
   xmg tune [auto|bbr|net|dns|dot|swap|time|ntp|status|menu] 系统与内核网络调优
   xmg firewall [status|install|allow|enable|disable|reload|flush|menu] 防火墙端口管理
   xmg ssh [status|port|disable-pwd|enable-pwd|fail2ban|menu] SSH 安全与防爆破
@@ -298,6 +299,7 @@ xmg_main() {
                 disable)    shift; xmg_warp_disable "$@" ;;
                 status)     shift; xmg_warp_status "$@" ;;
                 stack)      shift; xmg_warp_stack_cmd "$@" ;;
+                rotate)     shift; xmg_warp_rotate_cmd "$@" ;;
                 check-cn)   shift; xmg_warp_check_cn_cmd "$@" ;;
                 rekey)      shift; xmg_warp_rekey_cmd "$@" ;;
                 optimize)   shift; xmg_warp_optimize_endpoint "$@" ;;
@@ -389,7 +391,7 @@ xmg_main() {
                     xmg_state_init
                     xmg_xray_geo_cmd "$@"
                     ;;
-                menu)     shift || true; ( set +e; xmg_xray_menu "$@" ) ;;
+                menu)     shift || true; declare -F xmg_state_load >/dev/null 2>&1 && xmg_state_load >/dev/null 2>&1 || true; ( set +e; xmg_xray_menu "$@" ) ;;
                 *)        xmg_error "未知的 xray 子命令: $1"; exit 2 ;;
             esac
             ;;

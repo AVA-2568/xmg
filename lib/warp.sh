@@ -643,22 +643,13 @@ xmg_warp_optimize_endpoint() {
 
     # 若 WARP 已处于启用状态（且非 auto_apply 内部调用），自动同步新端点到配置并重启 Xray
     if [ "${_XMG_WARP_IN_AUTO_APPLY:-0}" != "1" ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; then
-        local _cur_on=""
-        if declare -F xmg_state_get >/dev/null 2>&1; then
-            _cur_on="$(xmg_state_get WARP_ENABLED "" 2>/dev/null || true)"
-        fi
-        if [ -z "$_cur_on" ] && [ -f "$XMG_WARP_ENV_FILE" ]; then
-            local _ek="" _ev=""
-            while IFS='=' read -r _ek _ev || [ -n "$_ek" ]; do
-                _ev="${_ev%$'\r'}"; _ev="${_ev//\"/}"; _ev="${_ev//[[:space:]]/}"
-                case "$_ek" in
-                    WARP_ENABLED) [ -n "$_cur_on" ] || _cur_on="$_ev" ;;
-                esac
-            done < "$XMG_WARP_ENV_FILE"
-        fi
-        if [ "$_cur_on" = "1" ]; then
+        if _xmg_warp_is_enabled; then
             xmg_info "检测到 WARP 已启用，正在将优选端点自动同步至 Xray 配置并重启生效..."
-            xmg_warp_enable global >/dev/null 2>&1 || xmg_warn "自动同步端点失败，请手动执行 xmg warp enable"
+            if xmg_warp_enable global; then
+                _xmg_warp_refresh_probe_cache || true
+            else
+                xmg_warn "自动同步端点失败，请检查上方报错或手动执行 xmg warp enable"
+            fi
         fi
     fi
 
@@ -673,6 +664,32 @@ _xmg_warp_load_state() {
     for key in "${!XMG_STATE_STAGE[@]}"; do pending["$key"]="${XMG_STATE_STAGE[$key]}"; done
     if [ -f "$XMG_STATE_FILE" ]; then xmg_state_load || return 1; else xmg_state_init || return 1; fi
     for key in "${!pending[@]}"; do XMG_STATE["$key"]="${pending[$key]}"; done
+}
+
+# 统一判定 WARP 是否启用（优先尊重未提交草稿，其次以 state.env + warp.env 对账结果为准）
+_xmg_warp_is_enabled() {
+    if [ -n "${XMG_STATE_STAGE[WARP_ENABLED]+set}" ]; then
+        [ "${XMG_STATE_STAGE[WARP_ENABLED]}" = "1" ]
+        return $?
+    fi
+    local _en=0 _st="dual"
+    _xmg_warp_read_local_state _en _st
+    [ "$_en" -eq 1 ]
+}
+
+# 若路径是符号链接，解析为真实目标文件，避免原子 mv 破坏软链导致多份 config 分裂
+_xmg_warp_resolve_cfg_target() {
+    local p="${1:-}"
+    [ -n "$p" ] && [ -L "$p" ] || { printf '%s' "$p"; return 0; }
+    local real=""
+    if command -v readlink >/dev/null 2>&1; then
+        real="$(readlink -f "$p" 2>/dev/null || true)"
+    fi
+    if [ -n "$real" ]; then
+        printf '%s' "$real"
+    else
+        printf '%s' "$p"
+    fi
 }
 
 # 所有含私钥的文件先以 0600 创建，同目录原子替换；权限失败即失败。
@@ -1139,6 +1156,15 @@ xmg_warp_import() {
     fi
 
     xmg_info "成功导入 WARP 账号凭据至: $XMG_WARP_ACCOUNT_FILE"
+    if [ "${XMG_TEST_MODE:-0}" != "1" ] && _xmg_warp_is_enabled; then
+        xmg_info "检测到 WARP 当前已启用，正在自动应用新凭据并重启 Xray..."
+        if xmg_warp_enable global; then
+            _xmg_warp_refresh_probe_cache || true
+        else
+            xmg_warn "自动应用新凭据失败，请检查上方报错或手动执行 xmg warp enable"
+            return 1
+        fi
+    fi
     return 0
 }
 
@@ -1396,17 +1422,24 @@ _xmg_warp_account_set_ep() {
             return $?
         fi
     fi
-    local _line="" _out="" _nl=$'\n'
-    while IFS= read -r _line || [ -n "$_line" ]; do
-        if [[ "$_line" == *"\"${key}\""* ]]; then
-            local _prefix="${_line%%:*}: \""
-            local _rest="${_line#*:}"
-            local _comma=""
-            [[ "$_rest" == *","* ]] && _comma=","
-            _line="${_prefix}${ep}\"${_comma}"
+    local _raw="" _out="" _esc_ep="$ep"
+    _esc_ep="${_esc_ep//\\/\\\\}"
+    _esc_ep="${_esc_ep//\"/\\\"}"
+    _raw="$(< "$XMG_WARP_ACCOUNT_FILE")" 2>/dev/null || return 1
+    local _re="(\"${key}\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")"
+    if [[ "$_raw" =~ $_re ]]; then
+        _out="${_raw/${BASH_REMATCH[0]}/${BASH_REMATCH[1]}${_esc_ep}${BASH_REMATCH[2]}}"
+    elif [[ "$_raw" =~ ^(.*)[}]([[:space:]]*)$ ]]; then
+        local _head="${BASH_REMATCH[1]}" _tail="${BASH_REMATCH[2]}"
+        local _trim="${_head%"${_head##*[![:space:]]}"}"
+        if [[ "$_trim" == *"{" ]]; then
+            _out="${_trim}"$'\n'"  \"${key}\": \"${_esc_ep}\""$'\n'"}${_tail}"
+        else
+            _out="${_trim},"$'\n'"  \"${key}\": \"${_esc_ep}\""$'\n'"}${_tail}"
         fi
-        _out="${_out}${_line}${_nl}"
-    done < "$XMG_WARP_ACCOUNT_FILE"
+    else
+        _out="$_raw"
+    fi
     _xmg_warp_write_private "$XMG_WARP_ACCOUNT_FILE" <<< "$_out"
 }
 
@@ -1751,8 +1784,8 @@ _xmg_warp_ensure_clean_ip() (
             fi
         fi
 
-        if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "$(xmg_state_get WARP_ENABLED 0 2>/dev/null || echo 0)" = "1" ]; then
-            xmg_warp_enable global >/dev/null 2>&1 || true
+        if [ "${XMG_TEST_MODE:-0}" != "1" ] && _xmg_warp_is_enabled; then
+            xmg_warp_enable global || xmg_warn "切换候选端点后自动应用失败，请手动执行 xmg warp enable"
         fi
     done
 )
@@ -1791,12 +1824,115 @@ xmg_warp_check_cn_cmd() (
 )
 
 xmg_warp_rekey_cmd() {
+    _xmg_warp_load_state || return 1
     [ "${XMG_TEST_MODE:-0}" = "1" ] || xmg_require_root
     _xmg_warp_register 1 || return 1
-    if [ "$(xmg_state_get WARP_ENABLED 0 2>/dev/null || echo 0)" = "1" ]; then
+    if _xmg_warp_is_enabled; then
         xmg_warp_enable global || return 1
+        _xmg_warp_refresh_probe_cache || true
     fi
     _xmg_warp_ensure_clean_ip "${XMG_WARP_CLEAN_MAX_RETRY:-3}" || true
+}
+
+# 主动轮换 WARP 出口 IP（切换至下一个 Anycast 端点/端口 + 重注册设备凭据 + 自动无感应用并刷新出口缓存）
+xmg_warp_rotate_cmd() {
+    _xmg_warp_load_state || return 1
+    [ "${XMG_TEST_MODE:-0}" = "1" ] || xmg_require_root
+
+    local is_v6=0 cur_ep="" next_ep="" ep_key="endpoint_v4" old_ip="" new_ip=""
+    xmg_warp_is_ipv6_only && is_v6=1
+    [ "$is_v6" -eq 1 ] && ep_key="endpoint_v6"
+
+    local -a v4_pool=(
+        "162.159.192.1:2408"
+        "162.159.193.1:500"
+        "188.114.96.1:1701"
+        "188.114.97.1:4500"
+        "162.159.195.1:2408"
+        "188.114.98.1:500"
+        "188.114.99.1:4500"
+    )
+    local -a v6_pool=(
+        "[2606:4700:d0::a29f:c001]:2408"
+        "[2606:4700:d0::a29f:c002]:500"
+        "[2606:4700:d0::a29f:c003]:1701"
+        "[2606:4700:d1::a29f:c001]:4500"
+        "[2606:4700:d1::a29f:c002]:2408"
+    )
+    local -a pool=()
+    if [ "$is_v6" -eq 1 ]; then
+        pool=("${v6_pool[@]}")
+    else
+        pool=("${v4_pool[@]}")
+    fi
+
+    if [ -f "$XMG_WARP_ACCOUNT_FILE" ]; then
+        local _acc_raw=""
+        _acc_raw="$(< "$XMG_WARP_ACCOUNT_FILE")" 2>/dev/null || true
+        cur_ep="$(_xmg_warp_json_val "$_acc_raw" "$ep_key")"
+    fi
+
+    local i=0 idx=0
+    for i in "${!pool[@]}"; do
+        if [ "${pool[$i]}" = "$cur_ep" ]; then
+            idx=$(( (i + 1) % ${#pool[@]} ))
+            break
+        fi
+    done
+    next_ep="${pool[$idx]}"
+    if [ -z "$cur_ep" ] && [ "${#pool[@]}" -gt 1 ]; then
+        next_ep="${pool[1]}"
+    fi
+
+    if [ "${XMG_TEST_MODE:-0}" != "1" ] && _xmg_warp_is_enabled; then
+        local _old_url="" _old_trace=""
+        _old_url="$(_xmg_warp_local_socks_proxy_url 2>/dev/null || true)"
+        if [ -n "$_old_url" ]; then
+            _old_trace="$(curl -x "$_old_url" -sSL --connect-timeout 3 --max-time 5 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+            old_ip="$(printf '%s\n' "$_old_trace" | awk -F= '$1=="ip"{print $2; exit}' | tr -d '\r')"
+        fi
+    fi
+
+    local bak_acc="" had_bak=0
+    if [ -f "$XMG_WARP_ACCOUNT_FILE" ]; then
+        bak_acc="$(umask 077; mktemp "${XMG_WARP_DIR}/.account.rot.XXXXXX" 2>/dev/null || true)"
+        if [ -n "$bak_acc" ] && cp -p -- "$XMG_WARP_ACCOUNT_FILE" "$bak_acc" 2>/dev/null; then
+            had_bak=1
+        fi
+    fi
+
+    xmg_info "正在切换 WARP 出口 IP（新端点: $next_ep，同时尝试重新注册新设备凭据）..."
+    if ! _xmg_warp_register 1; then
+        xmg_warn "重新注册新凭据失败（可能触发 Cloudflare 429 限频），保留原凭据并仅轮换对端端点为: $next_ep"
+        if [ "$had_bak" -eq 1 ]; then
+            _xmg_warp_write_private "$XMG_WARP_ACCOUNT_FILE" < "$bak_acc" 2>/dev/null || true
+        fi
+    fi
+    [ "$had_bak" -eq 1 ] && rm -f -- "$bak_acc" 2>/dev/null || true
+
+    if [ -f "$XMG_WARP_ACCOUNT_FILE" ]; then
+        _xmg_warp_account_set_ep "$ep_key" "$next_ep" || return 1
+    fi
+
+    if _xmg_warp_is_enabled; then
+        xmg_warp_enable global || return 1
+        new_ip="$(_xmg_warp_refresh_probe_cache --print-ip 2>/dev/null || true)"
+        if [ -n "$old_ip" ] && [ -n "$new_ip" ]; then
+            if [ "$old_ip" != "$new_ip" ]; then
+                xmg_info "WARP 出口 IP 已成功切换: $old_ip -> $new_ip (端点: $next_ep)"
+            else
+                xmg_warn "已重新应用新凭据与端点 ($next_ep)，但 Cloudflare Anycast 仍分配了相同出口 IP ($new_ip)"
+                xmg_warn "说明: WARP 出口 IP 由 Cloudflare 边缘机房自动分配；如需换段，可尝试: 1) 再次轮换  2) 切换协议栈 (ipv4/ipv6/dual)  3) 导入其他区域注册的 account.json"
+            fi
+        elif [ -n "$new_ip" ]; then
+            xmg_info "WARP 已切换至新端点 ($next_ep)，当前实测出口 IP: $new_ip"
+        else
+            xmg_info "WARP 已切换至新端点 ($next_ep) 并重启生效（请按 4 查看实测出口 IP）"
+        fi
+    else
+        xmg_info "已更新 WARP 端点 ($next_ep) 与凭据，启用 WARP 后生效"
+    fi
+    return 0
 }
 
 xmg_warp_stack_cmd() {
@@ -1813,9 +1949,10 @@ xmg_warp_stack_cmd() {
         xmg_error "非法 WARP 协议栈: '$req'（仅支持 ipv4 / ipv6 / dual）"
         return 2
     }
-    if [ "$(xmg_state_get WARP_ENABLED 0 2>/dev/null || echo 0)" = "1" ]; then
-        xmg_warp_enable global --stack "$norm"
-        return $?
+    if _xmg_warp_is_enabled; then
+        xmg_warp_enable global --stack "$norm" || return $?
+        _xmg_warp_refresh_probe_cache || true
+        return 0
     fi
     if declare -F xmg_state_set >/dev/null 2>&1; then
         xmg_state_set WARP_STACK "$norm" || return 1
@@ -1950,6 +2087,7 @@ xmg_warp_enable() {
     # 4. 定位当前生效的 Xray 主配置
     local xray_cfg=""
     xray_cfg="$(_xmg_warp_find_xray_config)"
+    xray_cfg="$(_xmg_warp_resolve_cfg_target "$xray_cfg")"
     xmg_info "定位到生效的 Xray 主配置文件: $xray_cfg"
     [ -n "$xray_cfg" ] && export XMG_XRAY_CONFIG="$xray_cfg"
 
@@ -2209,10 +2347,10 @@ EOF_GLOBAL_JQ
         local s_name="${XMG_XRAY_SERVICE:-xray}"
         if ! _warp_can_manage_service; then
             _warp_warn_manual_restart "生效"
-        elif ! _warp_restart_xray 2>/dev/null; then
+        elif ! _warp_restart_xray; then
             xmg_error "重启 $s_name 服务失败，正在自动回滚 WARP 配置..."
             _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
-            _warp_restart_xray 2>/dev/null || xmg_warn "恢复原配置后服务仍未启动，请执行 xmg xray diag"
+            _warp_restart_xray || xmg_warn "恢复原配置后服务仍未启动，请执行 xmg xray diag"
             return 1
         else
             xmg_info "已成功重启 $s_name 服务并确认运行健康 (active)"
@@ -2489,6 +2627,7 @@ xmg_warp_disable() {
 
     local xray_cfg=""
     xray_cfg="$(_xmg_warp_find_xray_config)"
+    xray_cfg="$(_xmg_warp_resolve_cfg_target "$xray_cfg")"
     xmg_info "定位到生效的 Xray 主配置文件: $xray_cfg"
     # 把实际生效路径交给 xray.sh 的硬重启：否则 unit 自愈会按默认路径回写，
     # 服务被拉起后读的是另一份配置，表现为「改了却没生效，必须手工重启」
@@ -2615,12 +2754,12 @@ EOF_DISABLE_JQ
             local s_name="${XMG_XRAY_SERVICE:-xray}"
             if ! _warp_can_manage_service; then
                 _warp_warn_manual_restart "关停"
-            elif _warp_restart_xray >/dev/null 2>&1; then
+            elif _warp_restart_xray; then
                 xmg_info "已成功重启 $s_name 服务应用变更"
             else
                 xmg_error "$s_name 重启失败，正在恢复停用前的 WARP 配置与状态..."
                 _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
-                _warp_restart_xray 2>/dev/null || xmg_warn "已恢复停用前配置，但 $s_name 仍未启动，请执行 xmg xray diag"
+                _warp_restart_xray || xmg_warn "已恢复停用前配置，但 $s_name 仍未启动，请执行 xmg xray diag"
                 return 1
             fi
         fi
@@ -2632,6 +2771,9 @@ EOF_DISABLE_JQ
     }
     rm -f "$txn_cfg" "$txn_state" "$txn_env" 2>/dev/null || true
     rmdir "$txn_dir" 2>/dev/null || true
+    if [ "${XMG_TEST_MODE:-0}" != "1" ]; then
+        _xmg_warp_save_probe_cache "已停用 (已恢复直连出站)"
+    fi
 
     xmg_info "Xray WARP 出站已关闭 (warp-out 已停用，已恢复直连出站)"
     return 0
@@ -3320,6 +3462,48 @@ _xmg_warp_last_probe_summary() {
     fi
 }
 
+_xmg_warp_refresh_probe_cache() {
+    local print_ip=0
+    [ "${1:-}" = "--print-ip" ] && print_ip=1
+    [ "${XMG_TEST_MODE:-0}" = "1" ] && return 0
+
+    local p_url="" tr="" ip="" loc="" colo="" warp="" tl=""
+    p_url="$(_xmg_warp_local_socks_proxy_url 2>/dev/null || true)"
+    if [ -n "$p_url" ]; then
+        tr="$(curl -x "$p_url" -sSL --connect-timeout 3 --max-time 5 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+        if [ -n "$tr" ]; then
+            while IFS= read -r tl || [ -n "$tl" ]; do
+                tl="${tl%$'\r'}"
+                case "$tl" in
+                    ip=*)   [ -n "$ip" ]   || ip="${tl#ip=}" ;;
+                    loc=*)  [ -n "$loc" ]  || loc="${tl#loc=}" ;;
+                    colo=*) [ -n "$colo" ] || colo="${tl#colo=}" ;;
+                    warp=*) [ -n "$warp" ] || warp="${tl#warp=}" ;;
+                esac
+            done <<< "$tr"
+        fi
+    fi
+
+    if [ -n "$ip" ]; then
+        _xmg_warp_save_probe_cache "${ip} (${loc:-未知}, ${colo:-未知}, warp=${warp:-off})"
+        [ "$print_ip" -eq 1 ] && printf '%s\n' "$ip"
+        return 0
+    fi
+
+    local _ep="" _st="" _acc_raw=""
+    _st="$(_xmg_warp_get_stack)"
+    if [ -f "$XMG_WARP_ACCOUNT_FILE" ]; then
+        _acc_raw="$(< "$XMG_WARP_ACCOUNT_FILE" 2>/dev/null || true)"
+        if xmg_warp_is_ipv6_only; then
+            _ep="$(_xmg_warp_json_str "$_acc_raw" "endpoint_v6")"
+        else
+            _ep="$(_xmg_warp_json_str "$_acc_raw" "endpoint_v4")"
+        fi
+    fi
+    _xmg_warp_save_probe_cache "配置已更新 (${_ep:-默认}/${_st})，请按 4 实测出口"
+    return 1
+}
+
 _xmg_warp_read_local_summary() {
     local is_enabled=0 cur_stack="dual"
     _xmg_warp_read_local_state is_enabled cur_stack
@@ -3339,6 +3523,18 @@ _xmg_warp_read_local_summary() {
             _ep="${_ep_v6:-$_ep_v4}"
         else
             _ep="${_ep_v4:-$_ep_v6}"
+        fi
+        if [ -z "$_ep" ]; then
+            local _state_f="${XMG_STATE_FILE:-${XMG_XRAY_STATE_DIR:-${XMG_ETC_DIR:-${XMG_HOME:-/opt/xmg}/etc}/xray}/state.env}" _sk="" _sv=""
+            if [ -r "$_state_f" ]; then
+                while IFS='=' read -r _sk _sv || [ -n "$_sk" ]; do
+                    if [ "$_sk" = "WARP_ENDPOINT" ]; then
+                        _sv="${_sv%$'\r'}"; _sv="${_sv#\"}"; _sv="${_sv%\"}"; _sv="${_sv//[[:space:]]/}"
+                        [ -n "$_sv" ] && _ep="$_sv"
+                        break
+                    fi
+                done < "$_state_f"
+            fi
         fi
         cred_str="已就绪 (端点: ${_ep:-默认})"
     fi
@@ -3374,6 +3570,7 @@ xmg_warp_menu() {
         echo "4. 查看运行状态 / YouTube Premium 送中与解锁测试"
         echo "5. 优选低延迟本地 Anycast 端点 (支持 --port 指定端口)"
         echo "6. 凭据与高级管理 (重注册避送中/导入/导出/卸载)"
+        echo "7. 切换 / 轮换 WARP 出口 IP (换端点+重注册并自动生效)"
         echo "0. 返回"
         echo
         printf "请选择: "
@@ -3419,6 +3616,10 @@ xmg_warp_menu() {
                 ;;
             6)
                 xmg_warp_manage_menu
+                ;;
+            7)
+                xmg_warp_rotate_cmd || true
+                xmg_pause
                 ;;
             0|q|Q)
                 return 0

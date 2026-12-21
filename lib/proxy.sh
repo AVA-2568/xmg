@@ -564,13 +564,6 @@ xmg_proxy_apply() {
         fi
     fi
     rm -rf "$tmpdir"
-    if [ "$rc" -eq 0 ] && [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] && [ "${_XMG_IN_SYNC_RUNTIME:-0}" != "1" ]; then
-        if declare -F xmg_xray_sync_runtime >/dev/null 2>&1; then
-            xmg_xray_sync_runtime --unit-only >/dev/null 2>&1 || true
-        elif declare -F xmg_xray_patch_systemd_unit >/dev/null 2>&1; then
-            xmg_xray_patch_systemd_unit "${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}" >/dev/null 2>&1 || true
-        fi
-    fi
     return "$rc"
 }
 

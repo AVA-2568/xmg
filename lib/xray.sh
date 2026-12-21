@@ -364,6 +364,7 @@ xmg_xray_install_openrc_service() {
         rm -f -- "$staged_script" 2>/dev/null || true
         return 1
     fi
+    _XMG_XRAY_UNIT_CHANGED=1
 
     xmg_info "已生成 OpenRC 服务脚本: $XMG_XRAY_OPENRC_SCRIPT"
     xmg_svc_enable "$XMG_XRAY_SERVICE" >/dev/null 2>&1 \
@@ -512,6 +513,7 @@ EOF_UNIT
     fi
 
     systemctl daemon-reload >/dev/null 2>&1 || true
+    _XMG_XRAY_UNIT_CHANGED=1
     return 0
 }
 
@@ -555,6 +557,7 @@ xmg_xray_sync_runtime() {
     fi
 
     local cfg="${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}" rc=0 _lib_dir="" _sf="" _pf=""
+    local _XMG_XRAY_UNIT_CHANGED=0 _did_apply=0
     xmg_xray_patch_systemd_unit "$cfg" || rc=$?
     [ "$unit_only" -eq 0 ] || return "$rc"
 
@@ -588,6 +591,7 @@ xmg_xray_sync_runtime() {
             done
         fi
         if declare -F xmg_proxy_apply >/dev/null 2>&1; then
+            _did_apply=1
             if [ "$buffer_auto" = 1 ]; then xmg_proxy_apply --buffer-size auto || rc=$?
             else xmg_proxy_apply || rc=$?; fi
         fi
@@ -599,6 +603,11 @@ xmg_xray_sync_runtime() {
         _target_buf="$(xmg_state_adaptive_buffer_size 2>/dev/null || true)"
         _cur_buf="$(xmg_state_get XMG_BUFFER_SIZE "")"
         if [ -n "$_target_buf" ] && [ "$_target_buf" != "$_cur_buf" ]; then xmg_state_set XMG_BUFFER_SIZE "$_target_buf" >/dev/null 2>&1 || true; fi
+    fi
+    if [ "$_did_apply" -eq 0 ] && [ "${_XMG_XRAY_UNIT_CHANGED:-0}" -eq 1 ] \
+        && [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] \
+        && xmg_svc_supported && xmg_svc_is_active "${XMG_XRAY_SERVICE:-xray}" >/dev/null 2>&1; then
+        xmg_xray_restart_hard || rc=$?
     fi
     return "$rc"
 }
@@ -1064,6 +1073,10 @@ _xmg_xray_geo_download_one() {
 }
 
 xmg_xray_geo_update() {
+    local defer_reload=0
+    if [ "${1:-}" = "--no-reload" ] || [ "${_XMG_GEO_DEFER_RELOAD:-0}" = "1" ]; then
+        defer_reload=1
+    fi
     local asset_dir="" stage_dir="" bak_dir="" need_site=1 need_ip=1
     asset_dir="$(xmg_xray_geo_dir)"
     stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/xmg-geo-dl.XXXXXX")" || {
@@ -1136,11 +1149,30 @@ xmg_xray_geo_update() {
     rm -rf -- "$stage_dir" "$bak_dir"
     xmg_info "GEO 数据已更新: geosite.dat ($(_xmg_xray_geo_size "$site_dst") B), geoip.dat ($(_xmg_xray_geo_size "$ip_dst") B)"
 
-    if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] \
+    if [ "$defer_reload" -eq 0 ] && [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] \
         && [ "$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)" = "1" ] \
         && xmg_svc_supported && xmg_svc_is_active "$XMG_XRAY_SERVICE" >/dev/null 2>&1; then
         xmg_xray_restart_hard || xmg_warn "GEO 数据已更新，但 Xray 重启失败，请手动执行 xmg xray restart"
     fi
+    return 0
+}
+
+# 读取磁盘 state.env 到内存，但保留调用方已暂存的 XMG_STATE_STAGE 草稿
+_xmg_xray_load_state_keep_stage() {
+    declare -F xmg_state_load >/dev/null 2>&1 || return 0
+    local -A _pending=()
+    local _k=""
+    if declare -p XMG_STATE_STAGE >/dev/null 2>&1; then
+        for _k in "${!XMG_STATE_STAGE[@]}"; do
+            _pending["$_k"]="${XMG_STATE_STAGE[$_k]}"
+        done
+    fi
+    if [ -n "${XMG_STATE_FILE:-}" ] && [ -f "$XMG_STATE_FILE" ]; then
+        xmg_state_load >/dev/null 2>&1 || true
+    fi
+    for _k in "${!_pending[@]}"; do
+        XMG_STATE["$_k"]="${_pending[$_k]}"
+    done
     return 0
 }
 
@@ -1360,6 +1392,7 @@ end'
 }
 
 xmg_xray_geo_cmd() {
+    _xmg_xray_load_state_keep_stage
     local sub="${1:-status}"
     [ "$#" -gt 0 ] && shift || true
 
@@ -1460,7 +1493,7 @@ xmg_xray_geo_cmd() {
                     need_dl=1
                 fi
                 if [ "$need_dl" -eq 1 ]; then
-                    xmg_xray_geo_update || {
+                    xmg_xray_geo_update --no-reload || {
                         xmg_error "GEO 数据未就绪，已中止启用（未修改 state.env）"
                         return 1
                     }
@@ -1512,6 +1545,7 @@ xmg_xray_geo_cmd() {
 }
 
 xmg_xray_geo_menu() {
+    _xmg_xray_load_state_keep_stage
     local choice=""
     while true; do
         [ "${XMG_NO_CLEAR:-0}" = "1" ] || clear 2>/dev/null || true
