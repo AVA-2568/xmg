@@ -1266,8 +1266,14 @@ _xmg_xray_geo_apply_state() {
                 fi
             done
         fi
+        local _cfg_target="$XMG_XRAY_CONFIG"
+        if [ -L "$_cfg_target" ] && command -v readlink >/dev/null 2>&1; then
+            local _cfg_real=""
+            _cfg_real="$(readlink -f "$_cfg_target" 2>/dev/null || true)"
+            [ -n "$_cfg_real" ] && _cfg_target="$_cfg_real"
+        fi
         local tmp_cfg="" asset_dir="" xray_bin="" ssh_port="22"
-        tmp_cfg="$(umask 077; mktemp "${XMG_XRAY_CONFIG}.geo.XXXXXX.json")" || { xmg_state_stage_clear; return 1; }
+        tmp_cfg="$(umask 077; mktemp "${_cfg_target}.geo.XXXXXX.json")" || { xmg_state_stage_clear; return 1; }
         asset_dir="$(xmg_xray_geo_dir)"
         if declare -F _xmg_render_self_ssh_port >/dev/null 2>&1; then
             ssh_port="$(_xmg_render_self_ssh_port 2>/dev/null || echo 22)"
@@ -1302,22 +1308,55 @@ _xmg_xray_geo_apply_state() {
                 IFS="$_old_ifs"
             fi
         fi
+        if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ -z "${XMG_MOCK_WARP_STACK:-}" ] && [ -z "${XMG_NET_STACK:-}" ] \
+            && { [ -z "${XMG_NET_IPV4:-}" ] || [ -z "${XMG_NET_IPV6:-}" ]; }; then
+            declare -F xmg_detect_network >/dev/null 2>&1 && xmg_detect_network >/dev/null 2>&1 || true
+        fi
+        local _host_v6_only=false
+        if [ "${XMG_MOCK_WARP_STACK:-${XMG_NET_STACK:-}}" = "ipv6_only" ] \
+            || { [ -z "${XMG_MOCK_WARP_STACK:-${XMG_NET_STACK:-}}" ] && [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; }; then
+            _host_v6_only=true
+        fi
         local jq_prog='
 ["geosite:category-ads-all", "geosite:cn"] as $m_geo_dom |
 ["geoip:private", "geoip:cn"] as $m_geo_ip |
+def is_managed_geo:
+  ((.outboundTag // "") == "blocked") and (
+    (
+      ((keys | sort) == ["domain","outboundTag","type"] or (keys | sort) == ["domain","outboundTag"])
+      and ((.type // "field") == "field")
+      and ((.domain // []) | type) == "array"
+      and ((.domain // []) | length) > 0
+      and all((.domain // [])[]; . as $x | ($m_geo_dom | index($x)) != null)
+    )
+    or (
+      ((keys | sort) == ["ip","outboundTag","type"] or (keys | sort) == ["ip","outboundTag"])
+      and ((.type // "field") == "field")
+      and ((.ip // []) | type) == "array"
+      and ((.ip // []) | length) > 0
+      and all((.ip // [])[]; . as $x | ($m_geo_ip | index($x)) != null)
+    )
+  );
+def is_managed_ws:
+  ((keys | sort) == ["domain","outboundTag","type"] or (keys | sort) == ["domain","outboundTag"])
+  and ((.type // "field") == "field")
+  and ((.outboundTag // "") == "warp-out")
+  and ((.domain // []) | type) == "array"
+  and (((.domain // []) | sort) == ($ws_doms | sort));
+def is_self_ssh:
+  (.outboundTag // "") == "direct" and (.network // "") == "tcp" and ((.port // "") | tostring) == $ssh_port and (((.ip // []) | length) > 0 or ((.domain // []) | length) > 0);
+
 ([(.outbounds // [])[] | select((.tag // "") == "warp-out")] | length > 0) as $has_warp |
-([ ((.routing // {}).rules // [])[] |
-  select(
-    ((keys | sort) == ["domain","outboundTag","type"] or (keys | sort) == ["domain","outboundTag"])
-    and (.outboundTag // "") == "warp-out"
-    and ((.domain // []) | type) == "array"
-    and (((.domain // []) | sort) == ($ws_doms | sort))
-  )
-] | length > 0) as $had_managed_ws |
+([(.outbounds // [])[] | select((.tag // "") == "warp-out") | (.settings.address // [])[] | select(tostring | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+"))] | length > 0) as $warp_has_v4 |
+([ ((.routing // {}).rules // [])[] | select(is_managed_ws) ] | length > 0) as $had_managed_ws |
 (
   if $has_warp and $ws_on then
+    [(.outbounds // [])[] | select((.tag // "") == "direct")] as $dir_obs |
+    (if ($dir_obs | length) == 0 then
+       [{"protocol":"freedom","tag":"direct","settings":{"finalRules":[{"action":"allow","network":"tcp","port":$ssh_port},{"action":"allow"}]}}]
+     else $dir_obs end) as $eff_dir |
     .outbounds = (
-      [(.outbounds // [])[] | select((.tag // "") == "direct")] +
+      $eff_dir +
       [(.outbounds // [])[] | select((.tag // "") == "warp-out")] +
       [(.outbounds // [])[] | select((.tag // "") != "direct" and (.tag // "") != "warp-out")]
     )
@@ -1329,30 +1368,57 @@ _xmg_xray_geo_apply_state() {
     )
   else . end
 ) |
-[ ((.routing // {}).rules // [])[] |
-  select(
-    (
-      ((.outboundTag // "") == "blocked" and (
-        (((.domain // []) | length) > 0 and ((.ip // []) | length) == 0 and all((.domain // [])[]; . as $x | ($m_geo_dom | index($x)) != null))
-        or (((.ip // []) | length) > 0 and ((.domain // []) | length) == 0 and all((.ip // [])[]; . as $x | ($m_geo_ip | index($x)) != null))
-      ))
-      or (
-        ((keys | sort) == ["domain","outboundTag","type"] or (keys | sort) == ["domain","outboundTag"])
-        and (.outboundTag // "") == "warp-out"
-        and ((.domain // []) | type) == "array"
-        and (((.domain // []) | sort) == ($ws_doms | sort))
-      )
-    ) | not
-  )
-] as $rest |
-[ $rest[] | select((.outboundTag // "") == "direct" and (.network // "") == "tcp" and ((.port // "") | tostring) == $ssh_port and (((.ip // []) | length) > 0 or ((.domain // []) | length) > 0)) ] as $self_ssh |
-[ $rest[] | select(((.outboundTag // "") == "direct" and (.network // "") == "tcp" and ((.port // "") | tostring) == $ssh_port and (((.ip // []) | length) > 0 or ((.domain // []) | length) > 0)) | not) ] as $other |
+# 纯 IPv6 宿主机双向切换 --warp-split 时同步 direct.domainStrategy 与 dns.queryStrategy
+(
+  if $host_v6_only and $has_warp and $ws_on then
+    (if $warp_has_v4 and (((.dns // {}).queryStrategy // "") == "UseIPv6") then .dns.queryStrategy = "UseIP" else . end) |
+    .outbounds = [(.outbounds // [])[] |
+      if ((.tag // "") == "direct") and ((((.streamSettings // {}).sockopt // {}).domainStrategy // "") == "UseIP" or (((.streamSettings // {}).sockopt // {}).domainStrategy // "") == "UseIPv4v6") then
+        .streamSettings.sockopt.domainStrategy = "UseIPv6"
+      else . end
+    ]
+  elif $host_v6_only and $has_warp and $had_managed_ws and $warp_has_v4 then
+    (if ((.dns // {}).queryStrategy // "") == "UseIPv6" then .dns.queryStrategy = "UseIP" else . end) |
+    .outbounds = [(.outbounds // [])[] |
+      if ((.tag // "") == "direct") and ((((.streamSettings // {}).sockopt // {}).domainStrategy // "") == "UseIPv6") then
+        .streamSettings.sockopt.domainStrategy = "UseIP"
+      else . end
+    ]
+  else . end
+) |
+((.routing // {}).rules // []) as $orig_rules |
+[ $orig_rules[] | select(is_self_ssh) ] as $self_ssh |
+[ $orig_rules[] | select(is_self_ssh | not) ] as $non_ssh |
+(reduce $non_ssh[] as $r (
+  {items: [], geo_idx: null, ws_idx: null};
+  if ($r | is_managed_geo) then
+    if .geo_idx == null then .geo_idx = (.items | length) else . end
+  elif ($r | is_managed_ws) then
+    if .ws_idx == null then .ws_idx = (.items | length) else . end
+  else
+    .items += [$r]
+  end
+)) as $st |
 (
   (if ($dom | length) > 0 then [{"type":"field","domain":$dom,"outboundTag":"blocked"}] else [] end) +
   (if ($ip | length) > 0 then [{"type":"field","ip":$ip,"outboundTag":"blocked"}] else [] end)
 ) as $geo_rules |
 (if $has_warp and $ws_on then [{"type":"field","domain":$ws_doms,"outboundTag":"warp-out"}] else [] end) as $ws_rules |
-($self_ssh + $geo_rules + $other + $ws_rules) as $all |
+(if $st.geo_idx != null then $st.geo_idx else 0 end) as $geo_pos |
+($st.items[0:$geo_pos] + $geo_rules + $st.items[$geo_pos:]) as $with_geo |
+($geo_pos + ($geo_rules | length)) as $geo_end |
+(
+  if ($ws_rules | length) == 0 then
+    $with_geo
+  elif $st.ws_idx != null then
+    (if $st.geo_idx == null or $st.ws_idx >= $st.geo_idx then ($st.ws_idx + ($geo_rules | length)) else $st.ws_idx end) as $adj_ws |
+    (if $adj_ws >= $geo_end then $adj_ws else $geo_end end) as $ws_pos |
+    $with_geo[0:$ws_pos] + $ws_rules + $with_geo[$ws_pos:]
+  else
+    $with_geo + $ws_rules
+  end
+) as $body_rules |
+($self_ssh + $body_rules) as $all |
 if ($all | length) > 0 then
   .routing = {
     "domainStrategy": (if ($ip | length) > 0 then "IPIfNonMatch" else ((.routing // {}).domainStrategy // "AsIs") end),
@@ -1361,7 +1427,7 @@ if ($all | length) > 0 then
 else
   del(.routing)
 end'
-        if jq --argjson dom "$dom_arr" --argjson ip "$ip_arr" --argjson ws_doms "$ws_doms" --argjson ws_on "$ws_on" --arg ssh_port "$ssh_port" "$jq_prog" < "$XMG_XRAY_CONFIG" > "$tmp_cfg" 2>/dev/null; then
+        if jq --argjson dom "$dom_arr" --argjson ip "$ip_arr" --argjson ws_doms "$ws_doms" --argjson ws_on "$ws_on" --argjson host_v6_only "$_host_v6_only" --arg ssh_port "$ssh_port" "$jq_prog" < "$_cfg_target" > "$tmp_cfg" 2>/dev/null; then
             xray_bin="$(xmg_xray_get_bin 2>/dev/null || true)"
             if [ -n "$xray_bin" ] && [ -x "$xray_bin" ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; then
                 if ! XRAY_LOCATION_ASSET="$asset_dir" "$xray_bin" run -test -format json -c "$tmp_cfg" >/dev/null 2>&1; then
@@ -1371,9 +1437,29 @@ end'
                     return 1
                 fi
             fi
-            chmod --reference="$XMG_XRAY_CONFIG" "$tmp_cfg" 2>/dev/null || chmod 640 "$tmp_cfg" 2>/dev/null || true
-            mv -f -- "$tmp_cfg" "$XMG_XRAY_CONFIG" || { rm -f -- "$tmp_cfg"; xmg_state_stage_clear; return 1; }
-            xmg_state_commit_draft || return 1
+            local _bak_cfg=""
+            _bak_cfg="$(umask 077; mktemp "${_cfg_target}.geo.bak.XXXXXX")" || { rm -f -- "$tmp_cfg"; xmg_state_stage_clear; return 1; }
+            if ! cp -p -- "$_cfg_target" "$_bak_cfg" 2>/dev/null; then
+                if ! { cp -- "$_cfg_target" "$_bak_cfg" 2>/dev/null && { chmod --reference="$_cfg_target" "$_bak_cfg" 2>/dev/null || true; }; }; then
+                    rm -f -- "$tmp_cfg" "$_bak_cfg"
+                    xmg_state_stage_clear
+                    xmg_error "备份原 Xray 配置失败，已取消写入"
+                    return 1
+                fi
+            fi
+            chmod --reference="$_cfg_target" "$tmp_cfg" 2>/dev/null || chmod 640 "$tmp_cfg" 2>/dev/null || true
+            mv -f -- "$tmp_cfg" "$_cfg_target" || { rm -f -- "$tmp_cfg" "$_bak_cfg"; xmg_state_stage_clear; return 1; }
+            if ! xmg_state_commit_draft; then
+                if mv -f -- "$_bak_cfg" "$_cfg_target" 2>/dev/null; then
+                    xmg_error "提交 GEO 状态失败，已回滚 Xray 配置: $_cfg_target"
+                else
+                    rm -f -- "$_bak_cfg" 2>/dev/null || true
+                    xmg_error "提交 GEO 状态失败且回滚配置失败，请检查: $_cfg_target"
+                fi
+                xmg_state_stage_clear
+                return 1
+            fi
+            rm -f -- "$_bak_cfg" 2>/dev/null || true
             if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] && xmg_svc_supported; then
                 xmg_xray_restart_hard || xmg_warn "GEO 规则已写入，但 Xray 重启失败，请手动执行 xmg xray restart"
             fi
@@ -1410,6 +1496,17 @@ xmg_xray_geo_cmd() {
             g_priv="$(xmg_state_get XRAY_GEO_BLOCK_PRIVATE 1 2>/dev/null || echo 1)"
             g_ws="$(xmg_state_get XRAY_GEO_WARP_SPLIT 0 2>/dev/null || echo 0)"
             w_on="$(xmg_state_get WARP_ENABLED 0 2>/dev/null || echo 0)"
+            # 与 warp.sh/menu.sh/monitor.sh 对齐：warp.env 覆盖 state.env
+            local _w_env="${XMG_WARP_ENV_FILE:-${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}/warp.env}" _wk="" _wv=""
+            if [ -r "$_w_env" ]; then
+                while IFS='=' read -r _wk _wv || [ -n "$_wk" ]; do
+                    case "$_wk" in ''|'#'*) continue ;; esac
+                    _wv="${_wv%$'\r'}"; _wv="${_wv#\"}"; _wv="${_wv%\"}"; _wv="${_wv//[[:space:]]/}"
+                    [ "$_wk" = "WARP_ENABLED" ] && [ -n "$_wv" ] && w_on="$_wv"
+                done < "$_w_env"
+            elif [ -f "${XMG_WARP_XRAY_OUTBOUND:-${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}/xray_warp.json}" ]; then
+                w_on="1"
+            fi
             mb="$(_xmg_xray_effective_mem_mb 2>/dev/null || printf '0')"
             if declare -F _xmg_render_warp_split_tags >/dev/null 2>&1; then
                 _ws_tags_txt="$(_xmg_render_warp_split_tags)"
@@ -1419,7 +1516,9 @@ xmg_xray_geo_cmd() {
             fi
             _ws_txt="关 (WARP 全局出口)"
             if [ "$g_ws" = "1" ]; then
-                if [ "$g_on" != "1" ]; then
+                if [ "${XMG_XRAY_GEO_DISABLE:-0}" = "1" ]; then
+                    _ws_txt="开 (XMG_XRAY_GEO_DISABLE=1，当前已回退全局)"
+                elif [ "$g_on" != "1" ]; then
                     _ws_txt="开 (GEO 已关闭，当前已回退全局)"
                 elif ! _xmg_xray_geo_has_geosite; then
                     _ws_txt="开 (缺失 geosite.dat，当前已回退全局)"
@@ -1430,7 +1529,7 @@ xmg_xray_geo_cmd() {
                 fi
             fi
             echo "========== Xray 服务端 GEO 分流状态 =========="
-            printf "总开关 (XRAY_GEO_ENABLED)     : %s\n" "$([ "$g_on" = "1" ] && echo '已启用' || echo '已关闭')"
+            printf "总开关 (XRAY_GEO_ENABLED)     : %s\n" "$([ "${XMG_XRAY_GEO_DISABLE:-0}" = "1" ] && echo '已禁用 (XMG_XRAY_GEO_DISABLE=1)' || { [ "$g_on" = "1" ] && echo '已启用' || echo '已关闭'; })"
             printf "拦截回国流量 (BLOCK_CN)       : %s (geosite:cn + geoip:cn)\n" "$([ "$g_cn" = "1" ] && echo '开' || echo '关')"
             printf "拦截广告追踪 (BLOCK_ADS)      : %s (geosite:category-ads-all)\n" "$([ "$g_ads" = "1" ] && echo '开' || echo '关')"
             printf "隔离私有内网 (BLOCK_PRIVATE)  : %s (geoip:private, 保留本机自连 SSH 直连)\n" "$([ "$g_priv" = "1" ] && echo '开' || echo '关')"
@@ -1501,10 +1600,12 @@ xmg_xray_geo_cmd() {
             fi
 
             if [ "$set_ws" = "1" ]; then
-                if [ "${XMG_TEST_MODE:-0}" != "1" ] && { [ -z "${XMG_NET_IPV4:-}" ] || [ -z "${XMG_NET_IPV6:-}" ]; }; then
+                if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ -z "${XMG_MOCK_WARP_STACK:-}" ] && [ -z "${XMG_NET_STACK:-}" ] \
+                    && { [ -z "${XMG_NET_IPV4:-}" ] || [ -z "${XMG_NET_IPV6:-}" ]; }; then
                     declare -F xmg_detect_network >/dev/null 2>&1 && xmg_detect_network >/dev/null 2>&1 || true
                 fi
-                if [ "${XMG_MOCK_WARP_STACK:-}" = "ipv6_only" ] || { [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; }; then
+                if [ "${XMG_MOCK_WARP_STACK:-${XMG_NET_STACK:-}}" = "ipv6_only" ] \
+                    || { [ -z "${XMG_MOCK_WARP_STACK:-${XMG_NET_STACK:-}}" ] && [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; }; then
                     xmg_warn "纯 IPv6 宿主机提醒：开启部分分流后，未命中预设标签的 IPv4-only 站点将走 direct 直连，可能无法访问"
                 fi
             fi

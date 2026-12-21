@@ -324,7 +324,7 @@ xmg_uninstall_cleanup_openrc_artifacts() {
     local f=""
 
     for f in "$initd/xmg-firewall" "$initd/xmg-warp"; do
-        if [ -e "$f" ]; then
+        if [ -e "$f" ] || [ -L "$f" ]; then
             rm -f "$f" 2>/dev/null || { xmg_error "删除 OpenRC 服务脚本失败: $f"; return 1; }
             xmg_info "已清理 OpenRC 服务脚本: $f"
         fi

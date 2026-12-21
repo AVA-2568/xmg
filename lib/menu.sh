@@ -676,7 +676,7 @@ xmg_menu_draw_dashboard() {
 
     if [ "$w_on" = "1" ]; then
         local _w_mode="全局模式"
-        [ "$g_on" = "1" ] && [ "$g_ws" = "1" ] && [ "$_gs_ok" -eq 1 ] && _w_mode="分流模式"
+        [ "${XMG_XRAY_GEO_DISABLE:-0}" != "1" ] && [ "$g_on" = "1" ] && [ "$g_ws" = "1" ] && [ "$_gs_ok" -eq 1 ] && _w_mode="分流模式"
         printf 'WARP : 已启用 (%s/%s) | 最近出口: %s\n' "$_w_mode" "${w_stack:-dual}" "${warp_probe:-未探测}"
     else
         if [ -n "$warp_probe" ]; then
@@ -686,7 +686,7 @@ xmg_menu_draw_dashboard() {
         fi
     fi
 
-    if [ "$g_on" = "1" ]; then
+    if [ "${XMG_XRAY_GEO_DISABLE:-0}" != "1" ] && [ "$g_on" = "1" ]; then
         local _g_parts=() _g_desc=""
         [ "$g_cn" = "1" ] && _g_parts+=("回国")
         [ "$g_ads" = "1" ] && _g_parts+=("广告")

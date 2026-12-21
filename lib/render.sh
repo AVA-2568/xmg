@@ -548,13 +548,52 @@ _xmg_render_warp_split_domains_json() {
     printf '[%s]' "$out"
 }
 
+# 读取 GEO/WARP 分流开关（统一语义：stage -> mem -> state.env -> xmg_state_get -> default）
+# 确保未加载 XMG_STATE 或存在空值键时，与 lib/warp.sh:_xmg_warp_is_split_active_ro 结果完全一致。
+_xmg_render_read_geo_state_key() {
+    local _k="$1" _def="${2:-}" _v="" _sf="" _sk="" _sv=""
+    if declare -p XMG_STATE_STAGE >/dev/null 2>&1 && [ -n "${XMG_STATE_STAGE[$_k]+set}" ] && [ -n "${XMG_STATE_STAGE[$_k]}" ]; then
+        printf '%s' "${XMG_STATE_STAGE[$_k]}"
+        return 0
+    fi
+    if declare -p XMG_STATE >/dev/null 2>&1 && [ -n "${XMG_STATE[$_k]+set}" ] && [ -n "${XMG_STATE[$_k]}" ]; then
+        printf '%s' "${XMG_STATE[$_k]}"
+        return 0
+    fi
+    _sf="${XMG_STATE_FILE:-${XMG_XRAY_STATE_DIR:-${XMG_ETC_DIR:-${XMG_HOME:-/opt/xmg}/etc}/xray}/state.env}"
+    if [ -r "$_sf" ]; then
+        while IFS='=' read -r _sk _sv || [ -n "$_sk" ]; do
+            case "$_sk" in ''|'#'*) continue ;; esac
+            _sv="${_sv%$'\r'}"
+            _sv="${_sv#\"}"
+            _sv="${_sv%\"}"
+            _sv="${_sv//[[:space:]]/}"
+            if [ "$_sk" = "$_k" ] && [ -n "$_sv" ]; then
+                _v="$_sv"
+            fi
+        done < "$_sf"
+        if [ -n "$_v" ]; then
+            printf '%s' "$_v"
+            return 0
+        fi
+    fi
+    if declare -F xmg_state_get >/dev/null 2>&1; then
+        _v="$(xmg_state_get "$_k" "$_def" 2>/dev/null || true)"
+        if [ -n "$_v" ]; then
+            printf '%s' "$_v"
+            return 0
+        fi
+    fi
+    printf '%s' "$_def"
+}
+
 # 返回 0 当且仅当 WARP 已启用 + GEO 总开关开启 + WARP_SPLIT 开启 + geosite.dat 有效
 _xmg_render_warp_split_active() {
     local warp_on="${1:-0}"
     [ "$warp_on" = "1" ] || return 1
     [ "${XMG_XRAY_GEO_DISABLE:-0}" = "1" ] && return 1
-    [ "$(_xmg_render_get_val XRAY_GEO_ENABLED 1)" = "1" ] || return 1
-    [ "$(_xmg_render_get_val XRAY_GEO_WARP_SPLIT 0)" = "1" ] || return 1
+    [ "$(_xmg_render_read_geo_state_key XRAY_GEO_ENABLED 1)" = "1" ] || return 1
+    [ "$(_xmg_render_read_geo_state_key XRAY_GEO_WARP_SPLIT 0)" = "1" ] || return 1
     _xmg_xray_geo_has_geosite || return 1
     return 0
 }

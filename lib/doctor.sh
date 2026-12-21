@@ -726,16 +726,21 @@ _xmg_doctor_get_warp_status() {
         w_on="$(xmg_state_get WARP_ENABLED "" 2>/dev/null || true)"
         w_stack="$(xmg_state_get WARP_STACK "" 2>/dev/null || true)"
     fi
+    # 与 warp.sh/menu.sh/monitor.sh 保持统一权威优先级：warp.env 覆盖 state.env
     local w_env="${XMG_WARP_ENV_FILE:-${XMG_HOME:-/opt/xmg}/warp/warp.env}"
-    if { [ -z "$w_on" ] || [ -z "$w_stack" ]; } && [ -f "$w_env" ]; then
+    if [ -f "$w_env" ]; then
         local _wk="" _wv=""
         while IFS='=' read -r _wk _wv || [ -n "$_wk" ]; do
+            case "$_wk" in
+                ''|'#'*) continue ;;
+            esac
             _wv="${_wv%$'\r'}"
-            _wv="${_wv//\"/}"
+            _wv="${_wv#\"}"
+            _wv="${_wv%\"}"
             _wv="${_wv//[[:space:]]/}"
             case "$_wk" in
-                WARP_ENABLED) [ -n "$w_on" ]    || w_on="$_wv" ;;
-                WARP_STACK)   [ -n "$w_stack" ] || w_stack="$_wv" ;;
+                WARP_ENABLED) [ -n "$_wv" ] && w_on="$_wv" ;;
+                WARP_STACK)   [ -n "$_wv" ] && w_stack="$_wv" ;;
             esac
         done < "$w_env"
     fi
@@ -745,14 +750,43 @@ _xmg_doctor_get_warp_status() {
     fi
     [ -n "$w_stack" ] || w_stack="dual"
 
+    local _is_split=0 _g_en="1" _g_ws="0"
+    if [ "${XMG_XRAY_GEO_DISABLE:-0}" != "1" ]; then
+        if declare -F _xmg_warp_is_split_active_ro >/dev/null 2>&1; then
+            _xmg_warp_is_split_active_ro && _is_split=1
+        else
+            if declare -F xmg_state_get >/dev/null 2>&1; then
+                _g_en="$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)"
+                _g_ws="$(xmg_state_get XRAY_GEO_WARP_SPLIT 0 2>/dev/null || echo 0)"
+            fi
+            if [ "$_g_en" = "1" ] && [ "$_g_ws" = "1" ]; then
+                local _gs_f="${XMG_XRAY_GEOSITE_FILE:-${XMG_XRAY_ASSET_DIR:-${XMG_CORE_GEODATA_DIR:-/usr/local/share/xray}}/geosite.dat}"
+                local _gs_min="${XMG_XRAY_GEOSITE_MIN_BYTES:-65536}" _gs_sz=0
+                if [ -r "$_gs_f" ]; then
+                    _gs_sz="$(wc -c < "$_gs_f" 2>/dev/null || printf '0')"
+                    _gs_sz="${_gs_sz//[[:space:]]/}"
+                    [[ "$_gs_sz" =~ ^[0-9]+$ ]] && [ "$_gs_sz" -ge "$_gs_min" ] && _is_split=1
+                fi
+            fi
+        fi
+    fi
+    local _mode_lbl="全局"
+    [ "$_is_split" -eq 1 ] && _mode_lbl="分流"
+
     if [ "${XMG_TEST_MODE:-0}" = "1" ] || [ "${_XMG_DOCTOR_DRY_RUN:-0}" = 1 ]; then
-        printf '已启用 (全局/%s)' "$w_stack"
+        printf '已启用 (%s/%s)' "$_mode_lbl" "$w_stack"
         return 0
     fi
 
     local cfg="${XMG_XRAY_CONFIG:-/opt/xmg/xray/config.json}"
     if [ -r "$cfg" ] && ! grep -q '"warp-out"' "$cfg" 2>/dev/null; then
         printf '状态异常 (已启用但配置缺少 warp-out，建议执行 xmg warp enable)'
+        return 0
+    fi
+
+    # 分流模式下 cloudflare.com/cdn-cgi/trace 走 direct 而非 warp-out，不得经主 SOCKS 误报为 warp=off
+    if [ "$_is_split" -eq 1 ]; then
+        printf '已启用 (分流/%s, 配置就绪; 非预设域名走直连)' "$w_stack"
         return 0
     fi
 

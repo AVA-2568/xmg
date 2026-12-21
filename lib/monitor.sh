@@ -57,7 +57,7 @@ xmg_monitor_draw() {
     local warp_env="${XMG_WARP_ENV_FILE:-${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}/warp.env}"
     local r_on="0" r_port="" v_on="0" v_port="" s_on="0" s_port=""
     local ss2022_on="0" ss2022_listen="" ss2022_port=""
-    local w_on="0" w_stack="dual" g_on="1" g_cn="1" g_ads="1" g_priv="1"
+    local w_on="0" w_stack="dual" g_on="1" g_cn="1" g_ads="1" g_priv="1" g_ws="0"
 
     if [ -r "$state_file" ]; then
         local _sk="" _sv=""
@@ -85,6 +85,7 @@ xmg_monitor_draw() {
                 XRAY_GEO_BLOCK_CN)      [ -n "$_sv" ] && g_cn="$_sv" ;;
                 XRAY_GEO_BLOCK_ADS)     [ -n "$_sv" ] && g_ads="$_sv" ;;
                 XRAY_GEO_BLOCK_PRIVATE) [ -n "$_sv" ] && g_priv="$_sv" ;;
+                XRAY_GEO_WARP_SPLIT)    [ -n "$_sv" ] && g_ws="$_sv" ;;
             esac
         done < "$state_file"
     fi
@@ -126,13 +127,25 @@ xmg_monitor_draw() {
     printf '%s服务%s\n' "$XMG_C_BOLD" "$XMG_C_RESET"
     xmg_monitor_print_status_line "Xray" "$XMG_STATUS_XRAY"
     if [ "$w_on" = "1" ]; then
+        local _w_mode="全局"
+        if [ "${XMG_XRAY_GEO_DISABLE:-0}" != "1" ] && [ "$g_on" = "1" ] && [ "$g_ws" = "1" ]; then
+            local _gs_f="${XMG_XRAY_GEOSITE_FILE:-${XMG_XRAY_ASSET_DIR:-${XMG_CORE_GEODATA_DIR:-/usr/local/share/xray}}/geosite.dat}"
+            local _gs_min="${XMG_XRAY_GEOSITE_MIN_BYTES:-65536}" _gs_sz=0
+            if [ -r "$_gs_f" ]; then
+                _gs_sz="$(wc -c < "$_gs_f" 2>/dev/null || printf '0')"
+                _gs_sz="${_gs_sz//[[:space:]]/}"
+                [[ "$_gs_sz" =~ ^[0-9]+$ ]] && [ "$_gs_sz" -ge "$_gs_min" ] && _w_mode="分流"
+            fi
+        fi
         printf '  %-11s : ' "WARP"
         xmg_status_color "running"
-        printf ' (全局/%s)\n' "${w_stack:-dual}"
+        printf ' (%s/%s)\n' "$_w_mode" "${w_stack:-dual}"
     else
         xmg_monitor_print_status_line "WARP" "未启用"
     fi
-    if [ "$g_on" = "1" ]; then
+    if [ "${XMG_XRAY_GEO_DISABLE:-0}" = "1" ]; then
+        xmg_monitor_print_status_line "GEO" "已禁用 (环境变量)"
+    elif [ "$g_on" = "1" ]; then
         local _g_desc=""
         [ "$g_cn" = "1" ] && _g_desc="${_g_desc:+$_g_desc+}回国"
         [ "$g_ads" = "1" ] && _g_desc="${_g_desc:+$_g_desc+}广告"

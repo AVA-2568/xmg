@@ -1381,12 +1381,20 @@ xmg_state_commit() {
             xmg_core_patch_systemd_unit "$XMG_XRAY_CONFIG" >/dev/null 2>&1 || true
         fi
         if [ "$XMG_XRAY_CONFIG" != "/usr/local/etc/xray/config.json" ]; then
-            mkdir -p /usr/local/etc/xray 2>/dev/null || true
-            ln -sf "$XMG_XRAY_CONFIG" /usr/local/etc/xray/config.json 2>/dev/null || true
+            if [ -e /usr/local/etc/xray/config.json ] && [ ! -L /usr/local/etc/xray/config.json ]; then
+                xmg_warn "检测到独立配置文件 /usr/local/etc/xray/config.json，跳过软链覆盖以保护自定义配置"
+            else
+                mkdir -p /usr/local/etc/xray 2>/dev/null || true
+                ln -sf "$XMG_XRAY_CONFIG" /usr/local/etc/xray/config.json 2>/dev/null || true
+            fi
         fi
         if [ "$XMG_XRAY_CONFIG" != "/etc/xray/config.json" ]; then
-            mkdir -p /etc/xray 2>/dev/null || true
-            ln -sf "$XMG_XRAY_CONFIG" /etc/xray/config.json 2>/dev/null || true
+            if [ -e /etc/xray/config.json ] && [ ! -L /etc/xray/config.json ]; then
+                xmg_warn "检测到独立配置文件 /etc/xray/config.json，跳过软链覆盖以保护自定义配置"
+            else
+                mkdir -p /etc/xray 2>/dev/null || true
+                ln -sf "$XMG_XRAY_CONFIG" /etc/xray/config.json 2>/dev/null || true
+            fi
         fi
     fi
 

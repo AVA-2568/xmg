@@ -542,7 +542,8 @@ xmg_update_run() {
             value="${line#*=}"
             value="${value//\"/}"; value="${value//[[:space:]]/}"
             case "$key" in
-                WARP_ENABLED) [ -n "$warp_on" ] || warp_on="$value" ;;
+                # warp.env 与 warp.sh/menu.sh/monitor.sh 保持同一权威优先级（warp.env 覆盖 state.env）
+                WARP_ENABLED) [ -n "$value" ] && warp_on="$value" ;;
                 WARP_MODE) [ -n "$legacy_warp_mode" ] || legacy_warp_mode="$value" ;;
             esac
         done < "$warp_env"

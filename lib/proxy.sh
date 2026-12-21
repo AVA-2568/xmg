@@ -263,17 +263,23 @@ xmg_proxy_apply() {
     _prev_primary="${_prev_primary%"${_prev_primary##*[![:space:]]}"}"
 
     # --file：覆盖式导入一份 state 文件到草稿（也参与落盘，保证幂等）
+    local _imported_from_file=0 _file_staged_warp_en=0 _file_staged_warp_stack=0
     if [ -n "${PARAMS[file]:-}" ]; then
         [ -r "${PARAMS[file]}" ] || {
             xmg_error "状态文件不可读: ${PARAMS[file]}"
             return 2
         }
+        _imported_from_file=1
         local line key val
         while IFS= read -r line || [ -n "$line" ]; do
             case "$line" in ''|'#'*) continue ;; esac
             case "$line" in *=*) ;; *) continue ;; esac
-            key="${line%%=*}"; val="${line#*=}"
-            _xmg_stage "$key" "${val%$'\r'}"
+            key="${line%%=*}"; val="${line#*=}"; val="${val%$'\r'}"
+            _xmg_stage "$key" "$val"
+            case "$key" in
+                WARP_ENABLED) [ -n "$val" ] && _file_staged_warp_en=1 ;;
+                WARP_STACK)   [ -n "$val" ] && _file_staged_warp_stack=1 ;;
+            esac
         done < "${PARAMS[file]}"
     fi
 
@@ -510,6 +516,23 @@ xmg_proxy_apply() {
         fi
     fi
 
+    # --file 导入 WARP_ENABLED=1 时校验私钥可用性（state 或 account.json），
+    # 防止静默渲染出无 warp-out 配置却返回 0 并写入 WARP_ENABLED=1。
+    if [ "$_imported_from_file" -eq 1 ] && [ "${XMG_STATE_STAGE[WARP_ENABLED]:-${XMG_STATE[WARP_ENABLED]:-0}}" = "1" ]; then
+        local _imp_pk="" _imp_acc="${XMG_WARP_ACCOUNT_FILE:-${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}/account.json}"
+        _imp_pk="${XMG_STATE_STAGE[WARP_PRIVATE_KEY]:-${XMG_STATE[WARP_PRIVATE_KEY]:-}}"
+        if [ -z "$_imp_pk" ] && declare -F _xmg_render_recover_warp_privkey >/dev/null 2>&1; then
+            _imp_pk="$(_xmg_render_recover_warp_privkey 2>/dev/null || true)"
+        elif [ -z "$_imp_pk" ] && [ -r "$_imp_acc" ]; then
+            _imp_pk="$(grep -o '"private_key"[[:space:]]*:[[:space:]]*"[^"]*"' "$_imp_acc" 2>/dev/null | head -1 | cut -d'"' -f4 || true)"
+        fi
+        if [ -z "$_imp_pk" ]; then
+            xmg_error "导入失败：state 文件启用了 WARP_ENABLED=1，但缺少 WARP_PRIVATE_KEY 且未找到含 private_key 的 $_imp_acc"
+            xmg_state_stage_clear
+            return 2
+        fi
+    fi
+
     # 渲染到临时文件（从已通过校验的草稿读出）
     # 注意：Xray 依赖 .json 后缀识别配置格式（无后缀时 xray run -test 会报 Failed to get format）
     local socks_on vless_on tmpdir tmp rc
@@ -535,8 +558,11 @@ xmg_proxy_apply() {
     for _sk in "${!XMG_STATE_STAGE[@]}"; do
         _stage_snap["$_sk"]="${XMG_STATE_STAGE[$_sk]}"
     done
-    local _geo_on_before=""
+    local _geo_on_before="" _warp_split_before=""
     _geo_on_before="$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)"
+    _warp_split_before="$(xmg_state_get XRAY_GEO_WARP_SPLIT 0 2>/dev/null || echo 0)"
+    local _warp_on_before=""
+    _warp_on_before="$(xmg_state_get WARP_ENABLED 0 2>/dev/null || echo 0)"
 
     rc=0
     xmg_state_commit "$tmp" || rc=$?
@@ -556,6 +582,9 @@ xmg_proxy_apply() {
             if [ "$_fb_rc" -eq 0 ]; then
                 rc=0
                 xmg_warn "已降级提交并自动关闭 XRAY_GEO_ENABLED=0（本次代理变更已保留）；请执行 xmg xray geo update 修复 .dat 后再开启"
+                if [ "$_warp_on_before" = "1" ] && [ "$_warp_split_before" = "1" ]; then
+                    xmg_warn "注意：由于 GEO 已降级关闭，WARP 部分分流 (XRAY_GEO_WARP_SPLIT=1) 已被自动切换为全局接管 (global WARP)！"
+                fi
             else
                 rc="$_fb_rc"
             fi
@@ -563,6 +592,62 @@ xmg_proxy_apply() {
             xmg_state_stage_clear
         fi
     fi
+
+    # --file 导入含 WARP 状态且提交成功时，仅同步文件实际 stage 的键到 warp.env，避免用 state.env 旧值覆盖权威 warp.env
+    if [ "$rc" -eq 0 ] && [ "$_imported_from_file" -eq 1 ] && { [ "$_file_staged_warp_en" -eq 1 ] || [ "$_file_staged_warp_stack" -eq 1 ]; }; then
+        local _sync_env="${XMG_WARP_ENV_FILE:-${XMG_WARP_DIR:-${XMG_HOME:-/opt/xmg}/warp}/warp.env}"
+        local -a _sync_pairs=() _sync_keys=()
+        if [ "$_file_staged_warp_en" -eq 1 ]; then
+            local _sync_we=""
+            _sync_we="$(xmg_state_get WARP_ENABLED 0 2>/dev/null || echo 0)"
+            _sync_pairs+=("WARP_ENABLED=$_sync_we")
+            _sync_keys+=("WARP_ENABLED")
+        fi
+        if [ "$_file_staged_warp_stack" -eq 1 ]; then
+            local _sync_ws=""
+            _sync_ws="$(xmg_state_get WARP_STACK dual 2>/dev/null || echo dual)"
+            _sync_pairs+=("WARP_STACK=$_sync_ws")
+            _sync_keys+=("WARP_STACK")
+        fi
+        if declare -F _xmg_warp_env_set >/dev/null 2>&1; then
+            if ! _xmg_warp_env_set "${_sync_pairs[@]}" >/dev/null 2>&1; then
+                xmg_warn "同步 WARP 状态至 $_sync_env 失败，请检查目录权限与磁盘空间"
+            fi
+        else
+            local _sdir="" _stmp="" _sline="" _slk="" _sk_skip=0 _sk_i="" _sout="" _sp=""
+            _sdir="$(dirname "$_sync_env")"
+            if ! (umask 077; mkdir -p "$_sdir") 2>/dev/null \
+                || ! chmod 700 "$_sdir" 2>/dev/null; then
+                xmg_warn "同步 WARP 状态失败：无法创建或设置目录权限 $_sdir"
+            elif _stmp="$(umask 077; mktemp "${_sync_env}.tmp.XXXXXX" 2>/dev/null)" && [ -n "$_stmp" ]; then
+                if [ -f "$_sync_env" ]; then
+                    while IFS= read -r _sline || [ -n "$_sline" ]; do
+                        _slk="${_sline%%=*}"
+                        _sk_skip=0
+                        for _sk_i in "${_sync_keys[@]}"; do
+                            [ "$_slk" = "$_sk_i" ] && { _sk_skip=1; break; }
+                        done
+                        [ "$_sk_skip" -eq 1 ] && continue
+                        [ -n "$_sline" ] && _sout="${_sout}${_sline}"$'\n'
+                    done < "$_sync_env"
+                fi
+                for _sp in "${_sync_pairs[@]}"; do
+                    _sout="${_sout}${_sp}"$'\n'
+                done
+                if printf '%s' "$_sout" > "$_stmp" 2>/dev/null \
+                    && chmod 600 "$_stmp" 2>/dev/null \
+                    && mv -f "$_stmp" "$_sync_env" 2>/dev/null; then
+                    :
+                else
+                    rm -f "$_stmp" 2>/dev/null || true
+                    xmg_warn "同步 WARP 状态至 $_sync_env 失败，请检查文件权限与磁盘空间"
+                fi
+            else
+                xmg_warn "同步 WARP 状态失败：无法创建临时文件 ($_sync_env)"
+            fi
+        fi
+    fi
+
     rm -rf "$tmpdir"
     return "$rc"
 }
@@ -1279,12 +1364,36 @@ xmg_proxy_status() {
     echo "  版本: $(_xmg_proxy_kernel_version)"
     echo
     echo "[DNS]"
-    if [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; then
+    if [ -z "${XMG_NET_STACK:-}" ] && { [ -z "${XMG_NET_IPV4:-}" ] || [ -z "${XMG_NET_IPV6:-}" ]; }; then
+        if declare -F xmg_detect_network >/dev/null 2>&1; then
+            xmg_detect_network >/dev/null 2>&1 || true
+        fi
+    fi
+    local _dns_v6_only=0 _dns_v4_only=0
+    if [ "${XMG_MOCK_WARP_STACK:-${XMG_NET_STACK:-}}" = "ipv6_only" ] \
+        || { [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; }; then
+        _dns_v6_only=1
+    elif [ "${XMG_MOCK_WARP_STACK:-${XMG_NET_STACK:-}}" = "ipv4_only" ] \
+        || { [ "${XMG_NET_IPV4:-}" = "1" ] && [ "${XMG_NET_IPV6:-}" = "0" ]; }; then
+        _dns_v4_only=1
+    fi
+    if [ "$_dns_v6_only" -eq 1 ]; then
         echo "  上游: https+local://[2606:4700:4700::1111]/dns-query, https+local://[2001:4860:4860::8888]/dns-query"
-        if [ "$(xmg_state_get WARP_ENABLED 0)" = "1" ] && [ -n "$(xmg_state_get WARP_IPV4 "172.16.0.2")" ]; then
+        if [ "$(xmg_state_get WARP_ENABLED 0)" = "1" ] \
+            && [ "$(xmg_state_get WARP_STACK dual)" != "ipv6" ] \
+            && [ -n "$(xmg_state_get WARP_IPV4 "172.16.0.2")" ]; then
             echo "  策略: UseIP (WARP 接管 IPv4)"
         else
             echo "  策略: UseIPv6"
+        fi
+    elif [ "$_dns_v4_only" -eq 1 ]; then
+        echo "  上游: https+local://1.1.1.1/dns-query, https+local://8.8.8.8/dns-query"
+        if [ "$(xmg_state_get WARP_ENABLED 0)" = "1" ] \
+            && [ "$(xmg_state_get WARP_STACK dual)" != "ipv4" ] \
+            && [ -n "$(xmg_state_get WARP_IPV6 "")" ]; then
+            echo "  策略: UseIP (WARP 接管 IPv6)"
+        else
+            echo "  策略: UseIPv4"
         fi
     else
         echo "  上游: https+local://1.1.1.1/dns-query, https+local://8.8.8.8/dns-query"
