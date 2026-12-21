@@ -543,7 +543,7 @@ xmg_menu_draw_dashboard() {
     local v_on="0" v_port="443" v_dom=""
     local s_on="0" s_port="1080" s_user="" s_udp="0"
     local ss2022_on="0" ss2022_listen="" ss2022_port="8388"
-    local w_on="0" w_stack="dual" g_on="1" g_cn="1" g_ads="1" g_priv="1"
+    local w_on="0" w_stack="dual" g_on="1" g_cn="1" g_ads="1" g_priv="1" g_ws="0"
 
     if [ -r "$state_file" ]; then
         state_readable=1
@@ -575,6 +575,7 @@ xmg_menu_draw_dashboard() {
                 XRAY_GEO_BLOCK_CN)      [ -n "$_sv" ] && g_cn="${_sv//[[:space:]]/}" ;;
                 XRAY_GEO_BLOCK_ADS)     [ -n "$_sv" ] && g_ads="${_sv//[[:space:]]/}" ;;
                 XRAY_GEO_BLOCK_PRIVATE) [ -n "$_sv" ] && g_priv="${_sv//[[:space:]]/}" ;;
+                XRAY_GEO_WARP_SPLIT)    [ -n "$_sv" ] && g_ws="${_sv//[[:space:]]/}" ;;
             esac
         done < "$state_file"
     fi
@@ -665,8 +666,18 @@ xmg_menu_draw_dashboard() {
         fi
     fi
 
+    local _gs_ok=0 _gs_file="${XMG_XRAY_GEOSITE_FILE:-${XMG_XRAY_ASSET_DIR:-${XMG_CORE_GEODATA_DIR:-/usr/local/share/xray}}/geosite.dat}"
+    local _gs_min="${XMG_XRAY_GEOSITE_MIN_BYTES:-65536}" _gs_sz=0
+    if [ -r "$_gs_file" ]; then
+        _gs_sz="$(wc -c < "$_gs_file" 2>/dev/null || printf '0')"
+        _gs_sz="${_gs_sz//[[:space:]]/}"
+        [[ "$_gs_sz" =~ ^[0-9]+$ ]] && [ "$_gs_sz" -ge "$_gs_min" ] && _gs_ok=1
+    fi
+
     if [ "$w_on" = "1" ]; then
-        printf 'WARP : 已启用 (全局模式/%s) | 最近出口: %s\n' "${w_stack:-dual}" "${warp_probe:-未探测}"
+        local _w_mode="全局模式"
+        [ "$g_on" = "1" ] && [ "$g_ws" = "1" ] && [ "$_gs_ok" -eq 1 ] && _w_mode="分流模式"
+        printf 'WARP : 已启用 (%s/%s) | 最近出口: %s\n' "$_w_mode" "${w_stack:-dual}" "${warp_probe:-未探测}"
     else
         if [ -n "$warp_probe" ]; then
             printf 'WARP : 未启用 | 最近探测: %s\n' "$warp_probe"
@@ -680,6 +691,9 @@ xmg_menu_draw_dashboard() {
         [ "$g_cn" = "1" ] && _g_parts+=("回国")
         [ "$g_ads" = "1" ] && _g_parts+=("广告")
         [ "$g_priv" = "1" ] && _g_parts+=("内网")
+        if [ "$g_ws" = "1" ]; then
+            [ "$_gs_ok" -eq 1 ] && _g_parts+=("WARP分流") || _g_parts+=("WARP分流[缺dat]")
+        fi
         if [ "${#_g_parts[@]}" -gt 0 ]; then
             local _gi=""
             for _gi in "${_g_parts[@]}"; do _g_desc="${_g_desc:+$_g_desc+}$_gi"; done

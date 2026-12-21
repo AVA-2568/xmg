@@ -535,6 +535,30 @@ _xmg_render_self_ssh_domain() {
     printf '%s' "$pub_h"
 }
 
+# WARP 部分分流预设标签（精简档，低内存友好，唯一真源）
+_xmg_render_warp_split_tags() {
+    printf '%s' 'openai anthropic google-gemini netflix'
+}
+
+_xmg_render_warp_split_domains_json() {
+    local IFS=' ' t="" out=""
+    for t in $(_xmg_render_warp_split_tags); do
+        out="${out:+$out, }\"geosite:$t\""
+    done
+    printf '[%s]' "$out"
+}
+
+# 返回 0 当且仅当 WARP 已启用 + GEO 总开关开启 + WARP_SPLIT 开启 + geosite.dat 有效
+_xmg_render_warp_split_active() {
+    local warp_on="${1:-0}"
+    [ "$warp_on" = "1" ] || return 1
+    [ "${XMG_XRAY_GEO_DISABLE:-0}" = "1" ] && return 1
+    [ "$(_xmg_render_get_val XRAY_GEO_ENABLED 1)" = "1" ] || return 1
+    [ "$(_xmg_render_get_val XRAY_GEO_WARP_SPLIT 0)" = "1" ] || return 1
+    _xmg_xray_geo_has_geosite || return 1
+    return 0
+}
+
 # 生成纯 Bash / jq 共用的 Xray routing JSON（唯一真源）。
 # 返回空串表示当前无需任何 routing 规则。
 _xmg_render_routing_json() {
@@ -545,6 +569,9 @@ _xmg_render_routing_json() {
     block_ads="$(_xmg_render_get_val XRAY_GEO_BLOCK_ADS 1)"
     block_priv="$(_xmg_render_get_val XRAY_GEO_BLOCK_PRIVATE 1)"
     [ "${XMG_XRAY_GEO_DISABLE:-0}" = "1" ] && geo_on="0"
+
+    local warp_split_active=0
+    _xmg_render_warp_split_active "$warp_on" && warp_split_active=1
 
     local -a dom_block=() ip_block=()
     if [ "$geo_on" = "1" ]; then
@@ -599,6 +626,13 @@ _xmg_render_routing_json() {
             _ij="${_ij:+$_ij, }\"$_i\""
         done
         rules+=("{\"type\": \"field\", \"ip\": [$_ij], \"outboundTag\": \"blocked\"}")
+    fi
+
+    # Rule 3: WARP 部分分流（仅在 warp_split_active=1 时挂载，默认出站此时为 direct）
+    if [ "$warp_split_active" -eq 1 ]; then
+        local _ws_json=""
+        _ws_json="$(_xmg_render_warp_split_domains_json)"
+        rules+=("{\"type\": \"field\", \"domain\": $_ws_json, \"outboundTag\": \"warp-out\"}")
     fi
 
     [ "${#rules[@]}" -gt 0 ] || return 0
@@ -1208,8 +1242,15 @@ _xmg_render_config_bash() {
       "settings": {}
     }'
 
+    local _warp_split_active=0
+    if [ "$warp_on" = "1" ] && _xmg_render_warp_split_active "1"; then
+        _warp_split_active=1
+    fi
+
     printf '  "outbounds": [\n'
-    if [ "$warp_on" = "1" ]; then
+    if [ "$warp_on" = "1" ] && [ "$_warp_split_active" -eq 1 ]; then
+        printf '%s,\n%s,\n%s\n' "$direct_outbound" "$warp_outbound" "$blocked_outbound"
+    elif [ "$warp_on" = "1" ]; then
         printf '%s,\n%s,\n%s\n' "$warp_outbound" "$direct_outbound" "$blocked_outbound"
     else
         printf '%s,\n%s\n' "$direct_outbound" "$blocked_outbound"
@@ -1403,6 +1444,11 @@ xmg_render_config() {
         warp_bool=false
     fi
 
+    local warp_split_bool=false
+    if [ "$warp_bool" = "true" ] && _xmg_render_warp_split_active "1"; then
+        warp_split_bool=true
+    fi
+
     local has_jq=0
     if command -v jq >/dev/null 2>&1; then
         has_jq=1
@@ -1453,61 +1499,38 @@ xmg_render_config() {
   else null end
 ) as $warp_out |
 (
-  if $warp_on then
-    .outbounds = [
-      $warp_out,
-      {
-        "protocol": "freedom",
-        "tag": "direct",
-        "settings": {
-          "finalRules": [
-            {
-              "action": "allow",
-              "network": "tcp",
-              "port": $ssh_port
-            },
-            {
-              "action": "allow"
-            }
-          ]
+  {
+    "protocol": "freedom",
+    "tag": "direct",
+    "settings": {
+      "finalRules": [
+        {
+          "action": "allow",
+          "network": "tcp",
+          "port": $ssh_port
         },
-        "streamSettings": {
-          "sockopt": $direct_sockopt
+        {
+          "action": "allow"
         }
-      },
-      {
-        "protocol": "blackhole",
-        "tag": "blocked",
-        "settings": {}
-      }
-    ]
+      ]
+    },
+    "streamSettings": {
+      "sockopt": $direct_sockopt
+    }
+  }
+) as $direct_out |
+{
+  "protocol": "blackhole",
+  "tag": "blocked",
+  "settings": {}
+} as $blocked_out |
+(
+  if $warp_on and $warp_split_active then
+    .outbounds = [ $direct_out, $warp_out, $blocked_out ]
+  elif $warp_on then
+    .outbounds = [ $warp_out, $direct_out, $blocked_out ]
   else
-    .outbounds = [
-      {
-        "protocol": "freedom",
-        "tag": "direct",
-        "settings": {
-          "finalRules": [
-            {
-              "action": "allow",
-              "network": "tcp",
-              "port": $ssh_port
-            },
-            {
-              "action": "allow"
-            }
-          ]
-        },
-        "streamSettings": {
-          "sockopt": $direct_sockopt
-        }
-      },
-      {
-        "protocol": "blackhole",
-        "tag": "blocked",
-        "settings": {}
-      }
-    ]
+    .outbounds = [ $direct_out, $blocked_out ]
   end
 ) |
 (
@@ -1712,6 +1735,7 @@ xmg_render_config() {
             --argjson reality_on "$([ "$reality_on" = "1" ] && printf 'true' || printf 'false')"
             --argjson reality_inbound "$reality_json"
             --argjson warp_on "$warp_bool"
+            --argjson warp_split_active "$warp_split_bool"
             --arg warp_endpoint "$warp_endpoint"
             --arg warp_privkey "$warp_privkey"
             --arg warp_pubkey "$warp_pubkey"

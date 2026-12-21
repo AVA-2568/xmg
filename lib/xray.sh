@@ -1011,19 +1011,25 @@ _xmg_xray_geo_fetch() {
 }
 
 _xmg_xray_geo_download_one() {
-    local name="${1:-}" stage_dir="${2:-}" min_b="${3:-32768}"
-    local gz_url="${XMG_XRAY_GEO_BASE_URL}/${name}.gz"
-    local sum_url="${XMG_XRAY_GEO_BASE_URL}/${name}.gz.sha256sum"
-    local gz_f="$stage_dir/${name}.gz"
-    local sum_f="$stage_dir/${name}.gz.sha256sum"
+    local name="${1:-}" stage_dir="${2:-}" min_b="${3:-32768}" remote_name="${4:-}"
+    if [ -z "$remote_name" ]; then
+        case "$name" in
+            geoip.dat) remote_name="geoip-lite.dat" ;;
+            *)         remote_name="$name" ;;
+        esac
+    fi
+    local gz_url="${XMG_XRAY_GEO_BASE_URL}/${remote_name}.gz"
+    local sum_url="${XMG_XRAY_GEO_BASE_URL}/${remote_name}.gz.sha256sum"
+    local gz_f="$stage_dir/${remote_name}.gz"
+    local sum_f="$stage_dir/${remote_name}.gz.sha256sum"
     local out_f="$stage_dir/${name}"
 
     if ! _xmg_xray_geo_fetch "$gz_url" "$gz_f"; then
-        xmg_error "下载 ${name}.gz 失败: $gz_url"
+        xmg_error "下载 ${remote_name}.gz 失败: $gz_url"
         return 1
     fi
     if ! _xmg_xray_geo_fetch "$sum_url" "$sum_f"; then
-        xmg_error "下载 ${name}.gz.sha256sum 失败: $sum_url"
+        xmg_error "下载 ${remote_name}.gz.sha256sum 失败: $sum_url"
         return 1
     fi
     local expect="" actual=""
@@ -1031,21 +1037,21 @@ _xmg_xray_geo_download_one() {
     expect="${expect%$'\r'}"
     expect="${expect,,}"
     if ! [[ "$expect" =~ ^[0-9a-f]{64}$ ]]; then
-        xmg_error "${name}.gz.sha256sum 格式非法"
+        xmg_error "${remote_name}.gz.sha256sum 格式非法"
         return 1
     fi
     actual="$(_xmg_xray_geo_sha256 "$gz_f" 2>/dev/null || true)"
     if [ -z "$actual" ] || [ "$actual" != "$expect" ]; then
-        xmg_error "${name}.gz SHA-256 校验失败 (expect=$expect actual=${actual:-none})"
+        xmg_error "${remote_name}.gz SHA-256 校验失败 (expect=$expect actual=${actual:-none})"
         return 1
     fi
     if command -v gzip >/dev/null 2>&1; then
         if ! gzip -dc "$gz_f" > "$out_f" 2>/dev/null; then
-            xmg_error "解压 ${name}.gz 失败"
+            xmg_error "解压 ${remote_name}.gz 失败"
             return 1
         fi
     else
-        xmg_error "系统缺少 gzip，无法解压 ${name}.gz"
+        xmg_error "系统缺少 gzip，无法解压 ${remote_name}.gz"
         return 1
     fi
     local sz=0
@@ -1074,12 +1080,12 @@ xmg_xray_geo_update() {
     local min_ip="${XMG_XRAY_GEOIP_MIN_BYTES:-32768}"
     local rc=0
 
-    xmg_info "正在从官方源下载并校验 GEO 数据 (geosite.dat + geoip.dat)..."
+    xmg_info "正在从官方源下载并校验 GEO 数据 (geosite.dat + geoip-lite.dat)..."
     if [ "$need_site" -eq 1 ]; then
-        _xmg_xray_geo_download_one "geosite.dat" "$stage_dir" "$min_site" || rc=1
+        _xmg_xray_geo_download_one "geosite.dat" "$stage_dir" "$min_site" "geosite.dat" || rc=1
     fi
     if [ "$rc" -eq 0 ] && [ "$need_ip" -eq 1 ]; then
-        _xmg_xray_geo_download_one "geoip.dat" "$stage_dir" "$min_ip" || rc=1
+        _xmg_xray_geo_download_one "geoip.dat" "$stage_dir" "$min_ip" "geoip-lite.dat" || rc=1
     fi
     if [ "$rc" -ne 0 ]; then
         rm -rf -- "$stage_dir" "$bak_dir"
@@ -1166,11 +1172,12 @@ _xmg_xray_geo_mem_hint() {
 }
 
 _xmg_xray_geo_apply_state() {
-    local geo_on="" block_cn="" block_ads="" block_priv=""
+    local geo_on="" block_cn="" block_ads="" block_priv="" warp_split=""
     geo_on="$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)"
     block_cn="$(xmg_state_get XRAY_GEO_BLOCK_CN 1 2>/dev/null || echo 1)"
     block_ads="$(xmg_state_get XRAY_GEO_BLOCK_ADS 1 2>/dev/null || echo 1)"
     block_priv="$(xmg_state_get XRAY_GEO_BLOCK_PRIVATE 1 2>/dev/null || echo 1)"
+    warp_split="$(xmg_state_get XRAY_GEO_WARP_SPLIT 0 2>/dev/null || echo 0)"
 
     # 确保 unit drop-in / OpenRC 注入 XRAY_LOCATION_ASSET
     if [ "${XMG_TEST_MODE:-0}" != "1" ]; then
@@ -1213,47 +1220,107 @@ _xmg_xray_geo_apply_state() {
         return 0
     fi
 
-    # 无托管入站但存在外部 config.json：若安装了 jq，则原子更新 GEO blocked 规则，绝不动 outbounds 顺序与 WARP
+    # 无托管入站但存在外部 config.json：若安装了 jq，则原子更新 GEO blocked 规则，
+    # 并在存在 warp-out 出站时同步 outbounds 顺序与托管 4 标签 warp-out 分流规则
     if [ -f "$XMG_XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
-        local tmp_cfg="" asset_dir="" xray_bin=""
-        tmp_cfg="$(umask 077; mktemp "${XMG_XRAY_CONFIG}.geo.XXXXXX.json")" || return 1
+        local _lib_dir="" _rf=""
+        _lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+        if ! declare -F _xmg_render_warp_split_domains_json >/dev/null 2>&1; then
+            for _rf in "$_lib_dir/render.sh" "${XMG_LIB_DIR:-${XMG_HOME:-/opt/xmg}/lib}/render.sh"; do
+                if [ -r "$_rf" ]; then
+                    # shellcheck source=/dev/null
+                    source "$_rf" >/dev/null 2>&1 || true
+                    break
+                fi
+            done
+        fi
+        local tmp_cfg="" asset_dir="" xray_bin="" ssh_port="22"
+        tmp_cfg="$(umask 077; mktemp "${XMG_XRAY_CONFIG}.geo.XXXXXX.json")" || { xmg_state_stage_clear; return 1; }
         asset_dir="$(xmg_xray_geo_dir)"
-        local dom_arr="[]" ip_arr="[]"
+        if declare -F _xmg_render_self_ssh_port >/dev/null 2>&1; then
+            ssh_port="$(_xmg_render_self_ssh_port 2>/dev/null || echo 22)"
+        fi
+        local dom_arr="[]" ip_arr="[]" ws_doms="[]" ws_on=false
+        if declare -F _xmg_render_warp_split_domains_json >/dev/null 2>&1; then
+            ws_doms="$(_xmg_render_warp_split_domains_json)"
+        else
+            ws_doms='["geosite:openai", "geosite:anthropic", "geosite:google-gemini", "geosite:netflix"]'
+        fi
         if [ "$geo_on" = "1" ]; then
             local -a ds=() is=()
             if _xmg_xray_geo_has_geosite; then
                 [ "$block_ads" = "1" ] && ds+=('"geosite:category-ads-all"')
                 [ "$block_cn" = "1" ] && ds+=('"geosite:cn"')
+                [ "$warp_split" = "1" ] && ws_on=true
             fi
             if _xmg_xray_geo_has_geoip; then
                 [ "$block_priv" = "1" ] && is+=('"geoip:private"')
                 [ "$block_cn" = "1" ] && is+=('"geoip:cn"')
             fi
             if [ "${#ds[@]}" -gt 0 ]; then
-                local IFS=,
+                local _old_ifs="$IFS"
+                IFS=,
                 dom_arr="[${ds[*]}]"
+                IFS="$_old_ifs"
             fi
             if [ "${#is[@]}" -gt 0 ]; then
-                local IFS=,
+                local _old_ifs="$IFS"
+                IFS=,
                 ip_arr="[${is[*]}]"
+                IFS="$_old_ifs"
             fi
         fi
         local jq_prog='
 ["geosite:category-ads-all", "geosite:cn"] as $m_geo_dom |
 ["geoip:private", "geoip:cn"] as $m_geo_ip |
+([(.outbounds // [])[] | select((.tag // "") == "warp-out")] | length > 0) as $has_warp |
+([ ((.routing // {}).rules // [])[] |
+  select(
+    ((keys | sort) == ["domain","outboundTag","type"] or (keys | sort) == ["domain","outboundTag"])
+    and (.outboundTag // "") == "warp-out"
+    and ((.domain // []) | type) == "array"
+    and (((.domain // []) | sort) == ($ws_doms | sort))
+  )
+] | length > 0) as $had_managed_ws |
+(
+  if $has_warp and $ws_on then
+    .outbounds = (
+      [(.outbounds // [])[] | select((.tag // "") == "direct")] +
+      [(.outbounds // [])[] | select((.tag // "") == "warp-out")] +
+      [(.outbounds // [])[] | select((.tag // "") != "direct" and (.tag // "") != "warp-out")]
+    )
+  elif $has_warp and $had_managed_ws then
+    .outbounds = (
+      [(.outbounds // [])[] | select((.tag // "") == "warp-out")] +
+      [(.outbounds // [])[] | select((.tag // "") == "direct")] +
+      [(.outbounds // [])[] | select((.tag // "") != "direct" and (.tag // "") != "warp-out")]
+    )
+  else . end
+) |
 [ ((.routing // {}).rules // [])[] |
   select(
-    ((.outboundTag // "") == "blocked" and (
-      (((.domain // []) | length) > 0 and ((.ip // []) | length) == 0 and all((.domain // [])[]; . as $x | ($m_geo_dom | index($x)) != null))
-      or (((.ip // []) | length) > 0 and ((.domain // []) | length) == 0 and all((.ip // [])[]; . as $x | ($m_geo_ip | index($x)) != null))
-    )) | not
+    (
+      ((.outboundTag // "") == "blocked" and (
+        (((.domain // []) | length) > 0 and ((.ip // []) | length) == 0 and all((.domain // [])[]; . as $x | ($m_geo_dom | index($x)) != null))
+        or (((.ip // []) | length) > 0 and ((.domain // []) | length) == 0 and all((.ip // [])[]; . as $x | ($m_geo_ip | index($x)) != null))
+      ))
+      or (
+        ((keys | sort) == ["domain","outboundTag","type"] or (keys | sort) == ["domain","outboundTag"])
+        and (.outboundTag // "") == "warp-out"
+        and ((.domain // []) | type) == "array"
+        and (((.domain // []) | sort) == ($ws_doms | sort))
+      )
+    ) | not
   )
 ] as $rest |
+[ $rest[] | select((.outboundTag // "") == "direct" and (.network // "") == "tcp" and ((.port // "") | tostring) == $ssh_port and (((.ip // []) | length) > 0 or ((.domain // []) | length) > 0)) ] as $self_ssh |
+[ $rest[] | select(((.outboundTag // "") == "direct" and (.network // "") == "tcp" and ((.port // "") | tostring) == $ssh_port and (((.ip // []) | length) > 0 or ((.domain // []) | length) > 0)) | not) ] as $other |
 (
   (if ($dom | length) > 0 then [{"type":"field","domain":$dom,"outboundTag":"blocked"}] else [] end) +
   (if ($ip | length) > 0 then [{"type":"field","ip":$ip,"outboundTag":"blocked"}] else [] end)
 ) as $geo_rules |
-($geo_rules + $rest) as $all |
+(if $has_warp and $ws_on then [{"type":"field","domain":$ws_doms,"outboundTag":"warp-out"}] else [] end) as $ws_rules |
+($self_ssh + $geo_rules + $other + $ws_rules) as $all |
 if ($all | length) > 0 then
   .routing = {
     "domainStrategy": (if ($ip | length) > 0 then "IPIfNonMatch" else ((.routing // {}).domainStrategy // "AsIs") end),
@@ -1262,17 +1329,18 @@ if ($all | length) > 0 then
 else
   del(.routing)
 end'
-        if jq --argjson dom "$dom_arr" --argjson ip "$ip_arr" "$jq_prog" < "$XMG_XRAY_CONFIG" > "$tmp_cfg" 2>/dev/null; then
+        if jq --argjson dom "$dom_arr" --argjson ip "$ip_arr" --argjson ws_doms "$ws_doms" --argjson ws_on "$ws_on" --arg ssh_port "$ssh_port" "$jq_prog" < "$XMG_XRAY_CONFIG" > "$tmp_cfg" 2>/dev/null; then
             xray_bin="$(xmg_xray_get_bin 2>/dev/null || true)"
             if [ -n "$xray_bin" ] && [ -x "$xray_bin" ] && [ "${XMG_TEST_MODE:-0}" != "1" ]; then
                 if ! XRAY_LOCATION_ASSET="$asset_dir" "$xray_bin" run -test -format json -c "$tmp_cfg" >/dev/null 2>&1; then
                     rm -f -- "$tmp_cfg"
+                    xmg_state_stage_clear
                     xmg_error "外部配置 GEO 补丁未通过 Xray 校验，已取消写入"
                     return 1
                 fi
             fi
             chmod --reference="$XMG_XRAY_CONFIG" "$tmp_cfg" 2>/dev/null || chmod 640 "$tmp_cfg" 2>/dev/null || true
-            mv -f -- "$tmp_cfg" "$XMG_XRAY_CONFIG" || { rm -f -- "$tmp_cfg"; return 1; }
+            mv -f -- "$tmp_cfg" "$XMG_XRAY_CONFIG" || { rm -f -- "$tmp_cfg"; xmg_state_stage_clear; return 1; }
             xmg_state_commit_draft || return 1
             if [ "${XMG_TEST_MODE:-0}" != "1" ] && [ "${XMG_PROXY_NO_RELOAD:-0}" != "1" ] && xmg_svc_supported; then
                 xmg_xray_restart_hard || xmg_warn "GEO 规则已写入，但 Xray 重启失败，请手动执行 xmg xray restart"
@@ -1280,6 +1348,7 @@ end'
             return 0
         fi
         rm -f -- "$tmp_cfg" 2>/dev/null || true
+        xmg_state_stage_clear
         xmg_error "更新外部 Xray 配置 GEO 规则失败"
         return 1
     fi
@@ -1301,17 +1370,38 @@ xmg_xray_geo_cmd() {
 
     case "$sub" in
         status)
-            local g_on="" g_cn="" g_ads="" g_priv="" mb=0
+            local g_on="" g_cn="" g_ads="" g_priv="" g_ws="" w_on="" mb=0 _ws_txt="" _ws_tags_txt=""
             g_on="$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)"
             g_cn="$(xmg_state_get XRAY_GEO_BLOCK_CN 1 2>/dev/null || echo 1)"
             g_ads="$(xmg_state_get XRAY_GEO_BLOCK_ADS 1 2>/dev/null || echo 1)"
             g_priv="$(xmg_state_get XRAY_GEO_BLOCK_PRIVATE 1 2>/dev/null || echo 1)"
+            g_ws="$(xmg_state_get XRAY_GEO_WARP_SPLIT 0 2>/dev/null || echo 0)"
+            w_on="$(xmg_state_get WARP_ENABLED 0 2>/dev/null || echo 0)"
             mb="$(_xmg_xray_effective_mem_mb 2>/dev/null || printf '0')"
+            if declare -F _xmg_render_warp_split_tags >/dev/null 2>&1; then
+                _ws_tags_txt="$(_xmg_render_warp_split_tags)"
+                _ws_tags_txt="${_ws_tags_txt// //}"
+            else
+                _ws_tags_txt="openai/anthropic/google-gemini/netflix"
+            fi
+            _ws_txt="关 (WARP 全局出口)"
+            if [ "$g_ws" = "1" ]; then
+                if [ "$g_on" != "1" ]; then
+                    _ws_txt="开 (GEO 已关闭，当前已回退全局)"
+                elif ! _xmg_xray_geo_has_geosite; then
+                    _ws_txt="开 (缺失 geosite.dat，当前已回退全局)"
+                elif [ "$w_on" != "1" ]; then
+                    _ws_txt="开 (WARP 未启用，暂未生效；预设: ${_ws_tags_txt})"
+                else
+                    _ws_txt="开 (AI/流媒体走 WARP，其余直连；预设: ${_ws_tags_txt})"
+                fi
+            fi
             echo "========== Xray 服务端 GEO 分流状态 =========="
             printf "总开关 (XRAY_GEO_ENABLED)     : %s\n" "$([ "$g_on" = "1" ] && echo '已启用' || echo '已关闭')"
             printf "拦截回国流量 (BLOCK_CN)       : %s (geosite:cn + geoip:cn)\n" "$([ "$g_cn" = "1" ] && echo '开' || echo '关')"
             printf "拦截广告追踪 (BLOCK_ADS)      : %s (geosite:category-ads-all)\n" "$([ "$g_ads" = "1" ] && echo '开' || echo '关')"
             printf "隔离私有内网 (BLOCK_PRIVATE)  : %s (geoip:private, 保留本机自连 SSH 直连)\n" "$([ "$g_priv" = "1" ] && echo '开' || echo '关')"
+            printf "WARP 分流 (WARP_SPLIT)        : %s\n" "$_ws_txt"
             printf "资产目录 (XRAY_LOCATION_ASSET): %s\n" "$asset_dir"
             printf "geosite.dat                   : %s (%s bytes)\n" "$(_xmg_xray_geo_has_geosite && echo '就绪' || echo '缺失或无效')" "$(_xmg_xray_geo_size "$site_f")"
             printf "geoip.dat                     : %s (%s bytes)\n" "$(_xmg_xray_geo_has_geoip && echo '就绪' || echo '缺失或无效')" "$(_xmg_xray_geo_size "$ip_f")"
@@ -1320,7 +1410,7 @@ xmg_xray_geo_cmd() {
             echo "=============================================="
             ;;
         on|config)
-            local set_cn="" set_ads="" set_priv="" flag_val=""
+            local set_cn="" set_ads="" set_priv="" set_ws="" flag_val=""
             while [ "$#" -gt 0 ]; do
                 case "$1" in
                     --cn)
@@ -1338,21 +1428,32 @@ xmg_xray_geo_cmd() {
                         flag_val="$(_xmg_xray_geo_norm_flag "$2")" || { xmg_error "非法 --private 参数: $2"; return 2; }
                         set_priv="$flag_val"; shift 2
                         ;;
-                    *) xmg_error "未知参数: $1（支持 --cn|--ads|--private on|off）"; return 2 ;;
+                    --warp-split)
+                        [ "$#" -ge 2 ] || { xmg_error "--warp-split 需要参数: on|off"; return 2; }
+                        flag_val="$(_xmg_xray_geo_norm_flag "$2")" || { xmg_error "非法 --warp-split 参数: $2"; return 2; }
+                        set_ws="$flag_val"; shift 2
+                        ;;
+                    *) xmg_error "未知参数: $1（支持 --cn|--ads|--private|--warp-split on|off）"; return 2 ;;
                 esac
             done
 
-            local cur_on="" eff_cn="" eff_ads="" eff_priv=""
+            local cur_on="" eff_cn="" eff_ads="" eff_priv="" eff_ws=""
             cur_on="$(xmg_state_get XRAY_GEO_ENABLED 1 2>/dev/null || echo 1)"
             [ "$sub" = "on" ] && cur_on="1"
             eff_cn="${set_cn:-$(xmg_state_get XRAY_GEO_BLOCK_CN 1 2>/dev/null || echo 1)}"
             eff_ads="${set_ads:-$(xmg_state_get XRAY_GEO_BLOCK_ADS 1 2>/dev/null || echo 1)}"
             eff_priv="${set_priv:-$(xmg_state_get XRAY_GEO_BLOCK_PRIVATE 1 2>/dev/null || echo 1)}"
+            eff_ws="${set_ws:-$(xmg_state_get XRAY_GEO_WARP_SPLIT 0 2>/dev/null || echo 0)}"
+
+            if [ "$set_ws" = "1" ] && [ "$cur_on" != "1" ]; then
+                xmg_error "启用 WARP 部分分流前请先开启 GEO 总开关（xmg xray geo on）"
+                return 1
+            fi
 
             if [ "$cur_on" = "1" ]; then
                 _xmg_xray_geo_mem_hint
                 local need_dl=0
-                if { [ "$eff_cn" = "1" ] || [ "$eff_ads" = "1" ]; } && ! _xmg_xray_geo_has_geosite; then
+                if { [ "$eff_cn" = "1" ] || [ "$eff_ads" = "1" ] || [ "$eff_ws" = "1" ]; } && ! _xmg_xray_geo_has_geosite; then
                     need_dl=1
                 fi
                 if { [ "$eff_cn" = "1" ] || [ "$eff_priv" = "1" ]; } && ! _xmg_xray_geo_has_geoip; then
@@ -1366,12 +1467,22 @@ xmg_xray_geo_cmd() {
                 fi
             fi
 
+            if [ "$set_ws" = "1" ]; then
+                if [ "${XMG_TEST_MODE:-0}" != "1" ] && { [ -z "${XMG_NET_IPV4:-}" ] || [ -z "${XMG_NET_IPV6:-}" ]; }; then
+                    declare -F xmg_detect_network >/dev/null 2>&1 && xmg_detect_network >/dev/null 2>&1 || true
+                fi
+                if [ "${XMG_MOCK_WARP_STACK:-}" = "ipv6_only" ] || { [ "${XMG_NET_IPV4:-}" = "0" ] && [ "${XMG_NET_IPV6:-}" = "1" ]; }; then
+                    xmg_warn "纯 IPv6 宿主机提醒：开启部分分流后，未命中预设标签的 IPv4-only 站点将走 direct 直连，可能无法访问"
+                fi
+            fi
+
             xmg_state_stage XRAY_GEO_ENABLED "$cur_on"
             xmg_state_stage XRAY_GEO_BLOCK_CN "$eff_cn"
             xmg_state_stage XRAY_GEO_BLOCK_ADS "$eff_ads"
             xmg_state_stage XRAY_GEO_BLOCK_PRIVATE "$eff_priv"
+            xmg_state_stage XRAY_GEO_WARP_SPLIT "$eff_ws"
             _xmg_xray_geo_apply_state || return $?
-            xmg_info "Xray GEO 配置已更新 (ENABLED=$cur_on CN=$eff_cn ADS=$eff_ads PRIVATE=$eff_priv)"
+            xmg_info "Xray GEO 配置已更新 (ENABLED=$cur_on CN=$eff_cn ADS=$eff_ads PRIVATE=$eff_priv WARP_SPLIT=$eff_ws)"
             ;;
         off)
             xmg_state_stage XRAY_GEO_ENABLED 0
@@ -1415,8 +1526,9 @@ xmg_xray_geo_menu() {
         echo "3. 切换：拦截回国流量 (BLOCK_CN)"
         echo "4. 切换：拦截广告追踪 (BLOCK_ADS)"
         echo "5. 切换：隔离私有内网 (BLOCK_PRIVATE)"
-        echo "6. 强制更新 geosite.dat + geoip.dat"
-        echo "7. 清理 .dat 缓存 (先安全关闭 GEO)"
+        echo "6. 切换：部分分流走 WARP (仅 WARP 启用时生效)"
+        echo "7. 强制更新 geosite.dat + geoip.dat"
+        echo "8. 清理 .dat 缓存 (先安全关闭 GEO)"
         echo "0. 返回"
         echo
         printf "请选择: "
@@ -1450,8 +1562,13 @@ xmg_xray_geo_menu() {
                 xmg_xray_geo_cmd config --private "$([ "$_v" = "1" ] && echo off || echo on)" || true
                 xmg_pause
                 ;;
-            6) xmg_xray_geo_cmd update || true; xmg_pause ;;
-            7) xmg_xray_geo_cmd clean || true; xmg_pause ;;
+            6)
+                local _v="$(xmg_state_get XRAY_GEO_WARP_SPLIT 0 2>/dev/null || echo 0)"
+                xmg_xray_geo_cmd config --warp-split "$([ "$_v" = "1" ] && echo off || echo on)" || true
+                xmg_pause
+                ;;
+            7) xmg_xray_geo_cmd update || true; xmg_pause ;;
+            8) xmg_xray_geo_cmd clean || true; xmg_pause ;;
             0|q|Q) return 0 ;;
             *) xmg_warn "无效选择"; xmg_pause ;;
         esac

@@ -122,6 +122,7 @@ xmg_state_defaults() {
         'XRAY_GEO_BLOCK_CN=1' \
         'XRAY_GEO_BLOCK_ADS=1' \
         'XRAY_GEO_BLOCK_PRIVATE=1' \
+        'XRAY_GEO_WARP_SPLIT=0' \
         'WARP_ENABLED=0' \
         'WARP_STACK=dual' \
         'WARP_ENDPOINT=' \
@@ -952,7 +953,7 @@ xmg_state_validate() {
 
     # Xray 服务端 GEO 分流开关校验（与 WARP 正交独立）
     local _geo_key="" _geo_val=""
-    for _geo_key in XRAY_GEO_ENABLED XRAY_GEO_BLOCK_CN XRAY_GEO_BLOCK_ADS XRAY_GEO_BLOCK_PRIVATE; do
+    for _geo_key in XRAY_GEO_ENABLED XRAY_GEO_BLOCK_CN XRAY_GEO_BLOCK_ADS XRAY_GEO_BLOCK_PRIVATE XRAY_GEO_WARP_SPLIT; do
         _state_val _geo_val "$_geo_key"
         _xmg_state_validate_onoff "$_geo_key" "$_geo_val" || return 2
     done

@@ -1905,8 +1905,13 @@ xmg_warp_enable() {
         eff_stack="$(_xmg_warp_get_stack)"
     fi
 
-    xmg_info "正在启用 Xray 原生 WireGuard (WARP) 出站【全局清洁接管模式 | 协议栈: $(_xmg_warp_stack_label "$eff_stack")】..."
-    xmg_info "说明: GEO 分流已独立至 Xray 管理 (xmg xray geo)；WARP 仅负责全局清洁出口"
+    if _xmg_warp_is_split_active_ro; then
+        xmg_info "正在启用 Xray 原生 WireGuard (WARP) 出站【部分分流模式 | 协议栈: $(_xmg_warp_stack_label "$eff_stack")】..."
+        xmg_info "说明: GEO 分流已独立至 Xray 管理 (xmg xray geo)；当前已启用部分分流走 WARP (预设 AI/流媒体)"
+    else
+        xmg_info "正在启用 Xray 原生 WireGuard (WARP) 出站【全局清洁接管模式 | 协议栈: $(_xmg_warp_stack_label "$eff_stack")】..."
+        xmg_info "说明: GEO 分流已独立至 Xray 管理 (xmg xray geo)；WARP 仅负责全局清洁出口"
+    fi
 
     # 1. 确保账号凭据就绪 (含 client_id / reserved)
     if [ ! -f "$XMG_WARP_ACCOUNT_FILE" ]; then
@@ -1972,7 +1977,7 @@ xmg_warp_enable() {
             _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
             return 1
         }
-        local merged_ok=0
+        local merged_ok=0 ws_active=false
 
         local ssh_p=22
         if declare -F _xmg_render_self_ssh_port >/dev/null 2>&1; then
@@ -2003,29 +2008,53 @@ xmg_warp_enable() {
               (if ($dom | length) > 0 then [{"type":"field","network":"tcp","port":$p,"domain":["full:"+$dom],"outboundTag":"direct"}] else [] end)
             ' 2>/dev/null || printf '[]')"
 
+            local ws_doms='["geosite:openai", "geosite:anthropic", "geosite:google-gemini", "geosite:netflix"]'
+            if declare -F _xmg_render_warp_split_domains_json >/dev/null 2>&1; then
+                ws_doms="$(_xmg_render_warp_split_domains_json)"
+            fi
+            if declare -F _xmg_render_warp_split_active >/dev/null 2>&1 && _xmg_render_warp_split_active "1"; then
+                ws_active=true
+            fi
+
             cat > "$jq_file" << EOF_GLOBAL_JQ
-(.outbounds = (
-  [ $warp_json ] + [ (.outbounds // [])[] | select(.tag != "warp-out") |
-    if .protocol == "freedom" then
-      (if .settings and .settings.domainStrategy then
-         .streamSettings = (.streamSettings // {}) |
-         .streamSettings.sockopt = (.streamSettings.sockopt // {}) |
-         .streamSettings.sockopt.domainStrategy = (.streamSettings.sockopt.domainStrategy // .settings.domainStrategy) |
-         del(.settings.domainStrategy)
-       else . end) |
-      .settings = (.settings // {}) |
-      .settings.finalRules = [
-        { "action": "allow", "network": "tcp", "port": "$ssh_p" },
-        { "action": "allow" }
-      ]
-    else . end
-  ]
-)) |
-# 清除遗留 warp-out 规则与无 IP/域名约束的旧 port==ssh_p 全局直连规则（或旧版托管自连 SSH 规则），
-# 但完整保留 blocked / Xray GEO / 用户针对其他远端主机的自定义规则
+([ (.outbounds // [])[] | select(.tag != "warp-out") |
+  if .protocol == "freedom" then
+    (if .settings and .settings.domainStrategy then
+       .streamSettings = (.streamSettings // {}) |
+       .streamSettings.sockopt = (.streamSettings.sockopt // {}) |
+       .streamSettings.sockopt.domainStrategy = (.streamSettings.sockopt.domainStrategy // .settings.domainStrategy) |
+       del(.settings.domainStrategy)
+     else . end) |
+    .settings = (.settings // {}) |
+    .settings.finalRules = [
+      { "action": "allow", "network": "tcp", "port": "$ssh_p" },
+      { "action": "allow" }
+    ]
+  else . end
+]) as \$non_warp_obs |
+(
+  if \$ws_active then
+    [ \$non_warp_obs[] | select((.tag // "") == "direct") ] +
+    [ $warp_json ] +
+    [ \$non_warp_obs[] | select((.tag // "") != "direct") ]
+  else
+    [ $warp_json ] + \$non_warp_obs
+  end
+) as \$ordered_obs |
+(.outbounds = \$ordered_obs) |
+# 清除无 IP/域名约束的旧 port==ssh_p 全局直连规则（或旧版托管自连 SSH 规则）；
+# 分流激活时仅清除托管 4 标签 warp-out 规则并在末尾重挂，未激活时清除遗留 warp-out 规则，
+# 同时完整保留 blocked / Xray GEO / 用户针对其他远端主机的自定义规则
 [ ((.routing // {}).rules // [])[] |
   select(
-    (.outboundTag // "") != "warp-out"
+    (if \$ws_active then
+      ((keys | sort) == ["domain","outboundTag","type"] or (keys | sort) == ["domain","outboundTag"])
+      and (.outboundTag // "") == "warp-out"
+      and ((.domain // []) | type) == "array"
+      and (((.domain // []) | sort) == (\$ws_doms | sort))
+    else
+      (.outboundTag // "") == "warp-out"
+    end | not)
     and (
       ((.outboundTag // "") == "direct" and ((.port // "") | tostring) == "$ssh_p" and (
         ((((.ip // []) | length) == 0) and (((.domain // []) | length) == 0))
@@ -2036,14 +2065,15 @@ xmg_warp_enable() {
     and ((((.outboundTag // "") == "direct") and (((.ip // []) | index("10.0.0.0/8")) != null) and (((.ip // []) | index("fc00::/7")) != null)) | not)
   )
 ] as \$kept_rules |
-(\$self_ssh_rules + \$kept_rules) as \$final_rules |
+(if \$ws_active then [{"type":"field","domain":\$ws_doms,"outboundTag":"warp-out"}] else [] end) as \$ws_rules |
+(\$self_ssh_rules + \$kept_rules + \$ws_rules) as \$final_rules |
 if (\$final_rules | length) > 0 then
   .routing = ((.routing // { "domainStrategy": "AsIs" }) | .rules = \$final_rules)
 else
   del(.routing)
 end
 EOF_GLOBAL_JQ
-            if jq --argjson self_ssh_rules "$self_ssh_rules" --argjson self_ips "$self_ips_json" --arg self_dom "$self_dom" -f "$jq_file" < "$xray_cfg" > "$tmp_cfg" 2>/dev/null; then
+            if jq --argjson self_ssh_rules "$self_ssh_rules" --argjson self_ips "$self_ips_json" --arg self_dom "$self_dom" --argjson ws_doms "$ws_doms" --argjson ws_active "$ws_active" -f "$jq_file" < "$xray_cfg" > "$tmp_cfg" 2>/dev/null; then
                 merged_ok=1
             fi
             rm -f "$jq_file" 2>/dev/null || true
@@ -2075,10 +2105,11 @@ EOF_GLOBAL_JQ
             fi
             asset_dir="${XMG_XRAY_ASSET_DIR:-${XMG_CORE_GEODATA_DIR:-/usr/local/share/xray}}"
 
-            local _eff_v4="" _eff_v6=""
+            local _eff_v4="" _eff_v6="" _relax_mode="global"
             [ "$eff_stack" != "ipv6" ] && _eff_v4="$WARP_ACC_IPV4"
             [ "$eff_stack" != "ipv4" ] && _eff_v6="$WARP_ACC_IPV6"
-            if ! _xmg_warp_relax_stack_strategy "$tmp_cfg" "global" "$_eff_v4"; then
+            [ "${ws_active:-false}" = "true" ] && _relax_mode="split"
+            if ! _xmg_warp_relax_stack_strategy "$tmp_cfg" "$_relax_mode" "$_eff_v4"; then
                 rm -f "$tmp_cfg" 2>/dev/null || true
                 _xmg_warp_abort_transaction "$xray_cfg" "$txn_cfg" "$XMG_STATE_FILE" "$txn_state" "$txn_state_existed" "$XMG_WARP_ENV_FILE" "$txn_env" "$txn_env_existed" "$txn_cfg_existed" _warp_stage_before
                 return 1
@@ -2126,7 +2157,11 @@ EOF_GLOBAL_JQ
                 xmg_core_patch_systemd_unit "$xray_cfg" >/dev/null 2>&1 || true
             fi
 
-            xmg_info "Xray 配置增量注入完成: 原有入站/证书/GEO 规则完整保留，warp-out 已置顶为全局出站"
+            if [ "${ws_active:-false}" = "true" ]; then
+                xmg_info "Xray 配置增量注入完成: 原有入站/证书/GEO 规则完整保留，已启用部分分流走 WARP (direct 置顶)"
+            else
+                xmg_info "Xray 配置增量注入完成: 原有入站/证书/GEO 规则完整保留，warp-out 已置顶为全局出站"
+            fi
         else
             rm -f "$tmp_cfg" 2>/dev/null || true
             xmg_error "增量注入 WARP 出站失败，取消应用"
@@ -2350,7 +2385,7 @@ _xmg_warp_relax_stack_strategy() {
 
     if [ "${XMG_WARP_NO_JQ:-0}" != "1" ] && command -v jq >/dev/null 2>&1; then
         local tmp="${cfg}.stack.$$" jq_filter='
-            (if ($mode == "global" or ((.routing // {}).domainStrategy // "") == "IPIfNonMatch") and
+            (if ($mode == "global" or $mode == "split" or ((.routing // {}).domainStrategy // "") == "IPIfNonMatch") and
                 ((.dns // {}).queryStrategy == "UseIPv6") then .dns.queryStrategy = "UseIP" else . end)
             | (if (.dns // {}).servers then
                 if ([.dns.servers[] | select(tostring | test("2606:4700|2001:4860"))] | length) == 0 and
@@ -2776,20 +2811,51 @@ _xmg_warp_read_local_state() {
     printf -v "$_out_stack" '%s' "$_l_stack"
 }
 
+_xmg_warp_is_split_active_ro() {
+    local _g_en="" _g_ws="" _sk="" _sv=""
+    local _state_file="${XMG_STATE_FILE:-${XMG_XRAY_STATE_DIR:-${XMG_ETC_DIR:-${XMG_HOME:-/opt/xmg}/etc}/xray}/state.env}"
+    [ -n "${XMG_STATE_STAGE[XRAY_GEO_ENABLED]+set}" ] && _g_en="${XMG_STATE_STAGE[XRAY_GEO_ENABLED]}"
+    [ -n "${XMG_STATE_STAGE[XRAY_GEO_WARP_SPLIT]+set}" ] && _g_ws="${XMG_STATE_STAGE[XRAY_GEO_WARP_SPLIT]}"
+    [ -z "$_g_en" ] && [ -n "${XMG_STATE[XRAY_GEO_ENABLED]+set}" ] && _g_en="${XMG_STATE[XRAY_GEO_ENABLED]}"
+    [ -z "$_g_ws" ] && [ -n "${XMG_STATE[XRAY_GEO_WARP_SPLIT]+set}" ] && _g_ws="${XMG_STATE[XRAY_GEO_WARP_SPLIT]}"
+    if [ -r "$_state_file" ] && { [ -z "$_g_en" ] || [ -z "$_g_ws" ]; }; then
+        while IFS='=' read -r _sk _sv || [ -n "$_sk" ]; do
+            case "$_sk" in
+                ''|'#'*) continue ;;
+            esac
+            _sv="${_sv%$'\r'}"
+            _sv="${_sv#\"}"
+            _sv="${_sv%\"}"
+            _sv="${_sv//[[:space:]]/}"
+            case "$_sk" in
+                XRAY_GEO_ENABLED)    [ -z "$_g_en" ] && _g_en="$_sv" ;;
+                XRAY_GEO_WARP_SPLIT) [ -z "$_g_ws" ] && _g_ws="$_sv" ;;
+            esac
+        done < "$_state_file"
+    fi
+    [ "${_g_en:-1}" = "1" ] && [ "${_g_ws:-0}" = "1" ] || return 1
+    if declare -F _xmg_xray_geo_has_geosite >/dev/null 2>&1; then
+        _xmg_xray_geo_has_geosite || return 1
+    fi
+    return 0
+}
+
 xmg_warp_status() {
     _xmg_warp_ensure_net_detected
-    echo "==================== WARP 运行状态与出口诊断 ===================="
-    printf "架构模式        : Xray 原生 WireGuard 全局出站 (GEO 分流已独立至 xmg xray geo)\n"
-    printf "防失联保护      : 宿主机零网卡/路由改动 + 代理自连 SSH 直连规则\n"
-
-    local is_enabled=0 cur_stack="dual"
+    local is_enabled=0 cur_stack="dual" _warp_mode_txt="全局出站"
     _xmg_warp_read_local_state is_enabled cur_stack
+    if _xmg_warp_is_split_active_ro; then
+        _warp_mode_txt="部分分流 (AI/流媒体走 WARP)"
+    fi
+    echo "==================== WARP 运行状态与出口诊断 ===================="
+    printf "架构模式        : Xray 原生 WireGuard %s (GEO 分流已独立至 xmg xray geo)\n" "$_warp_mode_txt"
+    printf "防失联保护      : 宿主机零网卡/路由改动 + 代理自连 SSH 直连规则\n"
 
     printf "服务状态        : "
     if [ "${XMG_TEST_MODE:-0}" = "1" ]; then
-        echo "已启用 (全局出站就绪, 协议栈: $(_xmg_warp_stack_label "$cur_stack"))"
+        echo "已启用 (${_warp_mode_txt}就绪, 协议栈: $(_xmg_warp_stack_label "$cur_stack"))"
     elif [ "$is_enabled" -eq 1 ]; then
-        echo "已启用 (全局出站就绪, 协议栈: $(_xmg_warp_stack_label "$cur_stack"))"
+        echo "已启用 (${_warp_mode_txt}就绪, 协议栈: $(_xmg_warp_stack_label "$cur_stack"))"
     else
         echo "未启用 (预设协议栈: $(_xmg_warp_stack_label "$cur_stack"))"
     fi
