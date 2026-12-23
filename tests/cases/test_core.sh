@@ -314,3 +314,187 @@ t_equals "pinned 缺版本号时 xmg_core_install 拦截返回 4" "$_core_args_g
 t_not_contains "pinned 缺版本号时不调用 xmg_core_install_native" "$_core_args_gate_out" "NATIVE_CALLED"
 unset _core_args_gate_rc _core_args_gate_out
 unset _core_reg_dir _core_reg_hash _core_reg_rc _core_native_out
+
+# ------------------------------------------------------------------
+# _xmg_core_unzip：兼容 Alpine/musl BusyBox unzip 参数解析顺序
+# ------------------------------------------------------------------
+_uz_dir="$XMG_TMP/unzip-test"
+mkdir -p "$_uz_dir/bin" "$_uz_dir/src"
+printf 'zip-placeholder\n' > "$_uz_dir/src/xray.zip"
+
+_uz_rc=0
+_xmg_core_unzip "" "$_uz_dir/empty-zip" >/dev/null 2>&1 || _uz_rc=$?
+t_assert "_xmg_core_unzip 拒绝空压缩包路径" "[ $_uz_rc -ne 0 ]"
+_uz_rc=0
+_xmg_core_unzip "$_uz_dir/src/xray.zip" "" >/dev/null 2>&1 || _uz_rc=$?
+t_assert "_xmg_core_unzip 拒绝空目标目录" "[ $_uz_rc -ne 0 ]"
+
+# 缺失压缩包必须直接返回非零，不得触发 apk 安装 unzip
+_uz_missing_out="$(
+    xmg_pkg_mgr() { printf 'apk'; }
+    xmg_pkg_install() { printf 'APK_CALLED\n'; return 0; }
+    _xmg_core_unzip "$_uz_dir/src/does-not-exist.zip" "$_uz_dir/out-missing" >/dev/null 2>&1
+    printf 'RC=%s\n' "$?"
+)"
+t_not_contains "缺失压缩包不得返回 0" "$_uz_missing_out" "RC=0"
+t_not_contains "缺失压缩包不得触发 apk add unzip" "$_uz_missing_out" "APK_CALLED"
+
+# 模拟 Alpine/musl BusyBox unzip：遇到 -- 或首个非选项即停止 getopt，
+# 其后的 -d <dir> 会被当作待解压成员过滤词而静默跳过全部文件并返回 0。
+_uz_log="$_uz_dir/unzip.args"
+_uz_mock_out="$(
+    : > "$_uz_log"
+    unzip() {
+        local base_dir="" src_fn="" extra=0
+        printf 'UNZIP:%s\n' "$*" >> "$_uz_log"
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -o|-q) shift ;;
+                -d) base_dir="${2:-}"; shift 2 ;;
+                --) shift; break ;;
+                -*) return 2 ;;
+                *) break ;;
+            esac
+        done
+        if [ "$#" -ge 1 ]; then
+            src_fn="$1"; shift
+            extra="$#"
+        fi
+        [ -n "$src_fn" ] || return 1
+        # 模仿 musl BusyBox：若仍有位置参数（如误置的 -d <dir>），过滤无匹配并静默返回 0
+        if [ "$extra" -gt 0 ]; then
+            return 0
+        fi
+        [ -n "$base_dir" ] || base_dir="."
+        printf 'extracted:%s\n' "$src_fn" > "$base_dir/xray"
+    }
+    _xmg_core_unzip "$_uz_dir/src/xray.zip" "$_uz_dir/out-main" "xray"
+    printf 'RC=%s\n' "$?"
+    [ -f "$_uz_dir/out-main/xray" ] && printf 'FILE=%s\n' "$(cat "$_uz_dir/out-main/xray")"
+    mkdir -p "$_uz_dir/dash-cwd"
+    printf 'zip-placeholder\n' > "$_uz_dir/dash-cwd/-dash.zip"
+    (
+        cd "$_uz_dir/dash-cwd" || exit 1
+        _xmg_core_unzip "-dash.zip" "-out-dash" "xray"
+        printf 'DASH_RC=%s\n' "$?"
+        [ -f "./-out-dash/xray" ] && printf 'DASH_FILE=%s\n' "$(cat "./-out-dash/xray")"
+    )
+)"
+t_contains "musl BusyBox 风格 unzip 正常返回 0" "$_uz_mock_out" "RC=0"
+t_contains "musl BusyBox 风格 unzip 实际解压出 xray" "$_uz_mock_out" "FILE=extracted:$_uz_dir/src/xray.zip"
+t_contains "连字符开头压缩包被加 ./ 前缀且成功解压" "$_uz_mock_out" "DASH_FILE=extracted:./-dash.zip"
+t_not_contains "_xmg_core_unzip 参数中不包含 -- 截断符" "$(cat "$_uz_log")" " -- "
+
+# 验证静默返回 0 但未产出目标文件时，仍会回退到 busybox / apk 安装 unzip
+_uz_silent_out="$(
+    _uz_silent_apk=0
+    unzip() {
+        if [ "$_uz_silent_apk" -eq 1 ]; then
+            local base_dir=""
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    -o|-q) shift ;;
+                    -d) base_dir="${2:-}"; shift 2 ;;
+                    *) shift ;;
+                esac
+            done
+            printf 'real-unzip-ok\n' > "$base_dir/xray"
+        fi
+        return 0
+    }
+    busybox() { return 0; }
+    xmg_pkg_mgr() { printf 'apk'; }
+    xmg_pkg_install() { [ "${1:-}" = "unzip" ] || return 1; _uz_silent_apk=1; return 0; }
+    _xmg_core_unzip "$_uz_dir/src/xray.zip" "$_uz_dir/out-silent" "xray" >/dev/null 2>&1
+    printf 'SILENT_RC=%s\n' "$?"
+    [ -f "$_uz_dir/out-silent/xray" ] && printf 'SILENT_FILE=%s\n' "$(cat "$_uz_dir/out-silent/xray")"
+)"
+t_contains "unzip 与 busybox 静默返回 0 未解压时回退 apk 并成功" "$_uz_silent_out" "SILENT_FILE=real-unzip-ok"
+
+# 验证无 unzip 命令时 busybox 回退以及 apk 安装后的重试同样使用正确参数顺序
+_uz_fallback_out="$(
+    : > "$_uz_log"
+    _uz_apk_done=0
+    unzip() { return 127; }
+    busybox() {
+        [ "${1:-}" = "unzip" ] || return 1
+        shift
+        printf 'BB:%s\n' "$*" >> "$_uz_log"
+        local base_dir="" src_fn="" extra=0
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -o|-q) shift ;;
+                -d) base_dir="${2:-}"; shift 2 ;;
+                --) shift; break ;;
+                -*) return 2 ;;
+                *) break ;;
+            esac
+        done
+        [ "$#" -ge 1 ] && { src_fn="$1"; shift; extra="$#"; }
+        [ -n "$src_fn" ] && [ "$extra" -eq 0 ] && [ -n "$base_dir" ] || return 0
+        printf 'bb-ok\n' > "$base_dir/xray"
+    }
+    _xmg_core_unzip "$_uz_dir/src/xray.zip" "$_uz_dir/out-bb"
+    printf 'BB_RC=%s\n' "$?"
+    [ -f "$_uz_dir/out-bb/xray" ] && printf 'BB_FILE=%s\n' "$(cat "$_uz_dir/out-bb/xray")"
+
+    busybox() { return 1; }
+    xmg_pkg_mgr() { printf 'apk'; }
+    xmg_pkg_install() {
+        [ "${1:-}" = "unzip" ] || return 1
+        _uz_apk_done=1
+        return 0
+    }
+    unzip() {
+        [ "$_uz_apk_done" -eq 1 ] || return 127
+        printf 'APK:%s\n' "$*" >> "$_uz_log"
+        local base_dir="" src_fn="" extra=0
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -o|-q) shift ;;
+                -d) base_dir="${2:-}"; shift 2 ;;
+                --) shift; break ;;
+                -*) return 2 ;;
+                *) break ;;
+            esac
+        done
+        [ "$#" -ge 1 ] && { src_fn="$1"; shift; extra="$#"; }
+        [ -n "$src_fn" ] && [ "$extra" -eq 0 ] && [ -n "$base_dir" ] || return 0
+        printf 'apk-ok\n' > "$base_dir/xray"
+    }
+    _xmg_core_unzip "$_uz_dir/src/xray.zip" "$_uz_dir/out-apk" >/dev/null 2>&1
+    printf 'APK_RC=%s\n' "$?"
+    [ -f "$_uz_dir/out-apk/xray" ] && printf 'APK_FILE=%s\n' "$(cat "$_uz_dir/out-apk/xray")"
+)"
+t_contains "busybox unzip 回退实际解压出 xray" "$_uz_fallback_out" "BB_FILE=bb-ok"
+t_contains "apk 安装 unzip 后重试实际解压出 xray" "$_uz_fallback_out" "APK_FILE=apk-ok"
+t_not_contains "busybox/apk 回退参数均不包含 -- 截断符" "$(cat "$_uz_log")" " -- "
+
+# 端到端真实 unzip 测试（含带空格路径、连字符开头路径与 expect 成员校验）
+_uz_py="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
+if command -v unzip >/dev/null 2>&1 && [ -n "$_uz_py" ]; then
+    _uz_real_zip="$_uz_dir/real archive.zip"
+    _uz_real_dest="$_uz_dir/real dest"
+    printf 'real-xray-payload\n' > "$_uz_dir/src/xray"
+    if "$_uz_py" -c 'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); z.write(sys.argv[2],"xray"); z.close()' "$_uz_real_zip" "$_uz_dir/src/xray" 2>/dev/null; then
+        _uz_rc=0
+        _xmg_core_unzip "$_uz_real_zip" "$_uz_real_dest" "xray" >/dev/null 2>&1 || _uz_rc=$?
+        t_equals "真实 unzip 解压含空格路径返回 0" "$_uz_rc" "0"
+        t_equals "真实 unzip 正确解压出 xray 内容" "$(cat "$_uz_real_dest/xray" 2>/dev/null || true)" "real-xray-payload"
+
+        _uz_dash_cwd="$_uz_dir/real-dash-cwd"
+        mkdir -p "$_uz_dash_cwd"
+        cp "$_uz_real_zip" "$_uz_dash_cwd/-real archive.zip"
+        _uz_rc=0
+        ( cd "$_uz_dash_cwd" && _xmg_core_unzip "-real archive.zip" "-real dest" "xray" >/dev/null 2>&1 ) || _uz_rc=$?
+        t_equals "真实 unzip 解压连字符开头压缩包与目标目录返回 0" "$_uz_rc" "0"
+        t_equals "真实 unzip 连字符开头目标目录产出 xray" "$(cat "$_uz_dash_cwd/-real dest/xray" 2>/dev/null || true)" "real-xray-payload"
+
+        _uz_rc=0
+        _xmg_core_unzip "$_uz_real_zip" "$_uz_dir/expect-miss" "nonexistent-member" >/dev/null 2>&1 || _uz_rc=$?
+        t_assert "真实 unzip 缺少预期成员时返回非零" "[ $_uz_rc -ne 0 ]"
+        unset _uz_dash_cwd
+    fi
+    unset _uz_real_zip _uz_real_dest
+fi
+unset _uz_py _uz_dir _uz_rc _uz_log _uz_mock_out _uz_missing_out _uz_silent_out _uz_fallback_out

@@ -423,18 +423,37 @@ xmg_core_resolve_tag() {
 }
 
 _xmg_core_unzip() {
-    local zip="${1:-}" dest="${2:-}"
+    local zip="${1:-}" dest="${2:-}" expect="${3:-}"
+    [ -n "$zip" ] && [ -n "$dest" ] || return 1
+    case "$zip" in -*) zip="./$zip" ;; esac
+    case "$dest" in -*) dest="./$dest" ;; esac
+    [ -f "$zip" ] || return 1
+    mkdir -p -- "$dest" || return 1
+    # 选项 (-o/-q/-d) 必须置于归档路径之前且不能位于 -- 之后：
+    # Alpine/musl 版 BusyBox unzip 在遇到 -- 或首个非选项参数后即停止解析，
+    # 会把后续 -d <dir> 当作待解压成员过滤词而静默跳过全部文件并返回 0；
+    # glibc 版 BusyBox unzip 在 -- 之后也不会消费位置参数。
+    # Info-ZIP 同样拒绝以 - 开头的 -d 参数，因此 zip/dest 均需 ./ 前缀。
     if command -v unzip >/dev/null 2>&1; then
-        unzip -o -q -- "$zip" -d "$dest" && return 0
+        if unzip -o -q -d "$dest" "$zip" && { [ -z "$expect" ] || [ -f "$dest/$expect" ]; }; then
+            return 0
+        fi
     fi
-    if command -v busybox >/dev/null 2>&1 && busybox unzip -o -q -- "$zip" -d "$dest" >/dev/null 2>&1; then
-        return 0
+    if command -v busybox >/dev/null 2>&1; then
+        if busybox unzip -o -q -d "$dest" "$zip" >/dev/null 2>&1 && { [ -z "$expect" ] || [ -f "$dest/$expect" ]; }; then
+            return 0
+        fi
     fi
     if declare -F xmg_pkg_mgr >/dev/null 2>&1 && [ "$(xmg_pkg_mgr)" = "apk" ] \
         && declare -F xmg_pkg_install >/dev/null 2>&1; then
         xmg_info "安装 unzip 以解压内核压缩包..."
-        if xmg_pkg_install unzip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1; then
-            unzip -o -q -- "$zip" -d "$dest" && return 0
+        if xmg_pkg_install unzip >/dev/null 2>&1; then
+            hash -d unzip 2>/dev/null || true
+            if command -v unzip >/dev/null 2>&1 \
+                && unzip -o -q -d "$dest" "$zip" \
+                && { [ -z "$expect" ] || [ -f "$dest/$expect" ]; }; then
+                return 0
+            fi
         fi
     fi
     return 1
@@ -468,7 +487,7 @@ xmg_core_install_native() {
 
     unpack="$run_tmp/unpack"
     mkdir -p -- "$unpack" || { rm -rf -- "$run_tmp"; return 1; }
-    if ! _xmg_core_unzip "$zip" "$unpack" || [ ! -f "$unpack/xray" ]; then
+    if ! _xmg_core_unzip "$zip" "$unpack" "xray" || [ ! -f "$unpack/xray" ]; then
         rm -rf -- "$run_tmp"
         xmg_error "内核压缩包解压失败或内容异常"
         return 1
