@@ -126,8 +126,8 @@ for _mx_path in bash jq; do
         "$(printf '%s' "$_mx_cfg" | jq -c '.outbounds[]? | select(.tag=="warp-out") | .settings.remoteDNS')" \
         '["1.1.1.1","8.8.8.8"]'
 
-    t_equals "[$_mx_path] freedom finalRules 必须有兜底 allow" \
-        "$(printf '%s' "$_mx_cfg" | jq -c '.outbounds[]? | select(.tag=="direct") | .settings.finalRules[-1]')" \
+    t_equals "[$_mx_path] freedom firewall 必须有兜底 allow" \
+        "$(printf '%s' "$_mx_cfg" | jq -c '.outbounds[]? | select(.tag=="direct") | .settings.firewall[-1]')" \
         '{"action":"allow"}'
 
     t_assert "[$_mx_path] REALITY 入站在开启 WARP 后必须完好保留" \
@@ -218,7 +218,7 @@ t_equals "全局模式 warp-out 仍带 remoteDNS" \
     '["1.1.1.1","8.8.8.8"]'
 
 t_equals "全局模式 direct 仍带兜底 allow" \
-    "$(printf '%s' "$_mx_cfg" | jq -c '.outbounds[]? | select(.tag=="direct") | .settings.finalRules[-1]')" \
+    "$(printf '%s' "$_mx_cfg" | jq -c '.outbounds[]? | select(.tag=="direct") | .settings.firewall[-1]')" \
     '{"action":"allow"}'
 
 # 归还测试环境

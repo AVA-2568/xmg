@@ -909,3 +909,61 @@ rm -f "$XMG_WARP_DIR/.last_probe"
 )
 t_not_contains "xmg_warp_test_unlock 临时代理 trace 超时不误记为直连探测完成" "$(_xmg_warp_last_probe_summary)" "直连探测完成"
 t_contains "xmg_warp_test_unlock 临时代理 trace 超时标注临时代理探测超时" "$(_xmg_warp_last_probe_summary)" "临时代理探测超时"
+
+# 回归：外部配置使用 freedom+firewall（含 migrated blocked）时，xmg_warp_enable 不得覆盖 blocked 且新补 direct 使用 firewall
+rm -f "$XMG_WARP_ACCOUNT_FILE"
+_fw_ext_cfg="$AUDIT_TMP/ext_firewall_blocked.json"
+cat > "$_fw_ext_cfg" <<'EOF'
+{
+  "outbounds": [
+    {"protocol": "freedom", "tag": "blocked", "settings": {"firewall": [{"action": "block", "delay": 0, "logLevel": "none"}]}}
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": []
+  }
+}
+EOF
+_fw_rc=0
+XMG_XRAY_CONFIG="$_fw_ext_cfg" \
+XMG_MOCK_WARP_STACK="dual_stack" \
+XMG_MOCK_WARP_PRIVKEY="yAn0MockPrivateKeyBase64ForTestOnly12345678=" \
+XMG_MOCK_WARP_PUBKEY="zBn0MockPublicKeyBase64ForTestOnly123456789=" \
+XMG_MOCK_WARP_API_RESP='{"id":"d1","token":"t1","config":{"client_id":"5hMK","interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110::2"}},"peers":[{"public_key":"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="}]}}' \
+xmg_warp_enable global >/dev/null 2>&1 || _fw_rc=$?
+t_equals "外部配置使用 freedom+firewall 时 xmg_warp_enable 返回 0" "$_fw_rc" "0"
+t_equals "外部配置补齐 direct 时使用 firewall 而非 finalRules" \
+    "$(jq -c '.outbounds[] | select(.tag=="direct") | {has_fw: (.settings | has("firewall")), has_fr: (.settings | has("finalRules"))}' "$_fw_ext_cfg")" \
+    '{"has_fw":true,"has_fr":false}'
+t_equals "外部配置 blocked(freedom+firewall) 规则保持原样不被追加 allow" \
+    "$(jq -c '.outbounds[] | select(.tag=="blocked") | .settings.firewall' "$_fw_ext_cfg")" \
+    '[{"action":"block","delay":0,"logLevel":"none"}]'
+
+# 回归：direct 含空 finalRules:[] 时迁移至 firewall 并删除空 finalRules；blocked(freedom) 含空 firewall:[] 不被注入 allow
+_fw_empty_cfg="$AUDIT_TMP/ext_empty_fw_fr.json"
+cat > "$_fw_empty_cfg" <<'EOF'
+{
+  "outbounds": [
+    {"protocol": "freedom", "tag": "direct", "settings": {"finalRules": []}},
+    {"protocol": "freedom", "tag": "blocked", "settings": {"firewall": []}}
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": []
+  }
+}
+EOF
+_fw_empty_rc=0
+XMG_XRAY_CONFIG="$_fw_empty_cfg" \
+XMG_MOCK_WARP_STACK="dual_stack" \
+XMG_MOCK_WARP_PRIVKEY="yAn0MockPrivateKeyBase64ForTestOnly12345678=" \
+XMG_MOCK_WARP_PUBKEY="zBn0MockPublicKeyBase64ForTestOnly123456789=" \
+XMG_MOCK_WARP_API_RESP='{"id":"d1","token":"t1","config":{"client_id":"5hMK","interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110::2"}},"peers":[{"public_key":"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="}]}}' \
+xmg_warp_enable global >/dev/null 2>&1 || _fw_empty_rc=$?
+t_equals "外部配置空 finalRules/firewall 时 xmg_warp_enable 返回 0" "$_fw_empty_rc" "0"
+t_equals "direct 含空 finalRules:[] 时补齐 firewall 并删除 finalRules" \
+    "$(jq -c '.outbounds[] | select(.tag=="direct") | {has_fw: (.settings | has("firewall")), has_fr: (.settings | has("finalRules"))}' "$_fw_empty_cfg")" \
+    '{"has_fw":true,"has_fr":false}'
+t_equals "blocked(freedom) 含空 firewall:[] 时不被注入 allow" \
+    "$(jq -c '.outbounds[] | select(.tag=="blocked") | .settings.firewall' "$_fw_empty_cfg")" \
+    '[]'

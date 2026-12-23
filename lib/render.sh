@@ -105,7 +105,7 @@ _XMG_DEFAULT_CONFIG_TEMPLATE='{
       "protocol": "freedom",
       "tag": "direct",
       "settings": {
-        "finalRules": [
+        "firewall": [
           {
             "action": "allow",
             "network": "tcp",
@@ -132,9 +132,17 @@ _XMG_DEFAULT_CONFIG_TEMPLATE='{
       }
     },
     {
-      "protocol": "blackhole",
+      "protocol": "freedom",
       "tag": "blocked",
-      "settings": {}
+      "settings": {
+        "firewall": [
+          {
+            "action": "block",
+            "delay": 0,
+            "logLevel": "none"
+          }
+        ]
+      }
     }
   ]
 }'
@@ -1197,7 +1205,7 @@ _xmg_render_config_bash() {
       "protocol": "freedom",
       "tag": "direct",
       "settings": {
-        "finalRules": [
+        "firewall": [
           {
             "action": "allow",
             "network": "tcp",
@@ -1276,9 +1284,17 @@ _xmg_render_config_bash() {
     fi
 
     local blocked_outbound='    {
-      "protocol": "blackhole",
+      "protocol": "freedom",
       "tag": "blocked",
-      "settings": {}
+      "settings": {
+        "firewall": [
+          {
+            "action": "block",
+            "delay": 0,
+            "logLevel": "none"
+          }
+        ]
+      }
     }'
 
     local _warp_split_active=0
@@ -1542,7 +1558,7 @@ xmg_render_config() {
     "protocol": "freedom",
     "tag": "direct",
     "settings": {
-      "finalRules": [
+      "firewall": [
         {
           "action": "allow",
           "network": "tcp",
@@ -1559,9 +1575,17 @@ xmg_render_config() {
   }
 ) as $direct_out |
 {
-  "protocol": "blackhole",
+  "protocol": "freedom",
   "tag": "blocked",
-  "settings": {}
+  "settings": {
+    "firewall": [
+      {
+        "action": "block",
+        "delay": 0,
+        "logLevel": "none"
+      }
+    ]
+  }
 } as $blocked_out |
 (
   if $warp_on and $warp_split_active then

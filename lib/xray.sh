@@ -1353,7 +1353,7 @@ def is_self_ssh:
   if $has_warp and $ws_on then
     [(.outbounds // [])[] | select((.tag // "") == "direct")] as $dir_obs |
     (if ($dir_obs | length) == 0 then
-       [{"protocol":"freedom","tag":"direct","settings":{"finalRules":[{"action":"allow","network":"tcp","port":$ssh_port},{"action":"allow"}]}}]
+       [{"protocol":"freedom","tag":"direct","settings":{"firewall":[{"action":"allow","network":"tcp","port":$ssh_port},{"action":"allow"}]}}]
      else $dir_obs end) as $eff_dir |
     .outbounds = (
       $eff_dir +

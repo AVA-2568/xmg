@@ -207,7 +207,8 @@ C1="$(xmg_render_config 1 0)"   # 仅 SOCKS
 C2="$(xmg_render_config 0 1)"   # 仅 VLESS
 C3="$(xmg_render_config 1 1)"   # 共存
 
-t_contains "按用户豁免保留 Freedom finalRules" "$C3" '"finalRules"'
+t_contains "按用户豁免保留 Freedom firewall" "$C3" '"firewall"'
+t_not_contains "不再输出已弃用的 finalRules" "$C3" '"finalRules"'
 t_contains "按用户豁免保留显式 allow 行为" "$C3" '"action": "allow"'
 
 # 旧 state.env 缺少 VLESS Encryption 密钥对时必须要求重新配置，不能渲染非法 VLESS。
@@ -610,14 +611,33 @@ t_equals "负例：尾逗号应被判非法" "$_json_rc" "1"
 # 恢复环境 + 清理
 # ============================================================================
 
-# 6.8 Task 2 回归：黑洞出站一致性与模板缺失回退
-t_contains "默认渲染结果包含 blocked 黑洞出站" "$C1" '"tag": "blocked"'
-t_contains "默认渲染结果 blocked 协议为 blackhole" "$C1" '"protocol": "blackhole"'
+# 6.8 Task 2 回归：黑洞出站迁移为 freedom + blocking firewall 与模板缺失回退
+t_contains "默认渲染结果包含 blocked 拦截出站" "$C1" '"tag": "blocked"'
+t_not_contains "默认渲染结果不再输出已弃用的 blackhole 协议" "$C1" '"protocol": "blackhole"'
+t_not_contains "默认渲染结果不再输出已弃用的 finalRules" "$C1" '"finalRules"'
+if command -v jq >/dev/null 2>&1; then
+    t_equals "默认渲染结果 blocked 协议为 freedom" \
+        "$(printf '%s' "$C1" | jq -r '.outbounds[] | select(.tag=="blocked") | .protocol')" \
+        "freedom"
+    t_equals "默认渲染结果 blocked 使用无延迟静默阻断 firewall 规则" \
+        "$(printf '%s' "$C1" | jq -c '.outbounds[] | select(.tag=="blocked") | .settings.firewall')" \
+        '[{"action":"block","delay":0,"logLevel":"none"}]'
+fi
 
 C_FALLBACK_TEST="$(XMG_CONFIG_TEMPLATE="/nonexistent/missing_template.json" xmg_render_config 0 0)"
 t_json_valid "模板文件缺失时回退默认骨架生成合法 JSON" "$C_FALLBACK_TEST"
 t_contains "回退骨架生成的配置包含 direct 出站" "$C_FALLBACK_TEST" '"tag": "direct"'
 t_contains "回退骨架生成的配置包含 blocked 出站" "$C_FALLBACK_TEST" '"tag": "blocked"'
+t_not_contains "回退骨架不再输出已弃用的 blackhole 协议" "$C_FALLBACK_TEST" '"protocol": "blackhole"'
+t_not_contains "回退骨架不再输出已弃用的 finalRules" "$C_FALLBACK_TEST" '"finalRules"'
+if command -v jq >/dev/null 2>&1; then
+    t_equals "回退骨架 blocked 使用无延迟静默阻断 firewall 规则" \
+        "$(printf '%s' "$C_FALLBACK_TEST" | jq -c '.outbounds[] | select(.tag=="blocked") | .settings.firewall')" \
+        '[{"action":"block","delay":0,"logLevel":"none"}]'
+    t_equals "纯 Bash 回退引擎 direct 与 blocked 出站同样迁移至 firewall" \
+        "$(printf '%s' "$(XMG_TEST_MODE=1 XMG_SSH_PORT=22 _xmg_render_config_bash 0 0 "" 16 false "" 1080 "" "" false "" 443 "" "" "/" auto "" "" 0 "" "" "" "" "" "" "[0,0,0]")" | jq -c '[.outbounds[] | {tag, protocol, firewall: .settings.firewall}]' 2>/dev/null || true)" \
+        '[{"tag":"direct","protocol":"freedom","firewall":[{"action":"allow","network":"tcp","port":"22"},{"action":"allow"}]},{"tag":"blocked","protocol":"freedom","firewall":[{"action":"block","delay":0,"logLevel":"none"}]}]'
+fi
 
 eval "XMG_ETC_DIR=\"\$_TC_SAVED_ETC\""
 eval "XMG_XRAY_STATE_DIR=\"\$_TC_SAVED_STATE_DIR\""

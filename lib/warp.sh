@@ -2467,8 +2467,9 @@ def is_legacy_private_direct:
        del(.settings.domainStrategy)
      else . end) |
     .settings = (.settings // {}) |
-    (if ((.settings.finalRules // []) | length) == 0 then
-      .settings.finalRules = [
+    (if ((.tag // "") != "blocked") and ((.settings.firewall // []) | length) == 0 and ((.settings.finalRules // []) | length) == 0 then
+      del(.settings.finalRules) |
+      .settings.firewall = [
         { "action": "allow", "network": "tcp", "port": $ssh_p },
         { "action": "allow" }
       ]
@@ -2482,7 +2483,7 @@ def is_legacy_private_direct:
       "protocol": "freedom",
       "tag": "direct",
       "settings": {
-        "finalRules": [
+        "firewall": [
           { "action": "allow", "network": "tcp", "port": $ssh_p },
           { "action": "allow" }
         ]
